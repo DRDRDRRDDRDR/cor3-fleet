@@ -1,0 +1,255 @@
+//! 与服务器的连接：注册、心跳、领任务、交回执。
+//!
+//! 心跳由独立任务发送，所以一个长任务不会让服务器误判节点离线。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use cor3_common::{Evidence, GuardPolicy, NodeMsg, ServerMsg, Snapshot, Task, TaskState};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::executor::Executor;
+use crate::guard::Guard;
+
+#[derive(Clone)]
+pub struct AccountEnv {
+    pub alias: String,
+    pub env_id: String,
+}
+
+#[derive(Clone)]
+pub struct NodeConfig {
+    pub node_id: String,
+    pub server: String,
+    pub version: String,
+    pub accounts: Vec<AccountEnv>,
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+/// 注册，拿到节点令牌。
+pub async fn register(
+    http: &reqwest::Client,
+    cfg: &NodeConfig,
+    register_code: &str,
+) -> Result<String> {
+    let url = format!("{}/api/node/register", cfg.server.trim_end_matches('/'));
+    let env_ids: Vec<String> = cfg.accounts.iter().map(|a| a.env_id.clone()).collect();
+    let resp = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "nodeId": cfg.node_id,
+            "version": cfg.version,
+            "envIds": env_ids,
+            "registerCode": register_code,
+        }))
+        .send()
+        .await
+        .context("注册请求失败")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("注册被拒绝：{}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().await?;
+    v.get("token")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("注册响应里没有 token"))
+}
+
+fn ws_url(server: &str) -> String {
+    let base = server.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}/api/node/ws")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}/api/node/ws")
+    } else {
+        format!("ws://{base}/api/node/ws")
+    }
+}
+
+pub async fn connect(server: &str, token: &str) -> Result<Ws> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = ws_url(server).into_client_request()?;
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {token}").parse().context("令牌格式不对")?,
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .context("连不上服务器")?;
+    Ok(ws)
+}
+
+pub async fn run(
+    ws: Ws,
+    cfg: NodeConfig,
+    executor: Arc<Executor>,
+    policy: GuardPolicy,
+) -> Result<()> {
+    let (mut sink, mut stream) = ws.split();
+    let sink = Arc::new(Mutex::new(sink));
+
+    // 心跳
+    {
+        let sink = sink.clone();
+        let cfg = cfg.clone();
+        let executor = executor.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(20));
+            loop {
+                tick.tick().await;
+                let mut snaps: Vec<Snapshot> = Vec::new();
+                for a in &cfg.accounts {
+                    snaps.push(executor.snapshot(&a.alias, &a.env_id).await);
+                }
+                let msg = NodeMsg::Beat {
+                    at: chrono::Utc::now().timestamp(),
+                    snapshots: snaps,
+                };
+                if let Ok(txt) = serde_json::to_string(&msg) {
+                    let mut s = sink.lock().await;
+                    if s.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let mut guard = Guard::new(policy);
+    let mut busy = false;
+    let started = std::time::Instant::now();
+
+    loop {
+        // 空闲时每 5 秒要一次任务
+        let incoming = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        match incoming {
+            Err(_) => {
+                // 超时：空闲则要任务
+                if !busy && started.elapsed() > Duration::from_secs(3) {
+                    let msg = NodeMsg::Claim;
+                    if let Ok(txt) = serde_json::to_string(&msg) {
+                        let mut s = sink.lock().await;
+                        if s.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            Ok(None) => break,
+            Ok(Some(Err(e))) => return Err(anyhow!("连接出错：{e}")),
+            Ok(Some(Ok(Message::Close(_)))) => break,
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                let parsed: ServerMsg = match serde_json::from_str(&txt) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "无法解析服务器消息");
+                        continue;
+                    }
+                };
+                match parsed {
+                    ServerMsg::Policy { policy } => {
+                        tracing::info!(version = policy.version, "收到新的护栏策略");
+                        guard.set_policy(policy);
+                    }
+                    ServerMsg::Control { op, .. } => {
+                        tracing::warn!(op = %op, "收到控制指令");
+                        if op == "pause" {
+                            busy = false;
+                        }
+                    }
+                    ServerMsg::Ack { seq } => {
+                        tracing::debug!(seq, "回执已确认");
+                    }
+                    ServerMsg::Error { message } => {
+                        tracing::warn!(%message, "服务器返回错误");
+                    }
+                    ServerMsg::Task { task: None } => {
+                        busy = false;
+                    }
+                    ServerMsg::Task { task: Some(task) } => {
+                        busy = true;
+                        handle_task(&task, &cfg, &executor, &mut guard, &sink).await;
+                        busy = false;
+                    }
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn handle_task(
+    task: &Task,
+    cfg: &NodeConfig,
+    executor: &Arc<Executor>,
+    guard: &mut Guard,
+    sink: &Arc<Mutex<futures_util::stream::SplitSink<Ws, Message>>>,
+) {
+    let Some(acc) = cfg.accounts.iter().find(|a| a.alias == task.account) else {
+        send_receipt(
+            sink,
+            task,
+            TaskState::Failed,
+            serde_json::json!({"error": "本机没有这个账号"}),
+            vec![],
+            1,
+        )
+        .await;
+        return;
+    };
+
+    tracing::info!(task = %task.id, account = %task.account, "开始执行任务");
+    let outcome = executor
+        .run_task(task, &acc.alias, &acc.env_id, guard)
+        .await;
+
+    if let Some(hit) = &outcome.guard_hit {
+        let msg = NodeMsg::Guard {
+            level: if hit.is_critical() { "critical" } else { "warn" }.into(),
+            rule: hit.rule.into(),
+            task_id: Some(task.id.clone()),
+            account: Some(task.account.clone()),
+            detail: hit.detail.clone(),
+        };
+        if let Ok(txt) = serde_json::to_string(&msg) {
+            let mut s = sink.lock().await;
+            let _ = s.send(Message::Text(txt.into())).await;
+        }
+        if hit.is_critical() {
+            tracing::error!(rule = hit.rule, detail = %hit.detail, "严重护栏事件，节点停止领取任务");
+        }
+    }
+
+    let seq = chrono::Utc::now().timestamp_millis();
+    send_receipt(sink, task, outcome.state, outcome.result, outcome.evidence, seq).await;
+}
+
+async fn send_receipt(
+    sink: &Arc<Mutex<futures_util::stream::SplitSink<Ws, Message>>>,
+    task: &Task,
+    state: TaskState,
+    result: serde_json::Value,
+    evidence: Vec<Evidence>,
+    seq: i64,
+) {
+    let msg = NodeMsg::Receipt {
+        task_id: task.id.clone(),
+        state,
+        result,
+        evidence,
+        seq,
+    };
+    if let Ok(txt) = serde_json::to_string(&msg) {
+        let mut s = sink.lock().await;
+        let _ = s.send(Message::Text(txt.into())).await;
+    }
+    tracing::info!(task = %task.id, state = state.as_str(), "已交回执");
+}

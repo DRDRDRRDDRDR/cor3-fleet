@@ -1,0 +1,492 @@
+//! 执行器：把任务里的动作逐个做出来，每步留下证据。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use cor3_common::{Action, Evidence, Task, TaskState};
+use serde_json::{json, Value};
+
+use crate::bitbrowser::BitBrowser;
+use crate::cdp::{click_by_text_js, Cdp};
+use crate::guard::Guard;
+
+pub struct Outcome {
+    pub state: TaskState,
+    pub result: Value,
+    pub evidence: Vec<Evidence>,
+    pub guard_hit: Option<crate::guard::GuardStop>,
+}
+
+pub struct Executor {
+    bb: BitBrowser,
+    extension_dir: String,
+    evidence_root: PathBuf,
+    playbook_dir: PathBuf,
+}
+
+impl Executor {
+    pub fn new(
+        bb: BitBrowser,
+        extension_dir: impl Into<String>,
+        evidence_root: impl Into<PathBuf>,
+        playbook_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            bb,
+            extension_dir: extension_dir.into(),
+            evidence_root: evidence_root.into(),
+            playbook_dir: playbook_dir.into(),
+        }
+    }
+
+    /// 打开环境并等到端口就绪。
+    pub async fn ensure_env(&self, env_id: &str) -> Result<()> {
+        if self.bb.port_of(env_id).await.is_ok() {
+            return Ok(());
+        }
+        self.bb.open(env_id, &self.extension_dir).await?;
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.bb.port_of(env_id).await.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("环境 {env_id} 打开后 30 秒内仍没有端口"))
+    }
+
+    /// 生成一次心跳快照：端口、扩展函数数、定时器数量、当前网址。
+    pub async fn snapshot(&self, alias: &str, env_id: &str) -> cor3_common::Snapshot {
+        let at = chrono::Utc::now().timestamp();
+        let mut snap = cor3_common::Snapshot {
+            account: alias.to_string(),
+            env_id: env_id.to_string(),
+            cdp_up: false,
+            helper_loaded: false,
+            alarm_count: 0,
+            url: String::new(),
+            at,
+        };
+        let Ok((ws, url)) = self.bb.page_target(env_id).await else {
+            return snap;
+        };
+        snap.url = url;
+        let Ok(mut cdp) = Cdp::connect(&ws).await else {
+            return snap;
+        };
+        snap.cdp_up = true;
+        if let Ok(n) = cdp
+            .eval("Object.keys(window).filter(k => k.startsWith('__cor3')).length")
+            .await
+        {
+            snap.helper_loaded = n.as_u64().unwrap_or(0) > 0;
+        }
+        snap
+    }
+
+    pub async fn run_task(
+        &self,
+        task: &Task,
+        alias: &str,
+        env_id: &str,
+        guard: &mut Guard,
+    ) -> Outcome {
+        guard.begin_task();
+        let dir = self.task_dir(alias, &task.id);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut evidence: Vec<Evidence> = vec![];
+        let mut status: Option<StatusReading> = None;
+
+        if let Err(e) = self.ensure_env(env_id).await {
+            return Outcome {
+                state: TaskState::Failed,
+                result: json!({"error": e.to_string()}),
+                evidence,
+                guard_hit: None,
+            };
+        }
+        let (ws, url) = match self.bb.page_target(env_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Outcome {
+                    state: TaskState::Failed,
+                    result: json!({"error": e.to_string()}),
+                    evidence,
+                    guard_hit: None,
+                }
+            }
+        };
+        let mut cdp = match Cdp::connect(&ws).await {
+            Ok(c) => c,
+            Err(e) => {
+                return Outcome {
+                    state: TaskState::Failed,
+                    result: json!({"error": e.to_string()}),
+                    evidence,
+                    guard_hit: None,
+                }
+            }
+        };
+
+        for (idx, action) in task.actions.iter().enumerate() {
+            if let Err(hit) = guard.check(action, false) {
+                let state = if hit.is_critical() {
+                    TaskState::Blocked
+                } else {
+                    TaskState::Failed
+                };
+                return Outcome {
+                    state,
+                    result: json!({
+                        "error": hit.detail,
+                        "rule": hit.rule,
+                        "step": idx,
+                        "url": url,
+                    }),
+                    evidence,
+                    guard_hit: Some(hit),
+                };
+            }
+
+            let step_result = self
+                .execute(action, &mut cdp, guard, &dir, &mut evidence, &mut status)
+                .await;
+
+            match step_result {
+                Ok(note) => {
+                    evidence.push(Evidence {
+                        kind: "step".into(),
+                        path: None,
+                        inline: Some(format!("{} {} {}", idx, action.name(), note)),
+                        at: chrono::Utc::now().timestamp(),
+                    });
+                }
+                Err(e) => {
+                    // 出错后无法判断是否已经产生写入 → unknown，不重试
+                    return Outcome {
+                        state: TaskState::Unknown,
+                        result: json!({
+                            "error": e.to_string(),
+                            "step": idx,
+                            "action": action.name(),
+                            "url": url,
+                        }),
+                        evidence,
+                        guard_hit: None,
+                    };
+                }
+            }
+        }
+
+        let mut result = json!({ "url": url, "steps": task.actions.len() });
+        if let Some(s) = status {
+            result["credits"] = json!(s.credits);
+            result["renown"] = json!(s.renown);
+            result["raw"] = json!(s.raw);
+        }
+        Outcome {
+            state: TaskState::Done,
+            result,
+            evidence,
+            guard_hit: None,
+        }
+    }
+
+    fn task_dir(&self, alias: &str, task_id: &str) -> PathBuf {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.evidence_root.join(alias).join(day).join(task_id)
+    }
+
+    async fn execute(
+        &self,
+        action: &Action,
+        cdp: &mut Cdp,
+        guard: &mut Guard,
+        dir: &Path,
+        evidence: &mut Vec<Evidence>,
+        status: &mut Option<StatusReading>,
+    ) -> Result<String> {
+        match action {
+            Action::ObserveStatus => {
+                self.open_app(cdp, "TERMINAL").await.ok();
+                self.terminal(cdp, guard, "status").await?;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let text = cdp.body_text().await?;
+                guard.note_output(&text);
+                let parsed = parse_status(&text);
+                let raw = text.chars().take(1200).collect::<String>();
+                if let Some(p) = &parsed {
+                    *status = Some(StatusReading {
+                        credits: p.0,
+                        renown: p.1,
+                        raw: raw.clone(),
+                    });
+                }
+                Ok(parsed
+                    .map(|p| format!("credits={} renown={}", p.0, p.1))
+                    .unwrap_or_else(|| "未解析到余额".into()))
+            }
+            Action::ObserveShot { tag } => {
+                let b64 = cdp.screenshot_b64().await?;
+                let name = format!(
+                    "{}-{}.png",
+                    chrono::Utc::now().format("%H%M%S"),
+                    tag.clone().unwrap_or_else(|| "shot".into())
+                );
+                let path = dir.join(&name);
+                if let Ok(bytes) = base64_decode(&b64) {
+                    std::fs::write(&path, bytes).ok();
+                }
+                let p = path.to_string_lossy().to_string();
+                evidence.push(Evidence {
+                    kind: "screenshot".into(),
+                    path: Some(p.clone()),
+                    inline: None,
+                    at: chrono::Utc::now().timestamp(),
+                });
+                Ok(p)
+            }
+            Action::ObservePage { fields } => {
+                let mut out = serde_json::Map::new();
+                for f in fields {
+                    let expr = match f.as_str() {
+                        "url" | "location.href" => "location.href".to_string(),
+                        "progress" => {
+                            "localStorage.getItem('system-flow-progress') || ''".to_string()
+                        }
+                        "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length"
+                            .to_string(),
+                        "text" => "document.body ? document.body.innerText.slice(0,20000) : ''"
+                            .to_string(),
+                        other => format!("({other})"),
+                    };
+                    let v = cdp.eval(&expr).await.unwrap_or(Value::Null);
+                    out.insert(f.clone(), v);
+                }
+                let text = serde_json::to_string(&out)?;
+                guard.note_output(&text);
+                Ok(text)
+            }
+            Action::AppOpen { app } => {
+                self.open_app(cdp, app).await?;
+                Ok(format!("open {app}"))
+            }
+            Action::AppClose { app } => {
+                cdp.press_enter().await.ok();
+                cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+                    .await
+                    .ok();
+                Ok(format!("close {app}"))
+            }
+            Action::TerminalCmd { cmd } => {
+                self.open_app(cdp, "TERMINAL").await.ok();
+                self.terminal(cdp, guard, cmd).await?;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let text = cdp.body_text().await?;
+                guard.note_output(&text);
+                Ok(format!("cmd {cmd}"))
+            }
+            Action::UiClick { selector, text } => {
+                if let Some(sel) = selector {
+                    let js = format!(
+                        r#"(() => {{ const el = document.querySelector({sel}); if(!el) return false; el.click(); return true; }})()"#,
+                        sel = serde_json::to_string(sel)?
+                    );
+                    let ok = cdp.eval(&js).await?;
+                    if ok.as_bool() != Some(true) {
+                        return Err(anyhow!("点击失败，找不到元素 {sel}"));
+                    }
+                    Ok(format!("click {sel}"))
+                } else if let Some(t) = text {
+                    let r = cdp.eval(&click_by_text_js(t)).await?;
+                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(anyhow!("点击失败：{}", r));
+                    }
+                    Ok(format!("click text {t}"))
+                } else {
+                    Err(anyhow!("点击动作必须给 selector 或 text"))
+                }
+            }
+            Action::UiType { selector, text } => {
+                cdp.focus(selector).await?;
+                for ch in text.chars() {
+                    guard.note_keys(1)?;
+                    cdp.type_text(&ch.to_string()).await?;
+                }
+                Ok(format!("type {} chars into {selector}", text.chars().count()))
+            }
+            Action::HelperCall { func, args } => {
+                let js = format!(
+                    "Promise.resolve(window[{f}](...{a}))",
+                    f = serde_json::to_string(func)?,
+                    a = serde_json::to_string(&json!(args))?.replace('"', "'")
+                );
+                // 上面的替换不适用于复杂参数，退回成只传原始 args 的数组形式
+                let js = if args.is_null() {
+                    format!("Promise.resolve(window[{f}]())", f = serde_json::to_string(func)?)
+                } else {
+                    js
+                };
+                let v = cdp.eval(&js).await?;
+                let s = serde_json::to_string(&v)?;
+                guard.note_output(&s);
+                Ok(s)
+            }
+            Action::Playbook { name, .. } => {
+                let path = self.playbook_dir.join(format!("{name}.json"));
+                let raw = std::fs::read_to_string(&path)
+                    .with_context(|| format!("找不到脚本 {}", path.display()))?;
+                let steps: Vec<Action> = serde_json::from_str(&raw)?;
+                for (i, step) in steps.iter().enumerate() {
+                    guard.check(step, false)?;
+                    let boxed = Box::pin(self.execute(step, cdp, guard, dir, evidence, status));
+                    boxed.await.with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
+                }
+                Ok(format!("playbook {name} ({} steps)", steps.len()))
+            }
+            Action::Wait { ms } => {
+                let ms = (*ms).min(60_000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(format!("wait {ms}ms"))
+            }
+        }
+    }
+
+    async fn open_app(&self, cdp: &mut Cdp, app: &str) -> Result<()> {
+        // 桌面图标：先看是否已经在前台（body 里有应用特征），没有才点
+        let probe = format!(
+            r#"(() => document.body && document.body.innerText.includes({}))()"#,
+            serde_json::to_string(app)?
+        );
+        if cdp.eval(&probe).await?.as_bool() == Some(true) {
+            return Ok(());
+        }
+        let r = cdp.eval(&click_by_text_js(app)).await?;
+        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(anyhow!("桌面上找不到应用 {app}：{r}"));
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok(())
+    }
+
+    /// 在终端里输入一条命令。输入框在屏幕外，必须先聚焦再逐字符发送。
+    async fn terminal(&self, cdp: &mut Cdp, guard: &mut Guard, cmd: &str) -> Result<()> {
+        let focus_js = r#"(() => {
+            const cands = Array.from(document.querySelectorAll('textarea,input,[contenteditable="true"]'));
+            const el = cands.find(e => e.offsetParent !== null || e.getClientRects().length > 0) || cands[0];
+            if (!el) return false;
+            el.focus();
+            return true;
+        })()"#;
+        if cdp.eval(focus_js).await?.as_bool() != Some(true) {
+            return Err(anyhow!("终端里找不到输入框"));
+        }
+        for ch in cmd.chars() {
+            guard.note_keys(1)?;
+            cdp.type_text(&ch.to_string()).await?;
+        }
+        cdp.press_enter().await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusReading {
+    pub credits: i64,
+    pub renown: f64,
+    pub raw: String,
+}
+
+/// 从终端输出里解析余额与名望。解析不到就返回 None，绝不猜。
+pub fn parse_status(text: &str) -> Option<(i64, f64)> {
+    let lower = text.to_lowercase();
+    let credits = extract_number_near(&lower, &text, &["credits", "credit", "cr "])
+        .or_else(|| extract_number_near(&lower, &text, &["余额"]))?;
+    let renown = extract_number_near_f(&lower, &text, &["renown", "名望"]).unwrap_or(0.0);
+    Some((credits, renown))
+}
+
+fn extract_number_near(lower: &str, original: &str, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        if let Some(pos) = lower.find(key) {
+            let tail: String = original[pos..].chars().take(80).collect();
+            if let Some(n) = first_number(&tail) {
+                return Some(n.round() as i64);
+            }
+        }
+    }
+    None
+}
+
+fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(pos) = lower.find(key) {
+            let tail: String = original[pos..].chars().take(80).collect();
+            if let Some(n) = first_number(&tail) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn first_number(s: &str) -> Option<f64> {
+    let mut buf = String::new();
+    let mut started = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || (started && ch == '.') || (started && ch == ',') {
+            if ch != ',' {
+                buf.push(ch);
+            }
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    buf.parse::<f64>().ok()
+}
+
+fn base64_decode(s: &str) -> Result<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => continue,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+        let _ = TABLE;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_status_output() {
+        let text = "OPERATIVE STATUS\nCredits: 17,620 CR\nRenown: 10.395 [79/200]\n";
+        let (c, r) = parse_status(text).unwrap();
+        assert_eq!(c, 17620);
+        assert!((r - 10.395).abs() < 0.001);
+    }
+
+    #[test]
+    fn returns_none_when_missing() {
+        assert!(parse_status("页面还在加载").is_none());
+    }
+}

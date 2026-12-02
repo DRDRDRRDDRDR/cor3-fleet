@@ -1,0 +1,17 @@
+{
+  "providers": [
+    {
+      "name": "primary",
+      "base_url": "https://api.example.com/v1",
+      "api_key": "PUT_KEY_HERE",
+      "models": ["deepseek-v4-1-flash"],
+      "headers": {}
+    }
+  ],
+  "allowed_models": ["deepseek-v4-1-flash", "glm-5-3"],
+  "daily_budget_usd": 2.0,
+  "max_input_tokens": 16000,
+  "gateway_token": "PUT_GATEWAY_TOKEN_HERE",
+  "usd_per_1k_input": 0.0005,
+  "usd_per_1k_output": 0.0015
+}

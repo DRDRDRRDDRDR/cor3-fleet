@@ -1,0 +1,16 @@
+{
+  "nodeId": "node-a",
+  "server": "http://127.0.0.1:8421",
+  "registerCode": "PUT_REGISTER_CODE_HERE",
+  "tokenFile": "./node-token.txt",
+  "bitbrowserUrl": "http://127.0.0.1:54345",
+  "bitbrowserKeyFile": "./bitbrowser.key",
+  "extensionDir": "C:/cor3-helper-dist",
+  "evidenceDir": "./evidence",
+  "playbookDir": "./playbooks",
+  "accounts": [
+    { "alias": "seq1", "envId": "PUT_ENV_ID_HERE" },
+    { "alias": "seq2", "envId": "PUT_ENV_ID_HERE" },
+    { "alias": "seq3", "envId": "PUT_ENV_ID_HERE" }
+  ]
+}

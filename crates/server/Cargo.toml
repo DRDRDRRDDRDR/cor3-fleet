@@ -1,0 +1,24 @@
+[package]
+name = "cor3-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "COR3 服务器程序：状态库、任务队列、总管、面板、网关"
+
+[[bin]]
+name = "cor3-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+cor3-common = { path = "../common" }
+cor3-gateway = { path = "../gateway" }

@@ -1,0 +1,11 @@
+[package]
+name = "cor3-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "COR3 节点与服务器共用的数据结构和护栏规则"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

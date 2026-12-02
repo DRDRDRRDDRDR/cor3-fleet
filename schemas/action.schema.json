@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cor3.local/schemas/action.schema.json",
+  "title": "动作",
+  "description": "节点会执行的全部动作。封闭集合：出现其它名字，服务器与节点都拒绝。",
+  "oneOf": [
+    { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_status" } }, "additionalProperties": false },
+    { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_shot" }, "tag": { "type": "string" } }, "additionalProperties": false },
+    { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_page" }, "fields": { "type": "array", "items": { "type": "string" } } }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "app"], "properties": { "do": { "const": "app_open" }, "app": { "enum": ["TERMINAL", "GAME_CENTER", "MESSENGER", "LOADOUT", "MARKET"] } }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "app"], "properties": { "do": { "const": "app_close" }, "app": { "enum": ["TERMINAL", "GAME_CENTER", "MESSENGER", "LOADOUT", "MARKET"] } }, "additionalProperties": false },
+    {
+      "type": "object",
+      "required": ["do", "cmd"],
+      "properties": {
+        "do": { "const": "terminal_cmd" },
+        "cmd": {
+          "type": "string",
+          "not": { "pattern": "^\\s*restore\\b" }
+        }
+      },
+      "additionalProperties": false
+    },
+    { "type": "object", "required": ["do"], "properties": { "do": { "const": "ui_click" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "selector", "text"], "properties": { "do": { "const": "ui_type" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "fn"], "properties": { "do": { "const": "helper_call" }, "fn": { "type": "string", "pattern": "^__cor3" }, "args": {} }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "name"], "properties": { "do": { "const": "playbook" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "ms"], "properties": { "do": { "const": "wait" }, "ms": { "type": "integer", "minimum": 0, "maximum": 60000 } }, "additionalProperties": false }
+  ]
+}

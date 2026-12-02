@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+cor3-state.json
+cor3-state.json.tmp
+node-token.txt
+evidence/
+*.log
+gateway.json
+node.json
+bitbrowser.key
+.env

@@ -1,0 +1,183 @@
+//! 总管：读现状、调一次模型、产出任务。没有会话历史，没有工具，失败就等下一轮。
+
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+use cor3_common::{Action, GuardPolicy, Task, TaskKind};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+#[derive(Debug, Deserialize)]
+struct PlannerOut {
+    #[serde(default)]
+    decisions: Vec<Decision>,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Decision {
+    account: String,
+    kind: TaskKind,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    actions: Vec<Action>,
+}
+
+const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你不操作任何软件，只输出 JSON。
+规则：
+1. 每个账号最多提出一个任务，动作只能来自给定的动作表。
+2. 账号处于 blocked 时不得为其规划任务，只在 notes 里说明原因。
+3. 状态数字只引用输入里带时间的值；没有的写 unknown，不要猜。
+4. 某个目标连续两次没有进展时，先给这个账号派市场和每日任务继续刷收益，并在 notes 里写明卡在哪一步；不要反复硬试同一个主线步骤。
+5. 输出必须符合给定的 JSON 结构，不要输出任何解释文字。
+输出结构：
+{"decisions":[{"account":"seq1","kind":"daily","reason":"...","actions":[{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
+"#;
+
+fn action_catalog() -> Value {
+    json!([
+        {"do":"observe_status"},
+        {"do":"observe_shot","tag":"可选"},
+        {"do":"observe_page","fields":["location.href"]},
+        {"do":"app_open","app":"TERMINAL|GAME_CENTER|MESSENGER|LOADOUT|MARKET"},
+        {"do":"app_close","app":"同上"},
+        {"do":"terminal_cmd","cmd":"除 restore 外的任何终端命令"},
+        {"do":"ui_click","selector":"或 text"},
+        {"do":"ui_type","selector":"...","text":"..."},
+        {"do":"helper_call","fn":"__cor3 开头的函数名","args":{}},
+        {"do":"playbook","name":"仓库里已审核的脚本名","args":{}},
+        {"do":"wait","ms":0}
+    ])
+}
+
+pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
+    if st.store.paused() {
+        return Ok(json!({"ok": false, "skipped": "全局暂停中"}));
+    }
+    let snapshot = st.store.snapshot_for_planner();
+    let playbooks = st.playbook_names();
+    let user = format!(
+        "目标：六个账号达到 the_pillar（名望 20，累计 150 万 CR，完成 Quest 303 与 Echoes of Planetside 事件）。\n\
+         可用动作：{}\n\
+         可用脚本：{}\n\
+         当前现状：{}\n\
+         本轮限制：只允许 daily、market、mainline、observe 四种类型；每个账号最多一个任务。",
+        action_catalog(),
+        playbooks.join(", "),
+        snapshot
+    );
+
+    let req = json!({
+        "model": st.planner_model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user}
+        ]
+    });
+
+    let started = std::time::Instant::now();
+    let resp = st.gw.complete(req).await.map_err(|e| anyhow!(e.message()))?;
+    let content = resp
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("模型返回里没有 choices[0].message.content"))?;
+
+    let cleaned = strip_fences(content);
+    let parsed: PlannerOut = serde_json::from_str(&cleaned)
+        .with_context(|| format!("总管输出不是合法的 JSON：{}", truncate(&cleaned, 300)))?;
+
+    let policy = st.store.policy();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut accepted = vec![];
+    let mut rejected = vec![];
+
+    for (i, d) in parsed.decisions.iter().enumerate() {
+        match accept(st, &policy, d, &today, i) {
+            Ok(id) => accepted.push(json!({"account": d.account, "taskId": id, "reason": d.reason})),
+            Err(e) => rejected.push(json!({"account": d.account, "error": e})),
+        }
+    }
+
+    if !rejected.is_empty() && accepted.is_empty() {
+        st.store.push_event(
+            "planner",
+            "planner.rejected_all",
+            None,
+            None,
+            json!({"rejected": rejected}),
+            chrono::Utc::now().timestamp(),
+        );
+    }
+
+    let out = json!({
+        "ok": true,
+        "elapsedMs": started.elapsed().as_millis(),
+        "accepted": accepted,
+        "rejected": rejected,
+        "notes": parsed.notes,
+    });
+    st.store.push_event(
+        "planner",
+        "planner.run",
+        None,
+        None,
+        out.clone(),
+        chrono::Utc::now().timestamp(),
+    );
+    Ok(out)
+}
+
+fn accept(
+    st: &Arc<AppState>,
+    policy: &GuardPolicy,
+    d: &Decision,
+    today: &str,
+    index: usize,
+) -> Result<String, String> {
+    let account = st
+        .store
+        .account(&d.account)
+        .ok_or_else(|| format!("未知账号 {}", d.account))?;
+    if account.mode == "disabled" {
+        return Err("账号已停用".into());
+    }
+    if account.state == "blocked" {
+        return Err("账号处于 blocked".into());
+    }
+    if st.store.has_pending_for(&d.account) {
+        return Err("该账号已有排队或执行中的任务".into());
+    }
+    if d.actions.is_empty() {
+        return Err("没有动作".into());
+    }
+    // 动作合法性由 validate_task 统一校验：终端黑名单、应用白名单、动作数、冻结账号
+    let id = format!("t_{today}_{}_{}", d.account, index);
+    let task = Task {
+        id: id.clone(),
+        request_key: format!("{}/{}/{:?}/{}", d.account, today, d.kind, index),
+        account: d.account.clone(),
+        kind: d.kind,
+        actions: d.actions.clone(),
+        expect: None,
+        max_actions: policy.max_actions_per_task,
+    };
+    cor3_common::validate_task(&task, policy, account.read_only)?;
+    st.store.enqueue(task, chrono::Utc::now().timestamp());
+    Ok(id)
+}
+
+fn strip_fences(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t);
+    t.trim().to_string()
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}

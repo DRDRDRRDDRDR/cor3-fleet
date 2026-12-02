@@ -1,0 +1,190 @@
+//! 指纹浏览器的本地接口。
+//!
+//! 走它的 MCP 端点：POST /mcp，JSON-RPC 2.0，方法 tools/call。
+//! 两个坑：
+//! 一 请求头必须同时带 application/json 与 text/event-stream，否则 406
+//! 二 响应是 SSE，要剥掉 data: 前缀再解析
+//! 端口每次重启都会变，所以每次任务开始前现查，不缓存。
+
+use std::collections::HashMap;
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+
+pub struct BitBrowser {
+    base: String,
+    key: String,
+    http: reqwest::Client,
+}
+
+impl BitBrowser {
+    pub fn new(base: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            key: key.into(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("http client"),
+        }
+    }
+
+    async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        let url = format!("{}/mcp", self.base);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("x-api-key", &self.key)
+            .json(&body)
+            .send()
+            .await
+            .context("请求指纹浏览器本地接口失败")?;
+
+        let status = resp.status();
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let raw = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "指纹浏览器返回 {status}：{}",
+                raw.chars().take(200).collect::<String>()
+            ));
+        }
+
+        if ctype.contains("text/event-stream") {
+            let mut payload = Value::Null;
+            for line in raw.lines() {
+                let line = line.trim();
+                if let Some(json_str) = line.strip_prefix("data:") {
+                    let json_str = json_str.trim();
+                    if json_str.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(json_str) {
+                        payload = v;
+                    }
+                }
+            }
+            if payload.is_null() {
+                return Err(anyhow!("SSE 响应里没有可解析的 data: 行"));
+            }
+            Ok(payload)
+        } else {
+            serde_json::from_str(&raw).context("无法解析指纹浏览器的响应")
+        }
+    }
+
+    /// 所有正在运行的环境：envId -> 调试端口
+    pub async fn ports(&self) -> Result<HashMap<String, u32>> {
+        let v = self.tool("browser-ports", json!({})).await?;
+        let data = v
+            .pointer("/result/structuredContent/data")
+            .cloned()
+            .or_else(|| {
+                v.pointer("/result/content/0/text")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .map(|inner| inner.get("data").cloned().unwrap_or(inner))
+            })
+            .or_else(|| v.pointer("/result/data").cloned())
+            .ok_or_else(|| anyhow!("端口响应里没有 data"))?;
+
+        let mut out = HashMap::new();
+        if let Some(obj) = data.as_object() {
+            for (k, val) in obj {
+                if let Some(p) = val.as_u64() {
+                    out.insert(k.clone(), p as u32);
+                } else if let Some(p) = val.get("port").and_then(Value::as_u64) {
+                    out.insert(k.clone(), p as u32);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn port_of(&self, env_id: &str) -> Result<u32> {
+        let ports = self.ports().await?;
+        ports
+            .get(env_id)
+            .copied()
+            .ok_or_else(|| anyhow!("环境 {env_id} 没有端口，说明它没有在运行"))
+    }
+
+    /// 打开环境。扩展只能通过启动参数注入。
+    pub async fn open(&self, env_id: &str, extension_dir: &str) -> Result<()> {
+        let args = if extension_dir.is_empty() {
+            vec![]
+        } else {
+            vec![
+                format!("--load-extension={extension_dir}"),
+                format!("--disable-extensions-except={extension_dir}"),
+            ]
+        };
+        let v = self
+            .tool("browser-open", json!({ "id": env_id, "args": args }))
+            .await?;
+        if let Some(err) = v.get("error") {
+            return Err(anyhow!("打开环境失败：{err}"));
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self, env_id: &str) -> Result<()> {
+        let v = self.tool("browser-close", json!({ "id": env_id })).await?;
+        if let Some(err) = v.get("error") {
+            return Err(anyhow!("关闭环境失败：{err}"));
+        }
+        Ok(())
+    }
+
+    /// 找到环境里 cor3 页面的调试地址。
+    pub async fn page_target(&self, env_id: &str) -> Result<(String, String)> {
+        let port = self.port_of(env_id).await?;
+        let list: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/list"))
+            .await?
+            .json()
+            .await?;
+        let pages = list
+            .as_array()
+            .ok_or_else(|| anyhow!("调试端口返回的不是列表"))?;
+        let pick = pages
+            .iter()
+            .find(|p| {
+                p.get("type").and_then(Value::as_str) == Some("page")
+                    && p.get("url")
+                        .and_then(Value::as_str)
+                        .map(|u| u.contains("cor3.gg"))
+                        .unwrap_or(false)
+            })
+            .or_else(|| {
+                pages
+                    .iter()
+                    .find(|p| p.get("type").and_then(Value::as_str) == Some("page"))
+            })
+            .ok_or_else(|| anyhow!("这个环境里没有可用页面"))?;
+
+        let ws = pick
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("页面没有调试地址"))?
+            .to_string();
+        let url = pick
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((ws, url))
+    }
+}

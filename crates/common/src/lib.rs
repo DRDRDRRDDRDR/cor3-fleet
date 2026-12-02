@@ -1,0 +1,572 @@
+//! 节点与服务器共用的数据结构和规则。
+//!
+//! 这里只有数据定义与纯函数。任何需要网络、文件、进程的逻辑都不放在这个 crate，
+//! 这样节点可以脱离服务器单独做单元测试。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// 动作
+// ---------------------------------------------------------------------------
+
+/// 节点会执行的全部动作。这是一个封闭集合：任务里出现别的名字，服务器和节点都拒绝。
+///
+/// 刻意没有「执行任意代码」「执行系统命令」这类动作。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Action {
+    /// 在游戏终端输入 `status`，读出余额与名望。
+    ObserveStatus,
+    /// 截图。
+    ObserveShot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// 读取页面上的只读信息。
+    ObservePage {
+        #[serde(default)]
+        fields: Vec<String>,
+    },
+    /// 打开游戏内的应用。
+    AppOpen { app: String },
+    /// 关闭游戏内的应用。
+    AppClose { app: String },
+    /// 在终端输入一条命令。是否允许由护栏 G1 判断。
+    TerminalCmd { cmd: String },
+    /// 点击一个界面元素。
+    UiClick {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// 在输入框里输入文字。先聚焦，再逐字符发送按键。
+    UiType { selector: String, text: String },
+    /// 调用浏览器扩展提供的函数。
+    HelperCall {
+        #[serde(rename = "fn")]
+        func: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// 执行已审核的脚本。脚本在节点侧展开为基本动作。
+    Playbook {
+        name: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// 等待。
+    Wait { ms: u64 },
+}
+
+impl Action {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::ObserveStatus => "observe_status",
+            Action::ObserveShot { .. } => "observe_shot",
+            Action::ObservePage { .. } => "observe_page",
+            Action::AppOpen { .. } => "app_open",
+            Action::AppClose { .. } => "app_close",
+            Action::TerminalCmd { .. } => "terminal_cmd",
+            Action::UiClick { .. } => "ui_click",
+            Action::UiType { .. } => "ui_type",
+            Action::HelperCall { .. } => "helper_call",
+            Action::Playbook { .. } => "playbook",
+            Action::Wait { .. } => "wait",
+        }
+    }
+
+    /// 只观察、不改变游戏状态的动作。
+    pub fn is_observation(&self) -> bool {
+        matches!(
+            self,
+            Action::ObserveStatus
+                | Action::ObserveShot { .. }
+                | Action::ObservePage { .. }
+                | Action::Wait { .. }
+        )
+    }
+
+    /// 用于「同一动作重复次数」计数的签名。
+    pub fn signature(&self) -> String {
+        match self {
+            Action::ObserveStatus => "observe_status".into(),
+            Action::ObserveShot { tag } => format!("observe_shot:{}", tag.clone().unwrap_or_default()),
+            Action::ObservePage { fields } => format!("observe_page:{}", fields.join(",")),
+            Action::AppOpen { app } => format!("app_open:{app}"),
+            Action::AppClose { app } => format!("app_close:{app}"),
+            Action::TerminalCmd { cmd } => format!("terminal_cmd:{}", cmd.trim().to_lowercase()),
+            Action::UiClick { selector, text } => format!(
+                "ui_click:{}:{}",
+                selector.clone().unwrap_or_default(),
+                text.clone().unwrap_or_default()
+            ),
+            Action::UiType { selector, text } => {
+                format!("ui_type:{selector}:{}", text.chars().take(32).collect::<String>())
+            }
+            Action::HelperCall { func, .. } => format!("helper_call:{func}"),
+            Action::Playbook { name, .. } => format!("playbook:{name}"),
+            Action::Wait { ms } => format!("wait:{ms}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 任务
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Daily,
+    Market,
+    Mainline,
+    Observe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Blocked,
+    /// 执行到一半出错，无法确定是否已经对游戏产生写入。绝不自动重发。
+    Unknown,
+}
+
+impl TaskState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskState::Queued => "queued",
+            TaskState::Running => "running",
+            TaskState::Done => "done",
+            TaskState::Failed => "failed",
+            TaskState::Blocked => "blocked",
+            TaskState::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => TaskState::Queued,
+            "running" => TaskState::Running,
+            "done" => TaskState::Done,
+            "failed" => TaskState::Failed,
+            "blocked" => TaskState::Blocked,
+            "unknown" => TaskState::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub request_key: String,
+    pub account: String,
+    pub kind: TaskKind,
+    pub actions: Vec<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Value>,
+    #[serde(default = "default_max_actions")]
+    pub max_actions: u32,
+}
+
+fn default_max_actions() -> u32 {
+    60
+}
+
+impl Task {
+    /// 动作数量是否超过任务自带的上限，或超过策略上限。
+    pub fn too_long(&self, policy_max: u32) -> bool {
+        let limit = self.max_actions.min(policy_max);
+        self.actions.len() as u32 > limit
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Evidence {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<String>,
+    pub at: i64,
+}
+
+// ---------------------------------------------------------------------------
+// 账号
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountMode {
+    Automation,
+    Disabled,
+}
+
+impl AccountMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccountMode::Automation => "automation",
+            AccountMode::Disabled => "disabled",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "disabled" => AccountMode::Disabled,
+            _ => AccountMode::Automation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Idle,
+    Running,
+    Blocked,
+    Cooldown,
+}
+
+impl AccountState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccountState::Idle => "idle",
+            AccountState::Running => "running",
+            AccountState::Blocked => "blocked",
+            AccountState::Cooldown => "cooldown",
+        }
+    }
+}
+
+/// 节点每次心跳上报的一项：某个账号环境现在是否健康。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub account: String,
+    pub env_id: String,
+    pub cdp_up: bool,
+    pub helper_loaded: bool,
+    pub alarm_count: u32,
+    pub url: String,
+    pub at: i64,
+}
+
+// ---------------------------------------------------------------------------
+// 护栏策略
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardPolicy {
+    pub version: u32,
+    pub max_actions_per_task: u32,
+    pub max_same_action: u32,
+    pub max_same_click: u32,
+    pub max_keys_per_minute: u32,
+    pub max_no_progress: u32,
+    /// 终端命令黑名单。命中即拒绝（G1）。默认只有 restore。
+    pub deny_terminal: Vec<String>,
+    /// 要输入的文字里出现这些词即拒绝（G2）。
+    pub danger_words: Vec<String>,
+    /// 单独的确认词（G3 的一部分）。
+    pub confirm_words: Vec<String>,
+    /// 最近页面输出里出现这些词时，确认词被拒（G3）。
+    pub warning_words: Vec<String>,
+    pub allowed_apps: Vec<String>,
+}
+
+impl Default for GuardPolicy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            max_actions_per_task: 60,
+            max_same_action: 5,
+            max_same_click: 5,
+            max_keys_per_minute: 120,
+            max_no_progress: 2,
+            deny_terminal: vec!["restore".into()],
+            danger_words: vec![
+                "restore".into(),
+                "reset".into(),
+                "confirm".into(),
+                "delete".into(),
+                "wipe".into(),
+            ],
+            confirm_words: vec![
+                "y".into(),
+                "yes".into(),
+                "确认".into(),
+                "确定".into(),
+                "ok".into(),
+            ],
+            warning_words: vec![
+                "warning".into(),
+                "永久".into(),
+                "删除".into(),
+                "重置".into(),
+            ],
+            allowed_apps: vec![
+                "TERMINAL".into(),
+                "GAME_CENTER".into(),
+                "MESSENGER".into(),
+                "LOADOUT".into(),
+                "MARKET".into(),
+            ],
+        }
+    }
+}
+
+impl GuardPolicy {
+    /// G1：终端命令是否被拒绝。只看第一个词，忽略大小写。
+    pub fn denied_terminal(&self, cmd: &str) -> Option<String> {
+        let normalized = cmd.trim().to_lowercase();
+        let first = normalized.split_whitespace().next().unwrap_or("");
+        self.deny_terminal
+            .iter()
+            .find(|w| first == w.to_lowercase() || normalized == w.to_lowercase())
+            .cloned()
+    }
+
+    /// G2 + G3：要输入的文字是否危险。
+    /// `recent` 是最近三步页面上看到的文字。
+    pub fn dangerous_typing(&self, text: &str, recent: &[String]) -> Option<&'static str> {
+        let normalized = text.trim().to_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        // G2
+        for w in &self.danger_words {
+            if normalized.contains(&w.to_lowercase()) {
+                return Some("G2");
+            }
+        }
+        // G3：单独的确认词，且最近输出里有告警字样
+        let is_confirm = self
+            .confirm_words
+            .iter()
+            .any(|w| normalized == w.to_lowercase());
+        if is_confirm {
+            let haystack = recent.join(" ").to_lowercase();
+            if self
+                .warning_words
+                .iter()
+                .any(|w| haystack.contains(&w.to_lowercase()))
+            {
+                return Some("G3");
+            }
+        }
+        None
+    }
+
+    pub fn app_allowed(&self, app: &str) -> bool {
+        self.allowed_apps
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(app.trim()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 节点 ↔ 服务器 消息
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum NodeMsg {
+    #[serde(rename_all = "camelCase")]
+    Hello {
+        node_id: String,
+        version: String,
+        policy_version: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    Beat { at: i64, snapshots: Vec<Snapshot> },
+    Claim,
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        task_id: String,
+        step: u32,
+        note: String,
+        #[serde(default)]
+        evidence: Vec<Evidence>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Receipt {
+        task_id: String,
+        state: TaskState,
+        result: Value,
+        #[serde(default)]
+        evidence: Vec<Evidence>,
+        /// 节点本地的回执序号，服务器用它在 ack 里确认。
+        seq: i64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Guard {
+        level: String,
+        rule: String,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    /// 对 claim 的应答。
+    #[serde(rename_all = "camelCase")]
+    Task {
+        #[serde(default)]
+        task: Option<Task>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Control { op: String, #[serde(default)] task_id: Option<String> },
+    #[serde(rename_all = "camelCase")]
+    Policy { policy: GuardPolicy },
+    #[serde(rename_all = "camelCase")]
+    Ack { seq: i64 },
+    #[serde(rename_all = "camelCase")]
+    Error { message: String },
+}
+
+// ---------------------------------------------------------------------------
+// 工具
+// ---------------------------------------------------------------------------
+
+/// 粗略估算 token 数：中文按字符算，英文按四字符一个。只用于「输入太长直接拒绝」。
+pub fn approx_tokens(text: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if ch as u32 >= 0x2E80 {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk + other / 4 + 1
+}
+
+/// 校验任务的动作与账号模式是否合法。服务器入队前和节点执行前都会调用。
+pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) -> Result<(), String> {
+    if task.actions.is_empty() {
+        return Err("任务没有任何动作".into());
+    }
+    if task.too_long(policy.max_actions_per_task) {
+        return Err(format!(
+            "动作数 {} 超过上限 {}",
+            task.actions.len(),
+            policy.max_actions_per_task.min(task.max_actions)
+        ));
+    }
+    for a in &task.actions {
+        match a {
+            Action::TerminalCmd { cmd } if policy.denied_terminal(cmd).is_some() => {
+                return Err(format!("终端命令被禁止：{cmd}"));
+            }
+            Action::AppOpen { app } | Action::AppClose { app } if !policy.app_allowed(app) => {
+                return Err(format!("应用不在允许列表：{app}"));
+            }
+            Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
+            _ => {}
+        }
+        if account_frozen && !a.is_observation() {
+            return Err(format!("账号已冻结，不允许动作 {}", a.name()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_roundtrip() {
+        let a = Action::TerminalCmd {
+            cmd: "daily".into(),
+        };
+        let j = serde_json::to_value(&a).unwrap();
+        assert_eq!(j["do"], "terminal_cmd");
+        assert_eq!(j["cmd"], "daily");
+        let back: Action = serde_json::from_value(j).unwrap();
+        assert_eq!(a, back);
+    }
+
+    #[test]
+    fn helper_call_uses_fn_key() {
+        let a = Action::HelperCall {
+            func: "__cor3RefreshAllMarketsSequential".into(),
+            args: Value::Null,
+        };
+        let j = serde_json::to_value(&a).unwrap();
+        assert_eq!(j["fn"], "__cor3RefreshAllMarketsSequential");
+    }
+
+    #[test]
+    fn terminal_blacklist_only_restore() {
+        let p = GuardPolicy::default();
+        assert!(p.denied_terminal("restore").is_some());
+        assert!(p.denied_terminal("  RESTORE ").is_some());
+        assert!(p.denied_terminal("restore now").is_some());
+        assert!(p.denied_terminal("status").is_none());
+        assert!(p.denied_terminal("connect 1.2.3.4").is_none());
+        assert!(p.denied_terminal("whatever-new-command").is_none());
+    }
+
+    #[test]
+    fn typing_danger_and_confirm() {
+        let p = GuardPolicy::default();
+        assert_eq!(p.dangerous_typing("restore", &[]), Some("G2"));
+        assert_eq!(
+            p.dangerous_typing("y", &["WARNING: 此操作将永久删除".into()]),
+            Some("G3")
+        );
+        // 没有告警上下文时，单个 y 是允许的（例如回答普通提问）
+        assert_eq!(p.dangerous_typing("y", &["任务完成".into()]), None);
+        assert_eq!(p.dangerous_typing("Chris", &[]), None);
+    }
+
+    #[test]
+    fn task_validation() {
+        let p = GuardPolicy::default();
+        let mut t = Task {
+            id: "t1".into(),
+            request_key: "k".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Daily,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        assert!(validate_task(&t, &p, false).is_ok());
+        assert!(validate_task(&t, &p, true).is_ok()); // 观察动作在冻结时也允许
+
+        t.actions.push(Action::TerminalCmd {
+            cmd: "restore".into(),
+        });
+        assert!(validate_task(&t, &p, false).is_err());
+    }
+
+    #[test]
+    fn message_wire_format() {
+        let m = NodeMsg::Beat {
+            at: 1,
+            snapshots: vec![],
+        };
+        let j = serde_json::to_value(&m).unwrap();
+        assert_eq!(j["t"], "beat");
+        let t = ServerMsg::Ack { seq: 7 };
+        assert_eq!(serde_json::to_value(&t).unwrap()["t"], "ack");
+    }
+}

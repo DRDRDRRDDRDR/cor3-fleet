@@ -1,0 +1,435 @@
+//! HTTP 与 WebSocket 接口。
+
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use cor3_common::{AccountMode, GuardPolicy, NodeMsg, ServerMsg, Task, TaskState};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::panel;
+use crate::store::AccountRow;
+use crate::AppState;
+
+// ---------------------------------------------------------------------------
+// 鉴权
+// ---------------------------------------------------------------------------
+
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+
+fn admin_ok(st: &AppState, headers: &HeaderMap) -> bool {
+    let got = bearer(headers);
+    !st.admin_token.is_empty() && got == st.admin_token
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// 路由
+// ---------------------------------------------------------------------------
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(panel_handler))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/api/node/register", post(register))
+        .route("/api/node/ws", get(ws_upgrade))
+        .route("/api/admin/overview", get(overview))
+        .route("/api/admin/accounts", post(upsert_account))
+        .route("/api/admin/tasks", post(create_task))
+        .route("/api/admin/control", post(control))
+        .route("/api/admin/policies", put(set_policy))
+        .route("/api/planner/run", post(run_planner))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// 节点注册
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterReq {
+    node_id: String,
+    version: String,
+    env_ids: Vec<String>,
+    register_code: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterResp {
+    token: String,
+    policy_version: u32,
+}
+
+async fn register(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<RegisterReq>,
+) -> Result<Json<RegisterResp>, Response> {
+    if !st.register_code.is_empty() && req.register_code != st.register_code {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error":"bad register code"}))).into_response());
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let hash = crate::hash_token(&token);
+    let now = chrono::Utc::now().timestamp();
+    let node = st.store.register_node(&req.node_id, &hash, &req.version, req.env_ids.clone(), now);
+    st.store.push_event(
+        &format!("node:{}", req.node_id),
+        "node.registered",
+        None,
+        None,
+        json!({"version": req.version, "envIds": req.env_ids}),
+        now,
+    );
+    tracing::info!(node = %req.node_id, "节点注册");
+    Ok(Json(RegisterResp {
+        token,
+        policy_version: node.policy_version,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+async fn ws_upgrade(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = bearer(&headers).to_string();
+    if token.is_empty() {
+        return unauthorized();
+    }
+    let hash = crate::hash_token(&token);
+    let node_id = st.store.with(|db| {
+        db.nodes
+            .values()
+            .find(|n| n.token_hash == hash)
+            .map(|n| n.node_id.clone())
+    });
+    let Some(node_id) = node_id else {
+        return unauthorized();
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, st, node_id))
+}
+
+async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String) {
+    tracing::info!(node = %node_id, "节点连接");
+    let policy = st.store.policy();
+
+    // 连上先把当前策略推给节点
+    let hello = ServerMsg::Policy { policy };
+    if let Ok(txt) = serde_json::to_string(&hello) {
+        let _ = socket.send(Message::Text(txt.into())).await;
+    }
+
+    loop {
+        let msg = match socket.recv().await {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => {
+                tracing::warn!(node = %node_id, error = %e, "连接出错");
+                break;
+            }
+            None => break,
+        };
+
+        let text = match msg {
+            Message::Text(t) => t.to_string(),
+            Message::Close(_) => break,
+            _ => continue,
+        };
+
+        let parsed: NodeMsg = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(node = %node_id, error = %e, "无法解析节点消息");
+                let err = ServerMsg::Error {
+                    message: format!("无法解析消息：{e}"),
+                };
+                if let Ok(t) = serde_json::to_string(&err) {
+                    let _ = socket.send(Message::Text(t.into())).await;
+                }
+                continue;
+            }
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        match parsed {
+            NodeMsg::Hello { policy_version, .. } => {
+                st.store.touch_node(&node_id, now);
+                tracing::info!(node = %node_id, policy_version, "hello");
+                if policy_version < st.store.policy().version {
+                    let m = ServerMsg::Policy {
+                        policy: st.store.policy(),
+                    };
+                    if let Ok(t) = serde_json::to_string(&m) {
+                        let _ = socket.send(Message::Text(t.into())).await;
+                    }
+                }
+            }
+            NodeMsg::Beat { snapshots, .. } => {
+                st.store.touch_node(&node_id, now);
+                for s in snapshots {
+                    st.store.push_event(
+                        &format!("node:{node_id}"),
+                        "node.beat",
+                        None,
+                        Some(&s.account),
+                        json!({
+                            "cdpUp": s.cdp_up, "helperLoaded": s.helper_loaded,
+                            "alarmCount": s.alarm_count, "url": s.url,
+                        }),
+                        now,
+                    );
+                }
+            }
+            NodeMsg::Claim => {
+                let max_actions = st.store.policy().max_actions_per_task;
+                let task = st.store.claim_for_node(&node_id, now, max_actions);
+                if let Some(t) = &task {
+                    tracing::info!(node = %node_id, task = %t.id, account = %t.account, "下发任务");
+                }
+                let reply = ServerMsg::Task { task };
+                if let Ok(t) = serde_json::to_string(&reply) {
+                    if socket.send(Message::Text(t.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            NodeMsg::Progress {
+                task_id,
+                step,
+                note,
+                evidence,
+            } => {
+                st.store.push_event(
+                    &format!("node:{node_id}"),
+                    "task.progress",
+                    Some(&task_id),
+                    None,
+                    json!({"step": step, "note": note, "evidence": evidence}),
+                    now,
+                );
+            }
+            NodeMsg::Receipt {
+                task_id,
+                state,
+                result,
+                evidence,
+                seq,
+            } => {
+                let evidence_json: Vec<Value> = evidence
+                    .iter()
+                    .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+                    .collect();
+                st.store
+                    .finish_task(&task_id, state, result, evidence_json, now);
+                let ack = ServerMsg::Ack { seq };
+                if let Ok(t) = serde_json::to_string(&ack) {
+                    let _ = socket.send(Message::Text(t.into())).await;
+                }
+            }
+            NodeMsg::Guard {
+                level,
+                rule,
+                task_id,
+                account,
+                detail,
+            } => {
+                st.store.push_event(
+                    &format!("node:{node_id}"),
+                    "guard",
+                    task_id.as_deref(),
+                    account.as_deref(),
+                    json!({"level": level, "rule": rule, "detail": detail}),
+                    now,
+                );
+                if level == "critical" {
+                    st.store.set_paused(true, &format!("{rule}: {detail}"));
+                    tracing::error!(node = %node_id, rule, detail, "严重护栏事件，全局暂停");
+                    let ctl = ServerMsg::Control {
+                        op: "pause".into(),
+                        task_id: None,
+                    };
+                    if let Ok(t) = serde_json::to_string(&ctl) {
+                        let _ = socket.send(Message::Text(t.into())).await;
+                    }
+                }
+            }
+        }
+    }
+    tracing::info!(node = %node_id, "节点断开");
+}
+
+// ---------------------------------------------------------------------------
+// 管理接口
+// ---------------------------------------------------------------------------
+
+async fn overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    Json(st.store.overview()).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountReq {
+    alias: String,
+    node_id: String,
+    env_id: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    frozen: Option<bool>,
+}
+
+async fn upsert_account(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AccountReq>,
+) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let mode = req
+        .mode
+        .unwrap_or_else(|| AccountMode::Automation.as_str().to_string());
+    st.store.upsert_account(AccountRow {
+        alias: req.alias.clone(),
+        node_id: req.node_id.clone(),
+        env_id: req.env_id.clone(),
+        read_only: req.frozen.unwrap_or(false),
+        mode,
+        state: "idle".into(),
+        last_status: None,
+        last_task_at: None,
+        no_progress: 0,
+    });
+    st.store.push_event(
+        "admin",
+        "account.upsert",
+        None,
+        Some(&req.alias),
+        json!({"nodeId": req.node_id, "envId": req.env_id}),
+        chrono::Utc::now().timestamp(),
+    );
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn create_task(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(task): Json<Task>,
+) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let policy = st.store.policy();
+    let frozen = st
+        .store
+        .account(&task.account)
+        .map(|a| a.read_only)
+        .unwrap_or(false);
+    if let Err(e) = cor3_common::validate_task(&task, &policy, frozen) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let row = st.store.enqueue(task, chrono::Utc::now().timestamp());
+    Json(json!({"ok": true, "id": row.task.id, "state": row.state})).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlReq {
+    op: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn control(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ControlReq>,
+) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    match req.op.as_str() {
+        "pause" => st.store.set_paused(true, &req.reason),
+        "resume" => st.store.set_paused(false, &req.reason),
+        "revoke" => {
+            if let Some(id) = &req.task_id {
+                st.store.set_task_state(id, "blocked");
+                st.store.push_event(
+                    "admin",
+                    "task.revoked",
+                    Some(id),
+                    None,
+                    json!({"reason": req.reason}),
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+        }
+        other => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("未知操作 {other}")})))
+                .into_response()
+        }
+    }
+    Json(json!({"ok": true, "paused": st.store.paused()})).into_response()
+}
+
+async fn set_policy(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut policy): Json<GuardPolicy>,
+) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    policy.version = st.store.policy().version + 1;
+    st.store.set_policy(policy.clone());
+    st.store.push_event(
+        "admin",
+        "policy.updated",
+        None,
+        None,
+        serde_json::to_value(&policy).unwrap_or(Value::Null),
+        chrono::Utc::now().timestamp(),
+    );
+    Json(json!({"ok": true, "version": policy.version})).into_response()
+}
+
+async fn run_planner(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    match crate::planner::run_once(&st).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})).into_response(),
+    }
+}
+
+async fn panel_handler() -> Html<String> {
+    Html(panel::PAGE.to_string())
+}
+
+// 让编译器知道 TaskState 被用于解析回执
+#[allow(dead_code)]
+fn _assert_state(_: TaskState) {}

@@ -1,0 +1,131 @@
+# cor3-fleet
+
+六个 COR3 账号的自动化系统：**网关 + 总管在一台服务器上，指纹浏览器分散在其它机器上，由服务器管理的独立软件操作。**
+
+全部 Rust。没有 Agent 宿主，没有子会话，模型不碰键盘。
+
+## 结构
+
+```
+crates/
+  common/    共用的数据结构与护栏规则（纯逻辑，可单测）
+  gateway/   网关：OpenAI 兼容入口，模型白名单、预算、输入长度上限
+  server/    服务器程序：状态库、任务队列、总管、只读面板，内嵌网关
+  node/      节点：连接服务器，操作本机指纹浏览器，护栏 + 执行器
+schemas/     任务、动作、总管输出的 JSON Schema
+playbooks/   已审核的脚本（动作序列）
+docs/        交接文档：复盘与游戏知识
+```
+
+## 已实现
+
+| 部分 | 状态 |
+|---|---|
+| 动作表与任务校验 | 完成，24 个单元测试 |
+| 护栏 G1–G9 | 完成，每条一个测试 |
+| 网关：白名单、预算、长度上限、上游转发、费用日志 | 完成 |
+| 服务器：注册、长连接、心跳、任务领取、回执、账本、事件、暂停 | 完成 |
+| 总管：组装输入、调模型、校验输出、入队 | 完成 |
+| 节点：指纹浏览器接口、CDP、执行器、扩展桥（开关写入 / 定时器检查） | 执行器与 CDP 完成；扩展桥为下一步 |
+| 面板 | 完成，只读，含全局暂停横幅与需填理由的恢复 |
+
+## 还没做
+
+- 扩展桥：向 `chrome.storage.sync` 写开关、检查 `chrome.alarms`、30 分钟维持。
+- 脚本库目前是 JSON（`playbooks/*.json`），不是 YAML。
+- Windows 服务封装：现在以控制台程序运行，可用计划任务或 `sc` 包装。
+- 游戏主线的具体脚本：需要按攻略逐个实测补齐。
+
+## 构建
+
+需要 Rust 1.80 以上。本机是 `x86_64-pc-windows-gnu` 工具链，如果出现 `dlltool could not create import library`，说明缺少 binutils 的 `as.exe`：把 mingw binutils 的 `as.exe` 与 `ld.exe` 放进 PATH 即可。
+
+```bash
+cargo build --release
+# 产物
+# target/release/cor3-server(.exe)
+# target/release/cor3-node(.exe)
+```
+
+## 运行
+
+### 1. 服务器
+
+```bash
+export COR3_LISTEN=0.0.0.0:8421
+export COR3_STATE=./cor3-state.json
+export COR3_ADMIN_TOKEN=<管理员令牌，至少 8 位>
+export COR3_REGISTER_CODE=<节点注册码>
+export COR3_GATEWAY_CONFIG=./gateway.json
+export COR3_MODEL=deepseek-v4-1-flash
+export COR3_PLANNER=on
+export COR3_PLANNER_INTERVAL_SECS=600
+./cor3-server
+```
+
+浏览器打开 `http://<服务器>:8421/`，填入管理员令牌，就是只读面板。
+
+`gateway.json` 见 `configs/gateway.example.json`：供应商列表、允许的模型、每日预算、输入长度上限。
+
+### 2. 节点
+
+```bash
+./cor3-node node.json
+```
+
+`node.json` 见 `configs/node.example.json`。第一次启动会用注册码换节点令牌，写进 `tokenFile`。
+
+节点只做出站连接，不需要公网 IP，不需要开放端口。
+
+### 3. 登记账号
+
+```bash
+curl -X POST http://<服务器>:8421/api/admin/accounts \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"alias":"seq1","nodeId":"node-a","envId":"<环境ID>","mode":"automation","frozen":false}'
+```
+
+### 4. 手动下发一个任务（调试用）
+
+```bash
+curl -X POST http://<服务器>:8421/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"t1","requestKey":"seq1/manual/1","account":"seq1","kind":"observe","actions":[{"do":"observe_status"}]}'
+```
+
+### 5. 触发一次总管
+
+```bash
+curl -X POST http://<服务器>:8421/api/planner/run -H "Authorization: Bearer $COR3_ADMIN_TOKEN"
+```
+
+## 护栏
+
+| 编号 | 规则 |
+|---|---|
+| G1 | 终端命令黑名单：只拦 `restore`，其它命令（包括未知命令）都放行 |
+| G2 | 输入文字里出现 restore / reset / confirm / delete / wipe 即拒绝 |
+| G3 | 单独的确认词（y / yes / 确认 / 确定 / ok）且最近三步页面出现 WARNING / 永久 / 删除 / 重置时拒绝 |
+| G4 | 冻结账号只允许观察动作 |
+| G5 | 每任务最多 60 个动作 |
+| G6 | 同一动作最多重复 5 次 |
+| G7 | 同一位置最多点击 5 次 |
+| G8 | 每分钟最多 120 次按键 |
+| G9 | 同一账号连续 2 个任务没有进展 → blocked |
+
+G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止领任务；服务器进入全局暂停，面板出现红色横幅，只能由人填理由后恢复。
+
+## 协议
+
+节点与服务器之间是一条 WebSocket，JSON 消息，`t` 字段区分类型：
+
+- 节点 → 服务器：`hello`、`beat`、`claim`、`progress`、`receipt`、`guard`
+- 服务器 → 节点：`task`、`control`、`policy`、`ack`、`error`
+
+回执先落盘再上传，收到 `ack` 才算送达；结果为 `unknown` 的任务不会被自动重发。
+
+## 许可
+
+私有项目，未授权请勿使用。
