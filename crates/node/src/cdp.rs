@@ -17,14 +17,31 @@ pub struct Cdp {
 
 impl Cdp {
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let (ws, _) = connect_async(ws_url)
-            .await
-            .with_context(|| format!("连不上调试地址 {ws_url}"))?;
+        // 必须带超时：连 service worker 时如果 worker 处于休眠，
+        // 握手会一直挂着，整个任务就卡死在这里（B 机上真发生过）。
+        let (ws, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            connect_async(ws_url),
+        )
+        .await
+        .map_err(|_| anyhow!("连接调试地址超时（6 秒）：{ws_url}"))?
+        .with_context(|| format!("连不上调试地址 {ws_url}"))?;
         Ok(Self { ws, next: 1 })
     }
 
     pub async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        // 整个往返限时 20 秒。扩展的 worker 可能被系统挂起不回应，
+        // 没有这个上限，任务会永久停在 running。
         let id = self.next;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.rpc_inner(id, method, params),
+        )
+        .await
+        .map_err(|_| anyhow!("调试命令 {method} 超时（20 秒）"))?
+    }
+
+    async fn rpc_inner(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let msg = json!({ "id": id, "method": method, "params": params });
         self.ws

@@ -116,11 +116,32 @@ pub fn tick(st: &Arc<AppState>, now: i64) -> usize {
     tick_with(st, now, &default_jobs())
 }
 
+/// 队列里的任务最多待多久。超过就作废，不再补跑。
+///
+/// 节点离线一小时再回来，把一小时的「刷新市场」全补一遍没有意义：
+/// 数据是过期的，还会把账号堵在队列里，耽误当下的活。
+const STALE_QUEUE_SECS: i64 = 1800;
+
 pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
     // 先回收卡住的任务，否则一个断线的任务会把账号永久堵住
     let reaped = st.store.reap_stuck(now, 900);
     if reaped > 0 {
         tracing::warn!(count = reaped, "回收了超时任务");
+    }
+
+    // 全局暂停时不派活。之前照发的后果是：暂停期间队列越攒越长，
+    // 人一恢复，六个账号十几个任务同时涌出去，护栏和超时一起炸。
+    if st.store.paused() {
+        tracing::debug!("全局暂停中，本轮不派任务");
+        return 0;
+    }
+
+    // 节点长时间没来领的任务就地作废，别在恢复后补跑过期数据
+    let expired = st
+        .store
+        .cancel_queued(now, STALE_QUEUE_SECS, "排队超时，节点长时间未领取");
+    if expired > 0 {
+        tracing::warn!(count = expired, "撤销了过期排队任务");
     }
 
     let mut created = 0;
@@ -192,6 +213,52 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::LlmClient;
+    use crate::store::{AccountRow, Store};
+
+    fn app(name: &str) -> Arc<AppState> {
+        let p = std::env::temp_dir().join(format!("cor3-sched-{name}.json"));
+        let _ = std::fs::remove_file(&p);
+        let store = Store::open(p).expect("状态库");
+        let dir = std::env::temp_dir().join(format!("cor3-sched-{name}-pb"));
+        AppState::new(
+            store,
+            LlmClient::new("http://127.0.0.1:1/v1", None),
+            "admin-token",
+            "code",
+            "test-model",
+            dir.clone(),
+            dir,
+        )
+    }
+
+    fn account(alias: &str) -> AccountRow {
+        AccountRow {
+            alias: alias.into(),
+            node_id: "node-a".into(),
+            env_id: format!("env-{alias}"),
+            read_only: false,
+            mode: "automation".into(),
+            state: "idle".into(),
+            last_status: None,
+            last_task_at: None,
+            no_progress: 0,
+        }
+    }
+
+    fn one_job() -> Vec<Job> {
+        vec![Job {
+            name: "monitor",
+            every_secs: 600,
+            kind: TaskKind::Observe,
+            actions: vec![Action::ObserveStatus],
+            min_gap_secs: 0,
+        }]
+    }
+
+    fn states(st: &Arc<AppState>) -> Vec<String> {
+        st.store.tasks().into_iter().map(|t| t.state).collect()
+    }
 
     #[test]
     fn default_plan_has_no_refresh_actions() {
@@ -207,5 +274,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paused_scheduler_dispatches_nothing() {
+        let st = app("paused");
+        st.store.upsert_account(account("seq1"));
+        st.store.set_paused(true, "测试");
+
+        assert_eq!(tick_with(&st, 1_000, &one_job()), 0);
+        assert!(st.store.tasks().is_empty(), "暂停期间不该留下任何任务");
+
+        // 恢复后只按当前时间槽发一条，不会把暂停期间的补回来
+        st.store.set_paused(false, "恢复");
+        assert_eq!(tick_with(&st, 1_000, &one_job()), 1);
+        assert_eq!(states(&st), vec!["queued".to_string()]);
+    }
+
+    #[test]
+    fn stale_queued_tasks_are_cancelled_not_run() {
+        let st = app("stale");
+        st.store.upsert_account(account("seq1"));
+        st.store.enqueue(
+            Task {
+                id: "seq1-monitor-0".into(),
+                request_key: "seq1/monitor/0".into(),
+                account: "seq1".into(),
+                kind: TaskKind::Observe,
+                actions: vec![Action::ObserveStatus],
+                expect: None,
+                max_actions: 20,
+            },
+            0,
+        );
+
+        // 过了排队上限才轮到调度器：旧任务作废，本轮按新时间槽重新排
+        let created = tick_with(&st, STALE_QUEUE_SECS + 10, &one_job());
+        assert_eq!(created, 1);
+        let rows = st.store.tasks();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, "cancelled");
+        assert_eq!(rows[1].state, "queued");
     }
 }

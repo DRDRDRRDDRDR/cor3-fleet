@@ -29,8 +29,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]
+# 不用 fat LTO：这台 6 核机器上它把一次编译从 4 分钟拖到 40 分钟以上，
+# 而收益只是可执行文件小几 MB。thin LTO 足够。
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true

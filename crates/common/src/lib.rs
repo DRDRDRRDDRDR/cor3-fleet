@@ -230,6 +230,8 @@ pub enum TaskState {
     Blocked,
     /// 执行到一半出错，无法确定是否已经对游戏产生写入。绝不自动重发。
     Unknown,
+    /// 排队中就被撤销，从未下发到节点。不算失败，不进连续无进展计数。
+    Cancelled,
 }
 
 impl TaskState {
@@ -241,6 +243,7 @@ impl TaskState {
             TaskState::Failed => "failed",
             TaskState::Blocked => "blocked",
             TaskState::Unknown => "unknown",
+            TaskState::Cancelled => "cancelled",
         }
     }
 
@@ -252,6 +255,7 @@ impl TaskState {
             "failed" => TaskState::Failed,
             "blocked" => TaskState::Blocked,
             "unknown" => TaskState::Unknown,
+            "cancelled" => TaskState::Cancelled,
             _ => return None,
         })
     }
