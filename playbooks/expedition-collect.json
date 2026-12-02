@@ -1,0 +1,10 @@
+[
+  { "do": "observe_status" },
+  { "do": "helper_call", "fn": "__cor3RequestExpeditions" },
+  { "do": "wait", "ms": 3000 },
+  { "do": "helper_call", "fn": "__cor3RequestMercenaries" },
+  { "do": "wait", "ms": 3000 },
+  { "do": "helper_call", "fn": "__cor3CollectAll" },
+  { "do": "wait", "ms": 3000 },
+  { "do": "observe_status" }
+]

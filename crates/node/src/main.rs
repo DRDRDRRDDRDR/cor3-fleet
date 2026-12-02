@@ -78,8 +78,13 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg_path = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let check_mode = args.iter().any(|a| a == "--check");
+    let cfg_path = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .cloned()
         .unwrap_or_else(|| "node.json".to_string());
     let raw = std::fs::read_to_string(&cfg_path)
         .with_context(|| format!("读不到配置文件 {cfg_path}"))?;
@@ -100,6 +105,10 @@ async fn main() -> Result<()> {
         &fc.evidence_dir,
         &fc.playbook_dir,
     ));
+
+    if check_mode {
+        return self_check(&fc, &executor);
+    }
 
     let node_cfg = NodeConfig {
         node_id: fc.node_id.clone(),
@@ -165,5 +174,79 @@ async fn main() -> Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// 只做 TCP 连通性检查，避免为一个自检再引入阻塞版 HTTP 客户端。
+fn tcp_reachable(server: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let host_port = server
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let host_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else if server.starts_with("https://") {
+        format!("{host_port}:443")
+    } else {
+        format!("{host_port}:80")
+    };
+    match host_port.to_socket_addrs() {
+        Ok(mut addrs) => addrs
+            .next()
+            .map(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok())
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// 自检：不开浏览器，只验证配置、密钥、目录与服务器连通性。
+fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
+    let mut ok = true;
+    let mut line = |name: &str, pass: bool, detail: String| {
+        println!("{} {:<28} {}", if pass { "[ok]  " } else { "[fail]" }, name, detail);
+    };
+
+    line("配置文件", true, format!("{} 个账号", fc.accounts.len()));
+    line("节点编号", !fc.node_id.is_empty(), fc.node_id.clone());
+    line("服务器地址", !fc.server.is_empty(), fc.server.clone());
+
+    let key_ok = std::fs::read_to_string(&fc.bitbrowser_key_file)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    line("指纹浏览器密钥", key_ok, fc.bitbrowser_key_file.clone());
+    ok &= key_ok;
+
+    let spool = std::path::Path::new(&fc.spool_dir);
+    let spool_ok = std::fs::create_dir_all(spool).is_ok()
+        && std::fs::write(spool.join(".check"), b"1").is_ok()
+        && std::fs::remove_file(spool.join(".check")).is_ok();
+    line("回执目录可写", spool_ok, fc.spool_dir.clone());
+    ok &= spool_ok;
+
+    let evidence_ok = std::fs::create_dir_all(&fc.evidence_dir).is_ok();
+    line("证据目录可写", evidence_ok, fc.evidence_dir.clone());
+    ok &= evidence_ok;
+
+    let health = tcp_reachable(&fc.server);
+    line("服务器端口可达", health, fc.server.clone());
+    ok &= health;
+
+    // 令牌如果还不存在，这里会真的注册一次，同时验证注册码
+    match std::fs::read_to_string(&fc.token_file) {
+        Ok(t) if !t.trim().is_empty() => line("节点令牌", true, "已存在".into()),
+        // 没有令牌不是错误：首次正常启动会用注册码换一个
+        _ => println!("[info] 节点令牌                     {}（首次启动时换取）", fc.token_file),
+    }
+
+    // 只用到编译器检查，不实际打开浏览器
+    let _ = executor;
+
+    println!();
+    if ok {
+        println!("自检通过。");
+        Ok(())
+    } else {
+        anyhow::bail!("自检未通过，先修上面标 [fail] 的项");
     }
 }

@@ -76,3 +76,37 @@ pub fn hash_token(token: &str) -> String {
 pub fn build_router(state: Arc<AppState>) -> Router {
     api::router(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use cor3_common::Action;
+    use std::path::Path;
+
+    /// 脚本库里的每个脚本都必须能被解析成动作序列，且不能含清档命令。
+    #[test]
+    fn playbooks_parse_and_are_safe() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("playbooks 目录不存在") {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let actions: Vec<Action> = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("{} 解析失败：{e}", p.display()));
+            assert!(!actions.is_empty(), "{} 是空脚本", p.display());
+            for a in &actions {
+                if let Action::TerminalCmd { cmd } = a {
+                    assert!(
+                        !cmd.trim().eq_ignore_ascii_case("restore"),
+                        "{} 里出现了 restore",
+                        p.display()
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 5, "至少应当有 5 个脚本，实际 {checked}");
+    }
+}

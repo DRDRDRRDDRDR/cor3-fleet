@@ -607,17 +607,40 @@ impl Store {
                     }))
                     .collect()
             };
+            let today_start = chrono::Local::now()
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .map(|d| d.and_utc().timestamp())
+                .unwrap_or(0);
             let accounts: Vec<Value> = {
                 let mut v: Vec<&AccountRow> = db.accounts.values().collect();
                 v.sort_by(|a, b| a.alias.cmp(&b.alias));
                 v.iter()
-                    .map(|a| json!({
-                        "alias": a.alias, "nodeId": a.node_id, "envId": a.env_id,
-                        "mode": a.mode, "state": a.state, "frozen": a.read_only,
-                        "credits": a.last_status.as_ref().map(|s| s.credits),
-                        "renown": a.last_status.as_ref().map(|s| s.renown),
-                        "statusAt": a.last_status.as_ref().map(|s| s.at),
-                    }))
+                    .map(|a| {
+                        let today: i64 = db
+                            .ledger
+                            .iter()
+                            .filter(|l| l.account_alias == a.alias && l.at >= today_start)
+                            .map(|l| l.delta)
+                            .sum();
+                        let last = db
+                            .tasks
+                            .values()
+                            .filter(|t| t.task.account == a.alias)
+                            .max_by_key(|t| t.created_at);
+                        json!({
+                            "alias": a.alias, "nodeId": a.node_id, "envId": a.env_id,
+                            "mode": a.mode, "state": a.state, "frozen": a.read_only,
+                            "credits": a.last_status.as_ref().map(|s| s.credits),
+                            "renown": a.last_status.as_ref().map(|s| s.renown),
+                            "statusAt": a.last_status.as_ref().map(|s| s.at),
+                            "todayDelta": today,
+                            "lastTask": last.map(|t| json!({
+                                "id": t.task.id, "kind": t.task.kind,
+                                "state": t.state, "at": t.finished_at.or(Some(t.created_at)),
+                            })),
+                        })
+                    })
                     .collect()
             };
             let tasks: Vec<Value> = {

@@ -58,11 +58,18 @@ async function load(){
       <td class="mono">${(n.envIds||[]).length}</td>
       <td class="${n.online?'ok':'bad'}">${n.online?'在线':'离线'} · ${ago(n.lastSeen)}</td></tr>`).join('');
 
-  $('accounts').innerHTML = '<tr><th>账号</th><th>节点</th><th>模式</th><th>状态</th><th>余额</th><th>名望</th><th>读数时间</th></tr>' +
-    (data.accounts||[]).map(a => `<tr><td class="mono">${esc(a.alias)}</td><td class="mono">${esc(a.nodeId)}</td>
+  $('accounts').innerHTML = '<tr><th>账号</th><th>节点</th><th>模式</th><th>状态</th><th>余额</th><th>今日</th><th>名望</th><th>最近任务</th><th>读数时间</th></tr>' +
+    (data.accounts||[]).map(a => {
+      const d = a.todayDelta ?? 0;
+      const dtxt = (d > 0 ? '+' : '') + d;
+      const last = a.lastTask ? (a.lastTask.kind + ' ' + a.lastTask.state + ' · ' + ago(a.lastTask.at)) : '—';
+      return `<tr><td class="mono">${esc(a.alias)}</td><td class="mono">${esc(a.nodeId)}</td>
       <td>${esc(a.mode)}${a.frozen?' <span class="warn">冻结</span>':''}</td>
       <td class="${a.state==='blocked'?'bad':(a.state==='running'?'ok':'')}">${esc(a.state)}</td>
-      <td>${a.credits ?? '—'}</td><td>${a.renown ?? '—'}</td><td>${ago(a.statusAt)}</td></tr>`).join('');
+      <td>${a.credits ?? '—'}</td>
+      <td class="${d>0?'ok':(d<0?'bad':'')}">${dtxt}</td>
+      <td>${a.renown ?? '—'}</td><td class="mono">${esc(last)}</td><td>${ago(a.statusAt)}</td></tr>`;
+    }).join('');
 
   $('tasks').innerHTML = '<tr><th>任务</th><th>账号</th><th>类型</th><th>状态</th><th>创建</th></tr>' +
     (data.tasks||[]).slice(0,20).map(t => `<tr><td class="mono">${esc(t.id)}</td><td class="mono">${esc(t.account)}</td>
