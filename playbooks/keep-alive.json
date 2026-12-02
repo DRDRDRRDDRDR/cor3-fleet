@@ -1,0 +1,3 @@
+[
+  { "do": "ext_trigger", "kind": "keep_alive" }
+]

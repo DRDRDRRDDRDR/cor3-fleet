@@ -69,6 +69,27 @@ async fn main() -> Result<()> {
         tracing::info!(interval_secs = interval, "总管已启动");
     }
 
+    // 调度器：不依赖模型，保证基础循环一直转
+    if env_or("COR3_SCHEDULER", "on") == "on" {
+        let interval: u64 = env_or("COR3_SCHEDULER_INTERVAL_SECS", "30")
+            .parse()
+            .unwrap_or(30);
+        let st3 = st.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(interval));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let now = chrono::Utc::now().timestamp();
+                let n = cor3_server::scheduler::tick(&st3, now);
+                if n > 0 {
+                    tracing::info!(created = n, "调度器下发任务");
+                }
+            }
+        });
+        tracing::info!(interval_secs = interval, "调度器已启动");
+    }
+
     let app = build_router(st);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "服务器已启动");

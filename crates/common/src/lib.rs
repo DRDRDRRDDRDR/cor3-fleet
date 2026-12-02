@@ -52,6 +52,13 @@ pub enum Action {
         #[serde(default)]
         args: Value,
     },
+    /// 触发浏览器扩展里已经写好的一个工作流。
+    ///
+    /// `kind` 是封闭集合，只有下面五种，不接受自由文本：
+    /// `auto_jobs` 自动接单并解任务、`valuable_seller` 卖值钱物品、
+    /// `collect_all` 收远征与佣兵、`refresh_markets` 刷新四个市场数据、
+    /// `keep_alive` 防挂机保活。
+    ExtTrigger { kind: String },
     /// 执行已审核的脚本。脚本在节点侧展开为基本动作。
     Playbook {
         name: String,
@@ -74,10 +81,20 @@ impl Action {
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
             Action::HelperCall { .. } => "helper_call",
+            Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
             Action::Wait { .. } => "wait",
         }
     }
+
+    /// 扩展工作流的封闭清单。
+    pub const EXT_TRIGGERS: [&'static str; 5] = [
+        "auto_jobs",
+        "valuable_seller",
+        "collect_all",
+        "refresh_markets",
+        "keep_alive",
+    ];
 
     /// 只观察、不改变游戏状态的动作。
     pub fn is_observation(&self) -> bool {
@@ -108,6 +125,7 @@ impl Action {
                 format!("ui_type:{selector}:{}", text.chars().take(32).collect::<String>())
             }
             Action::HelperCall { func, .. } => format!("helper_call:{func}"),
+            Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),
             Action::Wait { ms } => format!("wait:{ms}"),
         }
@@ -551,6 +569,9 @@ pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) ->
             }
             Action::AppOpen { app } | Action::AppClose { app } if !policy.app_allowed(app) => {
                 return Err(format!("应用不在允许列表：{app}"));
+            }
+            Action::ExtTrigger { kind } if !Action::EXT_TRIGGERS.contains(&kind.as_str()) => {
+                return Err(format!("未知的扩展工作流：{kind}"));
             }
             Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
             _ => {}

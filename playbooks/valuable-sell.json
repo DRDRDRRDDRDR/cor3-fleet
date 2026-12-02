@@ -1,12 +1,5 @@
 [
-  { "do": "observe_status" },
-  { "do": "helper_call", "fn": "__cor3ValuableFileSearch" },
-  { "do": "wait", "ms": 4000 },
-  { "do": "helper_call", "fn": "__cor3ValuableLogSearch" },
-  { "do": "wait", "ms": 4000 },
-  { "do": "helper_call", "fn": "__cor3ValuableGetSellableItems" },
-  { "do": "observe_shot", "tag": "sellable" },
-  { "do": "helper_call", "fn": "__cor3ValuableSellItems" },
-  { "do": "wait", "ms": 3000 },
-  { "do": "observe_status" }
+  { "do": "ext_trigger", "kind": "valuable_seller" },
+  { "do": "wait", "ms": 30000 },
+  { "do": "observe_shot", "tag": "after-sell" }
 ]

@@ -1,10 +1,6 @@
 [
+  { "do": "ext_trigger", "kind": "auto_jobs" },
+  { "do": "wait", "ms": 8000 },
   { "do": "observe_status" },
-  { "do": "app_open", "app": "TERMINAL" },
-  { "do": "terminal_cmd", "cmd": "daily" },
-  { "do": "wait", "ms": 3000 },
-  { "do": "observe_shot", "tag": "daily-before" },
-  { "do": "wait", "ms": 15000 },
-  { "do": "observe_shot", "tag": "daily-after" },
-  { "do": "observe_status" }
+  { "do": "observe_shot", "tag": "after-jobs" }
 ]

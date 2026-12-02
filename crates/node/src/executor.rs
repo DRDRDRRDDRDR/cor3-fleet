@@ -132,6 +132,7 @@ impl Executor {
         let js = r#"(async () => {
   const want = {
     autoFinishAllJobsEnabled: true,
+    autoIceWallEnabled: false,
     autoChoose: true,
     autoChooseMerc: true,
     autoChooseUsolFirst: true,
@@ -142,25 +143,51 @@ impl Executor {
   };
   await chrome.storage.sync.set(want);
   const back = await chrome.storage.sync.get(Object.keys(want));
-  const missing = Object.keys(want).filter(k => back[k] !== want[k]);
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const missing = Object.keys(want).filter(k => !eq(back[k], want[k]));
   if (!chrome.alarms.getAll) return JSON.stringify({ missing, alarms: -1 });
   const alarms = await chrome.alarms.getAll();
   if (alarms.length === 0 && chrome.alarms.create) {
     chrome.alarms.create("autoFinishAllJobs", { periodInMinutes: 30 });
   }
   const after = await chrome.alarms.getAll();
-  return JSON.stringify({ missing, alarms: after.length });
+  // autoRefresh 不写，只查。它一旦为 true 扩展会自己刷市场页面，
+  // 那是唯一可能触发整页重载的开关，必须盯住而不是覆盖。
+  const risky = [];
+  const cur = await chrome.storage.sync.get(["autoRefresh", "autoIceWallEnabled"]);
+  if (cur.autoRefresh && Object.values(cur.autoRefresh).some(Boolean)) risky.push("autoRefresh=true");
+  if (cur.autoIceWallEnabled) risky.push("autoIceWallEnabled=true");
+  return JSON.stringify({ missing, risky, alarms: after.length });
 })()"#;
         let v = cdp.eval(js).await?;
         let text = v.as_str().unwrap_or("{}");
         let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-        let missing = parsed
+        let missing_keys: Vec<String> = parsed
             .get("missing")
             .and_then(Value::as_array)
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if missing > 0 {
-            return Err(anyhow!("有 {missing} 个开关写入后回读不一致"));
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing_keys.is_empty() {
+            return Err(anyhow!(
+                "开关写入后回读不一致：{}",
+                missing_keys.join(", ")
+            ));
+        }
+        let risky: Vec<String> = parsed
+            .get("risky")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !risky.is_empty() {
+            return Err(anyhow!(
+                "发现可能导致页面重载的开关是开着的：{}（不会自动改，需要人确认）",
+                risky.join(", ")
+            ));
         }
         let alarms = parsed.get("alarms").and_then(Value::as_i64).unwrap_or(0);
         Ok(ExtensionState {
@@ -236,7 +263,7 @@ impl Executor {
             }
 
             let step_result = self
-                .execute(action, &mut cdp, guard, &dir, &mut evidence, &mut status)
+                .execute(action, env_id, &mut cdp, guard, &dir, &mut evidence, &mut status)
                 .await;
 
             match step_result {
@@ -297,9 +324,11 @@ impl Executor {
         self.evidence_root.join(alias).join(day).join(task_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         action: &Action,
+        env_id: &str,
         cdp: &mut Cdp,
         guard: &mut Guard,
         dir: &Path,
@@ -418,6 +447,92 @@ impl Executor {
                 }
                 Ok(format!("type {} chars into {selector}", text.chars().count()))
             }
+            Action::ExtTrigger { kind } => {
+                // 只走扩展已经写好的工作流，不在页面里即兴拼逻辑。
+                match kind.as_str() {
+                    "auto_jobs" => {
+                        // 连扩展的后台，创建一次 alarm，让扩展自己跑完整的接单→解任务流程。
+                        // 同时强制关掉 ICE Wall 求解器：它卡住时会 reload 页面，会丢授权。
+                        let ws = self.bb.extension_target(env_id).await?;
+                        let mut sw = Cdp::connect(&ws).await?;
+                        let js = r#"(async () => {
+  await chrome.storage.sync.set({ autoFinishAllJobsEnabled: true, autoIceWallEnabled: false });
+  const before = await chrome.alarms.getAll();
+  await chrome.alarms.create("autoFinishAllJobs", { delayInMinutes: 0.05 });
+  const after = await chrome.alarms.getAll();
+  // 把扩展内部状态一起带出来，否则"触发了但没干活"根本查不出来
+  const loc = await chrome.storage.local.get([
+    "autoJobsRunning", "autoJobsQueue", "autoJobsTracker", "initialFetchDoneAt",
+    "autoJobsCompletedResults", "autoJobsLockedJobs"
+  ]);
+  const byStatus = {};
+  for (const j of (loc.autoJobsTracker || [])) {
+    const k = j.status || "unknown";
+    byStatus[k] = (byStatus[k] || 0) + 1;
+  }
+  const queuedNames = (loc.autoJobsQueue || []).slice(0, 6).map(j => j.name || j.jobId || "?");
+  return JSON.stringify({
+    hadAlarm: before.some(a => a.name === "autoFinishAllJobs"),
+    running: !!loc.autoJobsRunning,
+    queued: (loc.autoJobsQueue || []).length,
+    queuedNames,
+    byStatus,
+    locked: (loc.autoJobsLockedJobs || []).length,
+    initialFetch: !!loc.initialFetchDoneAt
+  });
+})()"#;
+                        let v = sw.eval(js).await?;
+                        Ok(format!("auto_jobs {v}"))
+                    }
+                    "valuable_seller" => {
+                        let js = r#"(() => {
+  window.postMessage({ type: "COR3_VALUABLE_START_SELLER", selectedServers: [], selectedDownloads: [] }, "*");
+  return true;
+})()"#;
+                        cdp.eval(js).await?;
+                        Ok("valuable_seller 已触发".into())
+                    }
+                    "collect_all" => {
+                        let js = r#"(() => {
+  if (typeof window.__cor3CollectAll !== "function") return false;
+  window.__cor3CollectAll();
+  return true;
+})()"#;
+                        let ok = cdp.eval(js).await?;
+                        if ok.as_bool() != Some(true) {
+                            return Err(anyhow!("页面上没有 __cor3CollectAll，扩展可能没加载"));
+                        }
+                        Ok("collect_all 已触发".into())
+                    }
+                    "refresh_markets" => {
+                        let js = r#"(() => {
+  if (typeof window.__cor3RefreshAllMarketsSequential !== "function") return false;
+  window.__cor3RefreshAllMarketsSequential();
+  return true;
+})()"#;
+                        let ok = cdp.eval(js).await?;
+                        if ok.as_bool() != Some(true) {
+                            return Err(anyhow!(
+                                "页面上没有 __cor3RefreshAllMarketsSequential，扩展可能没加载"
+                            ));
+                        }
+                        Ok("refresh_markets 已触发".into())
+                    }
+                    "keep_alive" => {
+                        let js = r#"(() => {
+  if (typeof window.__cor3KeepAlive !== "function") return false;
+  window.__cor3KeepAlive();
+  return true;
+})()"#;
+                        let ok = cdp.eval(js).await?;
+                        if ok.as_bool() != Some(true) {
+                            return Err(anyhow!("页面上没有 __cor3KeepAlive，扩展可能没加载"));
+                        }
+                        Ok("keep_alive 已触发".into())
+                    }
+                    other => Err(anyhow!("未知的扩展工作流：{other}")),
+                }
+            }
             Action::HelperCall { func, args } => {
                 let list = match args {
                     Value::Null => "[]".to_string(),
@@ -449,7 +564,7 @@ impl Executor {
                         continue;
                     };
                     guard.check(&step, false)?;
-                    let boxed = Box::pin(self.execute(&step, cdp, guard, dir, evidence, status));
+                    let boxed = Box::pin(self.execute(&step, env_id, cdp, guard, dir, evidence, status));
                     boxed.await.with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
                     ran += 1;
                 }

@@ -247,6 +247,47 @@ impl Store {
         })
     }
 
+    /// 回收卡住的任务：节点重启或断线后，running 任务没人回执，
+    /// 会一直占着账号，导致调度器再也派不进去。超过时限一律标失败。
+    pub fn reap_stuck(&self, now: i64, timeout_secs: i64) -> usize {
+        self.with(|db| {
+            let stuck: Vec<(String, String)> = db
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.state == TaskState::Running.as_str()
+                        && t.started_at
+                            .map(|s| now - s > timeout_secs)
+                            .unwrap_or(true)
+                })
+                .map(|t| (t.task.id.clone(), t.task.account.clone()))
+                .collect();
+
+            for (id, account) in &stuck {
+                if let Some(t) = db.tasks.get_mut(id) {
+                    t.state = TaskState::Failed.as_str().to_string();
+                    t.finished_at = Some(now);
+                    t.result = json!({"error": "任务超时，节点可能已断开或重启"});
+                }
+                if let Some(a) = db.accounts.get_mut(account) {
+                    if a.state == "running" {
+                        a.state = "idle".into();
+                    }
+                }
+            }
+            stuck.len()
+        })
+    }
+
+    /// 全部账号，按别名排序。
+    pub fn all_accounts(&self) -> Vec<AccountRow> {
+        self.with(|db| {
+            let mut v: Vec<AccountRow> = db.accounts.values().cloned().collect();
+            v.sort_by(|a, b| a.alias.cmp(&b.alias));
+            v
+        })
+    }
+
     pub fn account(&self, alias: &str) -> Option<AccountRow> {
         self.with(|db| db.accounts.get(alias).cloned())
     }

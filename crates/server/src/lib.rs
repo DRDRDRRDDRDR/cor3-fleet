@@ -4,6 +4,7 @@ pub mod api;
 pub mod llm;
 pub mod panel;
 pub mod planner;
+pub mod scheduler;
 pub mod store;
 
 use std::path::PathBuf;

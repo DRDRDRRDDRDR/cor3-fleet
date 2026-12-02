@@ -1,18 +1,5 @@
 [
-  { "do": "observe_status" },
-  { "do": "app_open", "app": "MARKET" },
-  { "do": "helper_call", "fn": "__cor3RefreshAllMarketsSequential" },
-  { "do": "wait", "ms": 6000 },
-  { "do": "observe_shot", "tag": "markets" },
-  { "do": "helper_call", "fn": "__cor3AutoJobGetMarketOptions" },
-  { "do": "observe_shot", "tag": "jobs" },
-
-  { "do": "helper_call", "fn": "__cor3AutoJobTake", "args": ["${jobId}"] },
-  { "do": "wait", "ms": 2500 },
-  { "do": "observe_shot", "tag": "job-taken" },
-  { "do": "helper_call", "fn": "__cor3AutoJobComplete", "args": ["${jobId}"] },
-  { "do": "wait", "ms": 2500 },
-  { "do": "observe_shot", "tag": "job-done" },
-
+  { "do": "ext_trigger", "kind": "refresh_markets" },
+  { "do": "wait", "ms": 20000 },
   { "do": "observe_status" }
 ]

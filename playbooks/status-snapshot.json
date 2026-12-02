@@ -1,5 +1,4 @@
 [
   { "do": "observe_status" },
-  { "do": "observe_shot", "tag": "snapshot" },
-  { "do": "observe_page", "fields": ["url", "progress", "helper"] }
+  { "do": "observe_shot", "tag": "snapshot" }
 ]
