@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cor3_common::{
     AccountMode, GuardPolicy, Task, TaskState,
@@ -140,6 +140,8 @@ pub struct Db {
 pub struct Store {
     inner: Mutex<Db>,
     path: PathBuf,
+    /// 待落盘的内容。每次写入只覆盖这一个槽，天然合并高频写。
+    pending: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Store {
@@ -151,16 +153,51 @@ impl Store {
         } else {
             Db::default()
         };
+        let pending = Arc::new(Mutex::new(None::<Vec<u8>>));
+        {
+            let slot = pending.clone();
+            let target = path.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let bytes = match slot.lock() {
+                    Ok(mut g) => g.take(),
+                    Err(_) => None,
+                };
+                if let Some(b) = bytes {
+                    if let Some(dir) = target.parent() {
+                        let _ = fs::create_dir_all(dir);
+                    }
+                    let tmp = target.with_extension("json.tmp");
+                    // 写完再改名，避免读到半个文件。不 sync_all，交给系统刷。
+                    if fs::write(&tmp, &b).is_ok() {
+                        let _ = fs::rename(&tmp, &target);
+                    }
+                }
+            });
+        }
         Ok(Self {
             inner: Mutex::new(db),
             path,
+            pending,
         })
     }
 
+    /// 改状态。序列化在锁内（必须），写盘交给后台线程（不能在锁内做）。
+    ///
+    /// 之前这里每次都在持锁状态下 `sync_all` 落盘 700KB，
+    /// 六个节点的心跳一重叠，整个服务器就卡死。
     pub fn with<R>(&self, f: impl FnOnce(&mut Db) -> R) -> R {
-        let mut db = self.inner.lock().unwrap();
-        let r = f(&mut db);
-        let _ = self.persist(&db);
+        let (r, json) = {
+            let mut db = self.inner.lock().unwrap();
+            let r = f(&mut db);
+            let json = serde_json::to_vec(&*db).ok();
+            (r, json)
+        };
+        if let Some(bytes) = json {
+            if let Ok(mut slot) = self.pending.lock() {
+                *slot = Some(bytes);
+            }
+        }
         r
     }
 
@@ -277,6 +314,53 @@ impl Store {
             }
             stuck.len()
         })
+    }
+
+    /// 撤销排队中、且创建时间早于 `now - older_than_secs` 的任务。
+    ///
+    /// 两种场景会用到：
+    /// - 全局暂停（`older_than_secs = 0`）：暂停期间的排队任务没有意义，
+    ///   恢复那一刻一起放出去，六个账号会同时抢浏览器，护栏和超时全被触发。
+    /// - 节点长时间离线：两小时前的「刷新市场」现在补跑也是过期数据。
+    ///
+    /// 撤销不是失败：任务从未下发，账号状态保持不动，也不计入 G9 的连续无进展。
+    pub fn cancel_queued(&self, now: i64, older_than_secs: i64, reason: &str) -> usize {
+        self.with(|db| self.cancel_queued_locked(db, now, older_than_secs, reason))
+    }
+
+    fn cancel_queued_locked(
+        &self,
+        db: &mut Db,
+        now: i64,
+        older_than_secs: i64,
+        reason: &str,
+    ) -> usize {
+        let stale: Vec<(String, String)> = db
+            .tasks
+            .values()
+            .filter(|t| {
+                t.state == TaskState::Queued.as_str()
+                    && now.saturating_sub(t.created_at) >= older_than_secs
+            })
+            .map(|t| (t.task.id.clone(), t.task.account.clone()))
+            .collect();
+
+        for (id, account) in &stale {
+            if let Some(t) = db.tasks.get_mut(id) {
+                t.state = TaskState::Cancelled.as_str().to_string();
+                t.finished_at = Some(now);
+                t.result = json!({"error": "任务未执行即被撤销", "reason": reason});
+            }
+            self.push_event_locked(
+                db,
+                "scheduler",
+                "task.cancelled",
+                Some(id),
+                Some(account),
+                json!({ "reason": reason }),
+            );
+        }
+        stale.len()
     }
 
     /// 全部账号，按别名排序。
@@ -460,6 +544,8 @@ impl Store {
             let next_account_state = match state {
                 TaskState::Done => "idle",
                 TaskState::Failed => "idle",
+                // 撤销的任务从未下发，账号跟着回到 idle，不当作失败
+                TaskState::Cancelled => "idle",
                 TaskState::Blocked => "blocked",
                 TaskState::Unknown => "blocked",
                 TaskState::Queued | TaskState::Running => "running",
@@ -550,8 +636,8 @@ impl Store {
         db.next_event_seq += 1;
         let seq = db.next_event_seq;
         // 事件只保留最近 5000 条，避免状态文件无限增长
-        if db.events.len() > 5000 {
-            let cut = db.events.len() - 5000;
+        if db.events.len() > 500 {
+            let cut = db.events.len() - 500;
             db.events.drain(0..cut);
         }
         db.events.push(EventRow {
@@ -574,6 +660,18 @@ impl Store {
             db.paused = paused;
             let kind = if paused { "paused" } else { "resumed" };
             self.push_event_locked(db, "admin", kind, None, None, json!({ "reason": reason }));
+            // 暂停的同时清掉队列：留着的话恢复那一刻会一次性全放出去
+            if paused {
+                let n = self.cancel_queued_locked(
+                    db,
+                    chrono::Utc::now().timestamp(),
+                    0,
+                    "全局暂停，排队任务作废",
+                );
+                if n > 0 {
+                    tracing::info!(count = n, "全局暂停：撤销排队任务");
+                }
+            }
         });
     }
 
@@ -913,6 +1011,48 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         assert_eq!(bytes.len(), base64::engine::general_purpose::STANDARD.decode(b64).unwrap().len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_cancels_queued_tasks() {
+        let s = tmp_store("pause-cancel");
+        s.upsert_account(account("seq8", "node-a", "automation"));
+        s.enqueue(task("t1", "seq8"), 1);
+
+        s.set_paused(true, "测试");
+
+        let rows = s.tasks();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "cancelled");
+        assert!(rows[0].result["reason"].is_string());
+
+        // 撤销不是失败：账号不进 blocked，也不累计无进展
+        let acc = s.account("seq8").unwrap();
+        assert_eq!(acc.state, "idle");
+        assert_eq!(acc.no_progress, 0);
+
+        // 恢复后这条不会被补跑
+        s.set_paused(false, "恢复");
+        assert!(s.claim_for_node("node-a", 2, 60).is_none());
+    }
+
+    #[test]
+    fn cancel_queued_respects_age() {
+        let s = tmp_store("cancel-age");
+        s.upsert_account(account("seq9", "node-a", "automation"));
+        s.enqueue(task("t1", "seq9"), 100);
+        s.enqueue(task("t2", "seq9"), 100);
+
+        // 只撤销 60 秒以前的；新排的不动
+        s.enqueue(task("t3", "seq9"), 1_000);
+        let n = s.cancel_queued(1_010, 60, "测试");
+        assert_eq!(n, 2);
+        let by_id = |id: &str| s.tasks().into_iter().find(|t| t.task.id == id).unwrap().state;
+        assert_eq!(by_id("t1"), "cancelled");
+        assert_eq!(by_id("t2"), "cancelled");
+        assert_eq!(by_id("t3"), "queued");
+        // 再撤一次没有可撤的
+        assert_eq!(s.cancel_queued(1_010, 60, "测试"), 0);
     }
 
     #[test]

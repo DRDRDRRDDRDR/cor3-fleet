@@ -272,10 +272,13 @@ async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String
                                     crate::store::save_screenshot(&st.evidence_dir, &task_id, b64)
                                 {
                                     v["path"] = json!(path);
-                                    v["inline"] = Value::Null;
                                 }
                             }
                         }
+                        // 不管是截图还是步骤备注，inline 都不进状态库：
+                        // 一个账号几十张截图的 base64 就能把状态文件撑到几 MB，
+                        // 而它每次改状态都要被序列化一遍。
+                        v["inline"] = Value::Null;
                         v
                     })
                     .collect();
