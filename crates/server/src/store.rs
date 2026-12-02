@@ -633,6 +633,19 @@ impl Store {
     }
 }
 
+/// 把截图写到服务器侧目录，返回可直接放进面板的路径。
+pub fn save_screenshot(dir: &std::path::Path, task_id: &str, b64: &str) -> Option<String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let d = dir.join(&day);
+    std::fs::create_dir_all(&d).ok()?;
+    let name = format!("{}-{}.png", task_id, chrono::Utc::now().format("%H%M%S"));
+    let p = d.join(&name);
+    std::fs::write(&p, bytes).ok()?;
+    Some(p.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +729,19 @@ mod tests {
         s.enqueue(task("t1", "seq5"), 1);
         s.set_paused(true, "测试");
         assert!(s.claim_for_node("node-a", 2, 60).is_none());
+    }
+
+    #[test]
+    fn saves_screenshot_from_base64() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join("cor3-shot-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        // 1x1 PNG
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let p = save_screenshot(&dir, "t9", b64).expect("应当落盘");
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(bytes.len(), base64::engine::general_purpose::STANDARD.decode(b64).unwrap().len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct AppState {
     pub register_code: String,
     pub planner_model: String,
     pub playbook_dir: PathBuf,
+    pub evidence_dir: PathBuf,
 }
 
 impl AppState {
@@ -31,6 +32,7 @@ impl AppState {
         register_code: impl Into<String>,
         planner_model: impl Into<String>,
         playbook_dir: impl Into<PathBuf>,
+        evidence_dir: impl Into<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -39,6 +41,7 @@ impl AppState {
             register_code: register_code.into(),
             planner_model: planner_model.into(),
             playbook_dir: playbook_dir.into(),
+            evidence_dir: evidence_dir.into(),
         })
     }
 

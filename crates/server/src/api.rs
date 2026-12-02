@@ -235,7 +235,21 @@ async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String
             } => {
                 let evidence_json: Vec<Value> = evidence
                     .iter()
-                    .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+                    .map(|e| {
+                        let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
+                        // 截图带内容进来说明是截图，落盘后把 path 换成服务器侧路径
+                        if e.kind == "screenshot" {
+                            if let Some(b64) = &e.inline {
+                                if let Some(path) =
+                                    crate::store::save_screenshot(&st.evidence_dir, &task_id, b64)
+                                {
+                                    v["path"] = json!(path);
+                                    v["inline"] = Value::Null;
+                                }
+                            }
+                        }
+                        v
+                    })
                     .collect();
                 st.store
                     .finish_task(&task_id, state, result, evidence_json, now);

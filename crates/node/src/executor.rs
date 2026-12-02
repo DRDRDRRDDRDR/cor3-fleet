@@ -314,7 +314,8 @@ impl Executor {
                 evidence.push(Evidence {
                     kind: "screenshot".into(),
                     path: Some(p.clone()),
-                    inline: None,
+                    // 同时带上内容，服务器侧落盘；节点本地那份只是备份
+                    inline: Some(b64),
                     at: chrono::Utc::now().timestamp(),
                 });
                 Ok(p)

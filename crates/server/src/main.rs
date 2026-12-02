@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
     let register_code = env_or("COR3_REGISTER_CODE", "");
     let planner_model = env_or("COR3_MODEL", "deepseek-v4-1-flash");
     let playbook_dir = PathBuf::from(env_or("COR3_PLAYBOOKS", "./playbooks"));
+    let evidence_dir = PathBuf::from(env_or("COR3_EVIDENCE_DIR", "./evidence"));
 
     let gw_path = env_or("COR3_GATEWAY_CONFIG", "./gateway.json");
     let gw_cfg: GatewayConfig = if std::path::Path::new(&gw_path).exists() {
@@ -59,6 +60,7 @@ async fn main() -> Result<()> {
         register_code,
         planner_model.clone(),
         playbook_dir,
+        evidence_dir,
     );
 
     if env_or("COR3_PLANNER", "on") == "on" {
