@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::executor::Executor;
 use crate::guard::Guard;
+use crate::spool::Spool;
 
 #[derive(Clone)]
 pub struct AccountEnv {
@@ -90,6 +91,7 @@ pub async fn run(
     cfg: NodeConfig,
     executor: Arc<Executor>,
     policy: GuardPolicy,
+    spool: Arc<Spool>,
 ) -> Result<()> {
     let (mut sink, mut stream) = ws.split();
     let sink = Arc::new(Mutex::new(sink));
@@ -144,8 +146,19 @@ pub async fn run(
         });
     }
 
+    // 重连后先补发所有没有确认的回执
+    for (seq, body) in spool.pending() {
+        tracing::info!(seq, "补发未确认的回执");
+        let mut s = sink.lock().await;
+        if s.send(Message::Text(body.into())).await.is_err() {
+            return Ok(());
+        }
+    }
+
     let mut guard = Guard::new(policy);
     let mut busy = false;
+    // 触发严重护栏事件后停在这里，不再领任务，等人工处理
+    let mut halted = false;
     let started = std::time::Instant::now();
 
     loop {
@@ -154,7 +167,7 @@ pub async fn run(
         match incoming {
             Err(_) => {
                 // 超时：空闲则要任务
-                if !busy && started.elapsed() > Duration::from_secs(3) {
+                if !busy && !halted && started.elapsed() > Duration::from_secs(3) {
                     let msg = NodeMsg::Claim;
                     if let Ok(txt) = serde_json::to_string(&msg) {
                         let mut s = sink.lock().await;
@@ -183,12 +196,18 @@ pub async fn run(
                     }
                     ServerMsg::Control { op, .. } => {
                         tracing::warn!(op = %op, "收到控制指令");
-                        if op == "pause" {
-                            busy = false;
+                        match op.as_str() {
+                            "pause" => {
+                                busy = false;
+                                halted = true;
+                            }
+                            "resume" => halted = false,
+                            _ => {}
                         }
                     }
                     ServerMsg::Ack { seq } => {
                         tracing::debug!(seq, "回执已确认");
+                        spool.ack(seq);
                     }
                     ServerMsg::Error { message } => {
                         tracing::warn!(%message, "服务器返回错误");
@@ -198,8 +217,12 @@ pub async fn run(
                     }
                     ServerMsg::Task { task: Some(task) } => {
                         busy = true;
-                        handle_task(&task, &cfg, &executor, &mut guard, &sink).await;
+                        let halt = handle_task(&task, &cfg, &executor, &mut guard, &sink, &spool).await;
                         busy = false;
+                        if halt {
+                            halted = true;
+                            tracing::error!("本节点已停止领取任务，等待人工处理");
+                        }
                     }
                 }
             }
@@ -209,13 +232,15 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_task(
     task: &Task,
     cfg: &NodeConfig,
     executor: &Arc<Executor>,
     guard: &mut Guard,
     sink: &Arc<Mutex<futures_util::stream::SplitSink<Ws, Message>>>,
-) {
+    spool: &Arc<Spool>,
+) -> bool {
     let Some(acc) = cfg.accounts.iter().find(|a| a.alias == task.account) else {
         send_receipt(
             sink,
@@ -223,10 +248,11 @@ async fn handle_task(
             TaskState::Failed,
             serde_json::json!({"error": "本机没有这个账号"}),
             vec![],
-            1,
+            chrono::Utc::now().timestamp_millis(),
+            spool,
         )
         .await;
-        return;
+        return false;
     };
 
     tracing::info!(task = %task.id, account = %task.account, "开始执行任务");
@@ -252,7 +278,13 @@ async fn handle_task(
     }
 
     let seq = chrono::Utc::now().timestamp_millis();
-    send_receipt(sink, task, outcome.state, outcome.result, outcome.evidence, seq).await;
+    let halt = outcome
+        .guard_hit
+        .as_ref()
+        .map(|h| h.is_critical())
+        .unwrap_or(false);
+    send_receipt(sink, task, outcome.state, outcome.result, outcome.evidence, seq, spool).await;
+    halt
 }
 
 async fn send_receipt(
@@ -262,6 +294,7 @@ async fn send_receipt(
     result: serde_json::Value,
     evidence: Vec<Evidence>,
     seq: i64,
+    spool: &Arc<Spool>,
 ) {
     let msg = NodeMsg::Receipt {
         task_id: task.id.clone(),
@@ -271,6 +304,9 @@ async fn send_receipt(
         seq,
     };
     if let Ok(txt) = serde_json::to_string(&msg) {
+        if let Err(e) = spool.save(seq, &txt) {
+            tracing::warn!(error = %e, "回执落盘失败，仍会尝试发送");
+        }
         let mut s = sink.lock().await;
         let _ = s.send(Message::Text(txt.into())).await;
     }

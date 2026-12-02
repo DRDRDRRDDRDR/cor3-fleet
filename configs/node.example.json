@@ -8,6 +8,7 @@
   "extensionDir": "C:/cor3-helper-dist",
   "evidenceDir": "./evidence",
   "playbookDir": "./playbooks",
+  "spoolDir": "./spool",
   "accounts": [
     { "alias": "seq1", "envId": "PUT_ENV_ID_HERE" },
     { "alias": "seq2", "envId": "PUT_ENV_ID_HERE" },

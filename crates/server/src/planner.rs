@@ -181,3 +181,39 @@ fn strip_fences(s: &str) -> String {
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fenced_json() {
+        let raw = "```json\n{\"decisions\":[{\"account\":\"seq6\",\"kind\":\"daily\",\"reason\":\"每日任务\",\"actions\":[{\"do\":\"playbook\",\"name\":\"daily-ops\"}]}],\"notes\":\"ok\"}\n```";
+        let out: PlannerOut = serde_json::from_str(&strip_fences(raw)).unwrap();
+        assert_eq!(out.decisions.len(), 1);
+        assert_eq!(out.decisions[0].account, "seq6");
+        assert_eq!(out.decisions[0].actions[0].name(), "playbook");
+    }
+
+    #[test]
+    fn rejects_unknown_action_shape() {
+        let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"run_js","code":"alert(1)"}]}]}"#;
+        assert!(serde_json::from_str::<PlannerOut>(raw).is_err(), "未定义的动作必须解析失败");
+    }
+
+    #[test]
+    fn rejects_restore_in_actions() {
+        let raw = r#"{"decisions":[{"account":"seq1","kind":"mainline","actions":[{"do":"terminal_cmd","cmd":"restore"}]}]}"#;
+        let out: PlannerOut = serde_json::from_str(raw).unwrap();
+        let task = Task {
+            id: "x".into(),
+            request_key: "x".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Mainline,
+            actions: out.decisions[0].actions.clone(),
+            expect: None,
+            max_actions: 60,
+        };
+        assert!(cor3_common::validate_task(&task, &GuardPolicy::default(), false).is_err());
+    }
+}

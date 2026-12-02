@@ -331,7 +331,11 @@ impl Executor {
                             .to_string(),
                         "text" => "document.body ? document.body.innerText.slice(0,20000) : ''"
                             .to_string(),
-                        other => format!("({other})"),
+                        other => {
+                            return Err(anyhow!(
+                                "observe_page 只允许 url / progress / helper / text 四个字段，收到 {other}"
+                            ))
+                        }
                     };
                     let v = cdp.eval(&expr).await.unwrap_or(Value::Null);
                     out.insert(f.clone(), v);
@@ -345,7 +349,6 @@ impl Executor {
                 Ok(format!("open {app}"))
             }
             Action::AppClose { app } => {
-                cdp.press_enter().await.ok();
                 cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
                     .await
                     .ok();
@@ -389,17 +392,15 @@ impl Executor {
                 Ok(format!("type {} chars into {selector}", text.chars().count()))
             }
             Action::HelperCall { func, args } => {
-                let js = format!(
-                    "Promise.resolve(window[{f}](...{a}))",
-                    f = serde_json::to_string(func)?,
-                    a = serde_json::to_string(&json!(args))?.replace('"', "'")
-                );
-                // 上面的替换不适用于复杂参数，退回成只传原始 args 的数组形式
-                let js = if args.is_null() {
-                    format!("Promise.resolve(window[{f}]())", f = serde_json::to_string(func)?)
-                } else {
-                    js
+                let list = match args {
+                    Value::Null => "[]".to_string(),
+                    Value::Array(a) => serde_json::to_string(a)?,
+                    other => format!("[{}]", serde_json::to_string(other)?),
                 };
+                let js = format!(
+                    "Promise.resolve(window[{f}](...{list}))",
+                    f = serde_json::to_string(func)?
+                );
                 let v = cdp.eval(&js).await?;
                 let s = serde_json::to_string(&v)?;
                 guard.note_output(&s);

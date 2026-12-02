@@ -309,7 +309,11 @@ impl Store {
                         && db
                             .accounts
                             .get(&t.task.account)
-                            .map(|a| a.node_id == node_id && a.mode == "automation")
+                            .map(|a| {
+                                a.node_id == node_id
+                                    && a.mode == "automation"
+                                    && a.state != "blocked"
+                            })
                             .unwrap_or(false)
                 })
                 .cloned()
@@ -410,8 +414,12 @@ impl Store {
                 a.state = next_account_state.into();
                 if state == TaskState::Done {
                     a.no_progress = 0;
-                } else if state == TaskState::Failed {
+                } else if matches!(state, TaskState::Failed | TaskState::Unknown | TaskState::Blocked) {
                     a.no_progress += 1;
+                    // G9：连续多次没有进展，账号进入 blocked，等人工处理
+                    if a.no_progress >= db.policy.max_no_progress {
+                        a.state = "blocked".into();
+                    }
                 }
             }
             self.push_event_locked(db, "node", "task.finished", Some(task_id), Some(&account), json!({"state": state.as_str()}));
@@ -487,6 +495,11 @@ impl Store {
     ) {
         db.next_event_seq += 1;
         let seq = db.next_event_seq;
+        // 事件只保留最近 5000 条，避免状态文件无限增长
+        if db.events.len() > 5000 {
+            let cut = db.events.len() - 5000;
+            db.events.drain(0..cut);
+        }
         db.events.push(EventRow {
             seq,
             at: chrono::Utc::now().timestamp(),
@@ -703,6 +716,22 @@ mod tests {
         s.enqueue(task("t1", "seq5"), 1);
         s.set_paused(true, "测试");
         assert!(s.claim_for_node("node-a", 2, 60).is_none());
+    }
+
+    #[test]
+    fn g9_blocks_account_after_repeated_failures() {
+        let s = tmp_store("g9");
+        s.upsert_account(account("seq7", "node-a", "automation"));
+        for i in 0..2 {
+            let t = task(&format!("t{i}"), "seq7");
+            s.enqueue(t.clone(), 1);
+            s.claim_for_node("node-a", 2, 60);
+            s.finish_task(&t.id, TaskState::Failed, json!({"error":"x"}), vec![], 3);
+        }
+        assert_eq!(s.account("seq7").unwrap().state, "blocked");
+        // blocked 的账号不再被派任务
+        s.enqueue(task("t9", "seq7"), 4);
+        assert!(s.claim_for_node("node-a", 5, 60).is_none());
     }
 
     #[test]

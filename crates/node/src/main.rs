@@ -7,6 +7,7 @@ mod cdp;
 mod executor;
 mod guard;
 mod link;
+mod spool;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +38,8 @@ struct FileConfig {
     evidence_dir: String,
     #[serde(default = "default_playbooks")]
     playbook_dir: String,
+    #[serde(default = "default_spool")]
+    spool_dir: String,
     #[serde(default)]
     accounts: Vec<AccountCfg>,
 }
@@ -59,6 +62,9 @@ fn default_evidence() -> String {
 }
 fn default_playbooks() -> String {
     "./playbooks".into()
+}
+fn default_spool() -> String {
+    "./spool".into()
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -109,6 +115,8 @@ async fn main() -> Result<()> {
             .collect(),
     };
 
+    let spool = std::sync::Arc::new(spool::Spool::new(&fc.spool_dir));
+
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
@@ -143,7 +151,9 @@ async fn main() -> Result<()> {
             Ok(ws) => {
                 tracing::info!(node = %fc.node_id, server = %fc.server, "已连接服务器");
                 let policy = cor3_common::GuardPolicy::default();
-                if let Err(e) = link::run(ws, node_cfg.clone(), executor.clone(), policy).await {
+                if let Err(e) =
+                    link::run(ws, node_cfg.clone(), executor.clone(), policy, spool.clone()).await
+                {
                     tracing::warn!(error = %e, "连接结束");
                 }
             }
