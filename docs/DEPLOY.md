@@ -1,0 +1,147 @@
+# 部署演练
+
+照着做一遍，三台东西就能连起来：网关、服务器、节点。全部命令都在仓库根目录执行。
+
+## 0. 准备
+
+| 东西 | 在哪 | 说明 |
+|---|---|---|
+| 服务器 | 任意一台主机，Linux 或 Windows | 跑网关 + 服务器程序。可以和某个节点同机 |
+| 节点 | 每台跑指纹浏览器的机器 | 只做出站连接，不需要公网 IP |
+| 指纹浏览器 | 节点机器上 | 每个账号一个环境，装好 cor3-helper 扩展 |
+| 模型上游 | 任意 OpenAI 兼容供应商 | 地址与密钥填进网关的 `.env` |
+
+编译（在有 Rust 的机器上）：
+
+```bash
+cargo build --release
+# 产物：target/release/cor3-server、target/release/cor3-node
+```
+
+## 1. 起网关
+
+```bash
+cd gateway
+cp .env.example .env
+# 编辑 .env：COR3_UPSTREAM_BASE、COR3_UPSTREAM_KEY、COR3_GATEWAY_MASTER_KEY
+docker compose up -d
+```
+
+验证：
+
+```bash
+curl -s http://127.0.0.1:4000/v1/models \
+  -H "Authorization: Bearer $COR3_GATEWAY_MASTER_KEY"
+```
+
+应当只看到 `deepseek-v4-1-flash` 与 `glm-5-3`。想换模型只改 `config.yaml` 的 `model_list`，服务器不用动。
+
+## 2. 起服务器程序
+
+```bash
+export COR3_LISTEN=0.0.0.0:8421
+export COR3_STATE=./data/cor3-state.json
+export COR3_ADMIN_TOKEN=$(openssl rand -hex 16)      # 记下来，面板和调试要用
+export COR3_REGISTER_CODE=$(openssl rand -hex 8)     # 记下来，节点注册要用
+export COR3_EVIDENCE_DIR=./data/evidence
+export COR3_PLAYBOOKS=./playbooks
+export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
+export COR3_GATEWAY_TOKEN=$COR3_GATEWAY_MASTER_KEY   # 与网关 master_key 相同
+export COR3_MODEL=deepseek-v4-1-flash
+export COR3_PLANNER=on
+export COR3_PLANNER_INTERVAL_SECS=600
+./target/release/cor3-server
+```
+
+验证：
+
+```bash
+curl -s http://127.0.0.1:8421/healthz          # 应当输出 ok
+```
+
+浏览器打开 `http://<服务器>:8421/`，填管理员令牌，就是面板。
+
+## 3. 起节点（每台机器一次）
+
+```bash
+cp configs/node.example.json node.json
+```
+
+编辑 `node.json`：
+
+| 字段 | 填什么 |
+|---|---|
+| `nodeId` | 本机名字，例如 `node-a` |
+| `server` | 服务器地址，同机时用 `http://127.0.0.1:8421` |
+| `registerCode` | 第 2 步生成的注册码 |
+| `bitbrowserKeyFile` | 存指纹浏览器 API Key 的文件路径（文件里只放那一串 key） |
+| `extensionDir` | cor3-helper 扩展目录的绝对路径 |
+| `accounts` | 本机负责的账号与环境 ID，例如 `[{"alias":"seq1","envId":"..."}]` |
+
+先自检，不碰浏览器：
+
+```bash
+./target/release/cor3-node --check node.json
+```
+
+全部 `[ok]` 后正式启动：
+
+```bash
+./target/release/cor3-node node.json
+```
+
+注册成功后令牌写进 `tokenFile`，下次启动直接复用。
+
+装成 Windows 服务（管理员 PowerShell）：
+
+```powershell
+.\scripts\install-service.ps1 -ExePath C:\cor3\cor3-node.exe -ConfigPath C:\cor3\node.json
+```
+
+## 4. 验证一遍完整链路
+
+1. 节点启动后，面板「节点」里出现 `node-a`，状态在线；「账号」里自动出现它上报的账号（`automation`）。
+2. 手动下发一个只读任务：
+
+```bash
+curl -X POST http://<服务器>:8421/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"t-manual-1","requestKey":"seq1/manual/1","account":"seq1","kind":"observe",
+       "actions":[{"do":"observe_status"},{"do":"observe_shot","tag":"first"}]}'
+```
+
+3. 等 5 到 20 秒，面板「任务」里它变成 `done`；「账号」的余额有数、今日收益有值；服务器 `data/evidence/<日期>/` 下出现截图。
+4. 故意试一次护栏：
+
+```bash
+curl -X POST http://<服务器>:8421/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"t-bad","requestKey":"seq1/bad/1","account":"seq1","kind":"observe",
+       "actions":[{"do":"terminal_cmd","cmd":"restore"}]}'
+```
+
+应当返回 `终端命令被禁止：restore`，任务不会入队。这条在 API 层就被拒，节点根本收不到。
+
+## 5. 日常
+
+| 想做什么 | 怎么做 |
+|---|---|
+| 看状态 | 面板 |
+| 让总管立刻规划一轮 | `curl -X POST .../api/planner/run -H "Authorization: Bearer $COR3_ADMIN_TOKEN"` |
+| 暂停一切 | `POST /api/admin/control {"op":"pause","reason":"..."}` |
+| 恢复 | `{"op":"resume","reason":"..."}`，理由会进事件表 |
+| 冻结某个号 | `POST /api/admin/accounts` 带 `"frozen":true` |
+| 改护栏阈值 | `PUT /api/admin/policies`，提交完整策略，版本号自动加一 |
+
+## 6. 出问题先看哪里
+
+| 现象 | 先看 |
+|---|---|
+| 节点显示离线 | 节点机器上 `node.log`；服务器端口通不通 |
+| 任务一直 `queued` | 账号是不是 `blocked`/`disabled`；节点在不在这台机器上 |
+| 任务 `failed` 且带 `rule` | `guard.log`，那是护栏在拦，不是程序坏 |
+| 任务 `unknown` | 执行到一半出错，**不会自动重试**，需要人看截图后手动处理 |
+| 扩展开关不生效 | `node.log` 里「扩展开关已维持」是否出现；`alarms` 是否为 0 |
+| 总管不派任务 | `events` 里 `planner.run` 的 `rejected` 字段写了原因 |
