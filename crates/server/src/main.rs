@@ -90,6 +90,33 @@ async fn main() -> Result<()> {
         tracing::info!(interval_secs = interval, "调度器已启动");
     }
 
+    // 历史裁剪：独立于调度器，一小时看一眼。
+    // 任务表与账本只增不减，不裁的话状态文件迟早长到每次落盘都卡。
+    {
+        let keep_days: i64 = env_or("COR3_KEEP_DAYS", "14").parse().unwrap_or(14);
+        let keep_tasks: usize = env_or("COR3_KEEP_TASKS", "3000").parse().unwrap_or(3000);
+        let st4 = st.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let now = chrono::Utc::now().timestamp();
+                let r = st4.store.prune(now, keep_days, keep_tasks);
+                if !r.is_empty() {
+                    tracing::info!(
+                        tasks = r.tasks,
+                        ledger = r.ledger,
+                        events = r.events,
+                        keep_days,
+                        keep_tasks,
+                        "裁剪历史"
+                    );
+                }
+            }
+        });
+        tracing::info!(keep_days, keep_tasks, "历史裁剪已启动");
+    }
+
     let app = build_router(st);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "服务器已启动");
