@@ -41,12 +41,18 @@ pub async fn register(
 ) -> Result<String> {
     let url = format!("{}/api/node/register", cfg.server.trim_end_matches('/'));
     let env_ids: Vec<String> = cfg.accounts.iter().map(|a| a.env_id.clone()).collect();
+    let accounts: Vec<serde_json::Value> = cfg
+        .accounts
+        .iter()
+        .map(|a| serde_json::json!({"alias": a.alias, "envId": a.env_id}))
+        .collect();
     let resp = http
         .post(&url)
         .json(&serde_json::json!({
             "nodeId": cfg.node_id,
             "version": cfg.version,
             "envIds": env_ids,
+            "accounts": accounts,
             "registerCode": register_code,
         }))
         .send()

@@ -65,8 +65,19 @@ pub fn router(state: Arc<AppState>) -> Router {
 struct RegisterReq {
     node_id: String,
     version: String,
+    #[serde(default)]
     env_ids: Vec<String>,
+    /// 节点自报的账号与环境对应关系。服务器据此建账号行，账号归属仍由服务器决定。
+    #[serde(default)]
+    accounts: Vec<AccountBrief>,
     register_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountBrief {
+    alias: String,
+    env_id: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -95,7 +106,23 @@ async fn register(
         json!({"version": req.version, "envIds": req.env_ids}),
         now,
     );
-    tracing::info!(node = %req.node_id, "节点注册");
+    // 账号归属以服务器为准：节点只声明它本机能操作哪些环境。
+    for a in &req.accounts {
+        if st.store.account(&a.alias).is_none() {
+            st.store.upsert_account(AccountRow {
+                alias: a.alias.clone(),
+                node_id: req.node_id.clone(),
+                env_id: a.env_id.clone(),
+                read_only: false,
+                mode: AccountMode::Automation.as_str().to_string(),
+                state: "idle".into(),
+                last_status: None,
+                last_task_at: None,
+                no_progress: 0,
+            });
+        }
+    }
+    tracing::info!(node = %req.node_id, accounts = req.accounts.len(), "节点注册");
     Ok(Json(RegisterResp {
         token,
         policy_version: node.policy_version,

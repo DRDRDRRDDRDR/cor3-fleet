@@ -63,7 +63,9 @@ async fn node_registers_claims_task_and_reports_receipt() {
         .post(format!("{base}/api/node/register"))
         .json(&json!({
             "nodeId": "node-a", "version": "0.1.0",
-            "envIds": ["env-seq1"], "registerCode": CODE
+            "envIds": ["env-seq1"],
+            "accounts": [{"alias":"seq1","envId":"env-seq1"}],
+            "registerCode": CODE
         }))
         .send()
         .await
@@ -74,15 +76,23 @@ async fn node_registers_claims_task_and_reports_receipt() {
     let token = reg["token"].as_str().expect("注册应当返回令牌").to_string();
     assert_eq!(token.len(), 32);
 
-    // 2. 登记账号
-    let r = http
-        .post(format!("{base}/api/admin/accounts"))
+    // 2. 账号由注册自动建立，不需要再手工登记
+    let ov: Value = http
+        .get(format!("{base}/api/admin/overview"))
         .bearer_auth(ADMIN)
-        .json(&json!({"alias":"seq1","nodeId":"node-a","envId":"env-seq1","mode":"automation"}))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert!(r.status().is_success());
+    let acc = ov["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alias"] == "seq1")
+        .expect("注册后应当自动出现账号");
+    assert_eq!(acc["mode"], "automation");
 
     // 3. 下发任务
     let r = http
