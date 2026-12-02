@@ -215,6 +215,42 @@ impl BitBrowser {
             .ok_or_else(|| anyhow!("环境 {env_id} 里没有扩展的后台进程，扩展可能没加载"))
     }
 
+    /// 环境里所有候选页面，按「像游戏的」排在前面。
+    ///
+    /// 排除指纹浏览器自己的控制台标签（console.bitbrowser.net）。
+    /// 注意：不能靠 URL 判断哪个是游戏页——进了游戏之后地址栏可能还停在 cor3.gg，
+    /// 真正的判据是页面内容，由 executor 那边探测。
+    pub async fn page_candidates(&self, env_id: &str) -> Result<Vec<(String, String)>> {
+        let targets = self.targets(env_id).await?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        for t in &targets {
+            if t.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            let url = t
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if url.contains("console.bitbrowser") || url.starts_with("devtools://") {
+                continue;
+            }
+            if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                out.push((ws.to_string(), url));
+            }
+        }
+        out.sort_by_key(|(_, u)| {
+            if u.contains("os.cor3.gg") {
+                0
+            } else if u.contains("cor3.gg") {
+                1
+            } else {
+                2
+            }
+        });
+        Ok(out)
+    }
+
     /// 找到环境里 cor3 页面的调试地址。
     pub async fn page_target(&self, env_id: &str) -> Result<(String, String)> {
         let port = self.port_of(env_id).await?;

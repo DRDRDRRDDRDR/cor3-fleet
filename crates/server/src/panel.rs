@@ -34,6 +34,7 @@ tr:hover td{background:#1a2029}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 .thumb{height:34px;border-radius:4px;border:1px solid #30363d;vertical-align:middle;margin-right:4px;cursor:pointer}
 .empty{color:var(--dim);padding:12px 14px}
+.wf td{background:#131920}
 .sum{display:flex;gap:22px;flex-wrap:wrap;padding:10px 14px}
 .sum div{font-size:11px;color:var(--dim)}
 .sum b{display:block;font-size:18px;color:var(--text);font-weight:600}
@@ -56,6 +57,7 @@ tr:hover td{background:#1a2029}
   <section><h2>概览</h2><div class="sum" id="sum"></div></section>
   <section><h2>节点</h2><table id="nodes"></table></section>
   <section><h2>账号</h2><table id="accounts"></table></section>
+  <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
   <section><h2>任务</h2><table id="tasks"></table></section>
   <section><h2>事件与护栏</h2><table id="events"></table></section>
 </main>
@@ -119,6 +121,32 @@ async function load(){
         '<td class="mono">'+esc(last)+'</td>'+
         '<td><button class="mini" onclick="toggleFreeze(\''+esc(a.alias)+'\',\''+esc(a.nodeId)+'\',\''+esc(a.envId)+'\','+(a.frozen?0:1)+')">'+(a.frozen?'解冻':'冻结')+'</button></td></tr>';
     }).join('') : '<tr><td colspan="9" class="empty">还没有账号</td></tr>');
+
+  const wfs = data.workflows || [];
+  const pct = v => (v === null || v === undefined) ? '<span style="color:#8b949e">—</span>'
+    : '<span class="'+(v>=80?'ok':(v>=50?'warn':'bad'))+'">'+v+'%</span>';
+  const dur = s => (s === null || s === undefined) ? '—' : (s >= 90 ? Math.round(s/60)+' 分' : s+' 秒');
+  const wfCell = (v, cls) => '<td'+(cls?' class="'+cls+'"':'')+'>'+(v===null||v===undefined?'—':v)+'</td>';
+  const wfRows = wfs.map(w => {
+    const accs = w.accounts || [];
+    let html = '<tr class="wf"><td><b>'+esc(w.workflow)+'</b>'+(w.spinning?' <span class="bad">空转</span>':'')+'</td>'+
+      '<td style="color:#8b949e">'+accs.length+' 个号</td>'+
+      wfCell(w.total)+'<td class="ok">'+w.done+'</td>'+
+      '<td class="'+(w.failed?'bad':'')+'">'+w.failed+'</td>'+wfCell(w.cancelled)+
+      '<td>'+pct(w.successRate)+'</td><td>'+dur(w.avgSecs)+'</td>'+
+      '<td class="mono" style="color:#8b949e">'+esc(w.lastState || '')+' · '+ago(w.lastAt)+'</td></tr>';
+    accs.forEach(a => {
+      html += '<tr><td class="mono" style="padding-left:26px;color:#8b949e">'+esc(a.account)+'</td>'+
+        '<td></td>'+wfCell(a.total)+'<td class="ok">'+a.done+'</td>'+
+        '<td class="'+(a.failed?'bad':'')+'">'+a.failed+'</td>'+wfCell(a.cancelled)+
+        '<td>'+pct(a.successRate)+'</td><td>'+dur(a.avgSecs)+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+esc(a.lastState || '')+' · '+ago(a.lastAt)+'</td></tr>';
+    });
+    return html;
+  }).join('');
+  $('workflows').innerHTML = '<tr><th>工作流 / 账号</th><th>覆盖</th><th>次数</th><th>成功</th>'+
+    '<th>失败</th><th>撤销</th><th>成功率</th><th>平均耗时</th><th>最近</th></tr>' +
+    (wfRows || '<tr><td colspan="9" class="empty">还没有跑完的任务</td></tr>');
 
   $('tasks').innerHTML = '<tr><th>任务</th><th>账号</th><th>类型</th><th>状态</th><th>结果</th><th>截图</th><th>时间</th></tr>' +
     (tasks.length ? tasks.slice(0,25).map(t => {

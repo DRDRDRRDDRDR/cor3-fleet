@@ -242,19 +242,8 @@ impl Executor {
                 guard_hit: None,
             };
         }
-        let (ws, url) = match self.bb.page_target(env_id).await {
+        let (mut cdp, url) = match self.pick_page(env_id).await {
             Ok(v) => v,
-            Err(e) => {
-                return Outcome {
-                    state: TaskState::Failed,
-                    result: json!({"error": e.to_string()}),
-                    evidence,
-                    guard_hit: None,
-                }
-            }
-        };
-        let mut cdp = match Cdp::connect(&ws).await {
-            Ok(c) => c,
             Err(e) => {
                 return Outcome {
                     state: TaskState::Failed,
@@ -632,6 +621,51 @@ impl Executor {
                 Ok(format!("wait {ms}ms"))
             }
         }
+    }
+
+    /// 挑一个真正装着游戏的页面。
+    ///
+    /// 不看 URL 看内容：进游戏之后地址栏可能还停在 cor3.gg，
+    /// 同一环境里还挂着指纹浏览器的控制台标签。
+    /// 判据是页面上能不能读到账号面板（含 `FREEL_` 编号）。
+    async fn pick_page(&self, env_id: &str) -> Result<(Cdp, String)> {
+        let cands = self.bb.page_candidates(env_id).await?;
+        if cands.is_empty() {
+            return Err(anyhow!("环境 {env_id} 里没有可用页面（只有控制台标签或都连不上）"));
+        }
+        const PROBE: &str = r#"(() => {
+  const t = document.body ? document.body.innerText : "";
+  if (t.includes("FREEL_")) return "game";
+  return t.length > 200 ? "page" : "blank";
+})()"#;
+
+        let mut fallback: Option<(String, String)> = None;
+        for (ws, url) in &cands {
+            let Ok(mut c) = Cdp::connect(ws).await else {
+                continue;
+            };
+            let kind = c
+                .eval(PROBE)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            drop(c);
+            if kind == "game" {
+                tracing::info!(env = %env_id, url = %url, "选中游戏页面");
+                return Ok((Cdp::connect(ws).await?, url.clone()));
+            }
+            if fallback.is_none() && kind == "page" {
+                fallback = Some((ws.clone(), url.clone()));
+            }
+        }
+        if let Some((ws, url)) = fallback {
+            tracing::warn!(env = %env_id, url = %url, "页面上读不到账号面板，先退回这个页面");
+            return Ok((Cdp::connect(&ws).await?, url));
+        }
+        let (ws, url) = cands[0].clone();
+        tracing::warn!(env = %env_id, url = %url, "所有候选页面都是空白，用第一个");
+        Ok((Cdp::connect(&ws).await?, url))
     }
 
     /// 读右上角账号面板（余额、名望、进度、FREEL 编号）。

@@ -536,7 +536,7 @@ impl Store {
                 t.finished_at = Some(now);
                 t.result = result.clone();
                 t.evidence = evidence.clone();
-                (t.task.account.clone(), format!("{:?}", t.task.kind).to_lowercase())
+                (t.task.account.clone(), t.task.kind.as_str().to_string())
             };
 
             // 账本：observe_status 的回执里若带 credits 与 renown，记一笔
@@ -954,12 +954,174 @@ impl Store {
                 "policyVersion": db.policy.version,
                 "nodes": nodes,
                 "accounts": accounts,
+                "workflows": workflow_rollup(db),
                 "tasks": tasks,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
             })
         })
     }
+}
+
+/// 任务属于哪条工作流。
+///
+/// 调度器发的任务 id 固定是 `账号-工作流-时间槽`（slot 是纯数字），
+/// 工作流名从中段取；别人手工塞的任务（id 随便起）退回任务类型。
+/// 别用 `id.contains(name)` 反推——`keep-alive` 与 `alive` 会互相误伤。
+pub fn workflow_of(task: &Task) -> String {
+    let prefix = format!("{}-", task.account);
+    let Some(rest) = task.id.strip_prefix(&prefix) else {
+        return task.kind.as_str().to_string();
+    };
+    match rest.rsplit_once('-') {
+        Some((name, slot)) if !name.is_empty() && slot.chars().all(|c| c.is_ascii_digit()) => {
+            name.to_string()
+        }
+        _ => task.kind.as_str().to_string(),
+    }
+}
+
+/// 一条账号 × 工作流的累计口径。
+#[derive(Default)]
+struct WfAcc {
+    total: i64,
+    done: i64,
+    failed: i64,
+    cancelled: i64,
+    /// 只累加同时有 started_at 与 finished_at 的任务，平均耗时才有意义。
+    dur_sum: i64,
+    dur_n: i64,
+    last_at: Option<i64>,
+    last_state: String,
+}
+
+impl WfAcc {
+    fn add(&mut self, other: &WfAcc) {
+        self.total += other.total;
+        self.done += other.done;
+        self.failed += other.failed;
+        self.cancelled += other.cancelled;
+        self.dur_sum += other.dur_sum;
+        self.dur_n += other.dur_n;
+        if other.last_at > self.last_at {
+            self.last_at = other.last_at;
+            self.last_state = other.last_state.clone();
+        }
+    }
+
+    /// 撤销的任务不算分母：暂停期间排队被作废，不该把成功率拉到 0。
+    fn judged(&self) -> i64 {
+        self.total - self.cancelled
+    }
+
+    fn rate(&self) -> Option<i64> {
+        match self.judged() {
+            0 => None,
+            n => Some((self.done as f64 * 100.0 / n as f64).round() as i64),
+        }
+    }
+
+    fn avg_secs(&self) -> Option<i64> {
+        match self.dur_n {
+            0 => None,
+            n => Some((self.dur_sum as f64 / n as f64).round() as i64),
+        }
+    }
+
+    /// 空转：跑过至少三次、一次都没成。间隔再密也只是在烧浏览器。
+    fn spinning(&self) -> bool {
+        self.judged() >= 3 && self.done == 0
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "total": self.total,
+            "done": self.done,
+            "failed": self.failed,
+            "cancelled": self.cancelled,
+            "successRate": self.rate(),
+            "avgSecs": self.avg_secs(),
+            "spinning": self.spinning(),
+            "lastAt": self.last_at,
+            "lastState": if self.last_state.is_empty() { Value::Null } else { json!(self.last_state) },
+        })
+    }
+}
+
+/// 每个账号 × 每条工作流的成功率与平均耗时，再按工作流汇总。
+///
+/// 排序把有问题的放前面：空转优先，其次成功率低的，再按次数和名字，
+/// 面板从上往下看就是「先调哪条间隔、先修哪条」的顺序。
+fn workflow_rollup(db: &Db) -> Vec<Value> {
+    let mut per: HashMap<(String, String), WfAcc> = HashMap::new();
+    for t in db.tasks.values() {
+        // 排队中 / 执行中还没结果，算进去会把平均值拉低
+        if t.is_open() {
+            continue;
+        }
+        let e = per
+            .entry((t.task.account.clone(), workflow_of(&t.task)))
+            .or_default();
+        e.total += 1;
+        match t.state.as_str() {
+            "done" => e.done += 1,
+            "cancelled" => e.cancelled += 1,
+            // failed / unknown / blocked 都算没成
+            _ => e.failed += 1,
+        }
+        if let (Some(s), Some(f)) = (t.started_at, t.finished_at) {
+            if f >= s {
+                e.dur_sum += f - s;
+                e.dur_n += 1;
+            }
+        }
+        let ended = t.ended_at();
+        if e.last_at.map(|l| ended >= l).unwrap_or(true) {
+            e.last_at = Some(ended);
+            e.last_state = t.state.clone();
+        }
+    }
+
+    let mut by_wf: HashMap<String, Vec<(String, WfAcc)>> = HashMap::new();
+    for ((account, wf), acc) in per {
+        by_wf.entry(wf).or_default().push((account, acc));
+    }
+
+    let mut out: Vec<Value> = by_wf
+        .into_iter()
+        .map(|(wf, mut rows)| {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut agg = WfAcc::default();
+            let accounts: Vec<Value> = rows
+                .iter()
+                .map(|(account, acc)| {
+                    agg.add(acc);
+                    let mut v = acc.to_json();
+                    v["account"] = json!(account);
+                    v
+                })
+                .collect();
+            let mut v = agg.to_json();
+            v["workflow"] = json!(wf);
+            v["accounts"] = Value::Array(accounts);
+            v
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                // 空转排最前
+                !v["spinning"].as_bool().unwrap_or(false),
+                // 没跑过的（rate 为 null）排在有数据的后面
+                v["successRate"].as_i64().unwrap_or(999),
+                -v["total"].as_i64().unwrap_or(0),
+                v["workflow"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    out
 }
 
 /// 判定任务里的 expect 是否达成。只做比较，不改变状态。
@@ -1336,5 +1498,116 @@ mod tests {
         assert_eq!(ids, vec!["c6", "c7", "c8", "c9"], "该留最新的四条");
         // 没有可裁的时候是空操作，不刷事件
         assert!(s.prune(1_100, 3_650, 4).is_empty());
+    }
+
+    #[test]
+    fn workflow_stats_group_by_account_and_name() {
+        let s = tmp_store("wf-stats");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.upsert_account(account("seq2", "node-a", "automation"));
+
+        // seq1：monitor 两次成功（40 秒、20 秒），auto-jobs 一次失败（5 秒）
+        for (id, at, len, state) in [
+            ("seq1-monitor-1", 1_000, 40, TaskState::Done),
+            ("seq1-monitor-2", 2_000, 20, TaskState::Done),
+            ("seq1-auto-jobs-1", 3_000, 5, TaskState::Failed),
+        ] {
+            s.enqueue(task(id, "seq1"), at);
+            s.claim_for_node("node-a", at, 20);
+            s.finish_task(id, state, json!({}), vec![], at + len);
+        }
+        // seq2：monitor 一次失败（10 秒）
+        s.enqueue(task("seq2-monitor-1", "seq2"), 4_000);
+        s.claim_for_node("node-a", 4_000, 20);
+        s.finish_task("seq2-monitor-1", TaskState::Failed, json!({}), vec![], 4_010);
+        // seq2：keep-alive 没经过领取就结束（没有 started_at），平均耗时要跳过它
+        s.enqueue(task("seq2-keep-alive-1", "seq2"), 5_000);
+        s.finish_task("seq2-keep-alive-1", TaskState::Done, json!({}), vec![], 5_000);
+
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        let get = |name: &str| wfs.iter().find(|w| w["workflow"] == name).unwrap();
+
+        let monitor = get("monitor");
+        assert_eq!(monitor["total"], 3);
+        assert_eq!(monitor["done"], 2);
+        assert_eq!(monitor["failed"], 1);
+        assert_eq!(monitor["successRate"], 67, "2/3 四舍五入到 67");
+        assert_eq!(monitor["avgSecs"], 23, "(40+20+10)/3 四舍五入到 23");
+        assert_eq!(monitor["spinning"], false);
+
+        let jobs = get("auto-jobs");
+        assert_eq!(jobs["successRate"], 0);
+        assert_eq!(jobs["spinning"], false, "只跑过一次还不能叫空转");
+
+        let ka = get("keep-alive");
+        assert_eq!(ka["successRate"], 100);
+        assert_eq!(ka["avgSecs"], Value::Null, "没有 started_at 就不算平均");
+
+        // 每个账号单独一行，别把 seq1 的成绩算到 seq2 头上
+        let per = monitor["accounts"].as_array().unwrap();
+        assert_eq!(per.len(), 2);
+        assert_eq!(per[0]["account"], "seq1");
+        assert_eq!(per[0]["total"], 2);
+        assert_eq!(per[0]["successRate"], 100);
+        assert_eq!(per[1]["account"], "seq2");
+        assert_eq!(per[1]["successRate"], 0);
+    }
+
+    #[test]
+    fn workflow_stats_ignore_cancelled_and_open_tasks() {
+        let s = tmp_store("wf-cancel");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        s.enqueue(task("seq1-monitor-1", "seq1"), 1_000);
+        s.claim_for_node("node-a", 1_000, 20);
+        s.finish_task("seq1-monitor-1", TaskState::Done, json!({}), vec![], 1_005);
+
+        // 暂停会把排队中的两条就地撤销
+        s.enqueue(task("seq1-monitor-2", "seq1"), 2_000);
+        s.enqueue(task("seq1-monitor-3", "seq1"), 2_100);
+        s.set_paused(true, "测试");
+
+        // 暂停期间排进来、还没跑的那条同样不该进统计
+        s.enqueue(task("seq1-monitor-4", "seq1"), 3_000);
+
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        let m = wfs.iter().find(|w| w["workflow"] == "monitor").unwrap();
+        assert_eq!(m["total"], 3, "成功一条 + 撤销两条，排队那条不算");
+        assert_eq!(m["cancelled"], 2);
+        assert_eq!(m["done"], 1);
+        assert_eq!(m["successRate"], 100, "撤销不是失败，不该把成功率拉下来");
+        assert_eq!(m["failed"], 0);
+    }
+
+    #[test]
+    fn workflow_stats_flag_spinning() {
+        let s = tmp_store("wf-spin");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        for i in 0..3 {
+            let id = format!("seq1-valuable-seller-{i}");
+            s.enqueue(task(&id, "seq1"), 1_000 + i);
+            s.claim_for_node("node-a", 1_000 + i, 20);
+            s.finish_task(&id, TaskState::Failed, json!({"error":"x"}), vec![], 1_002 + i);
+        }
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        assert_eq!(wfs[0]["workflow"], "valuable-seller", "空转的排第一");
+        assert_eq!(wfs[0]["spinning"], true);
+        assert_eq!(wfs[0]["successRate"], 0);
+    }
+
+    #[test]
+    fn workflow_name_comes_from_task_id_or_falls_back_to_kind() {
+        assert_eq!(workflow_of(&task("seq1-monitor-12", "seq1")), "monitor");
+        // 别名的横杠不能把工作流名截错
+        assert_eq!(
+            workflow_of(&task("seq-1-keep-alive-42", "seq-1")),
+            "keep-alive"
+        );
+        // 手工任务（id 不合规）退回任务类型
+        assert_eq!(workflow_of(&task("t1", "seq1")), "daily");
+        assert_eq!(workflow_of(&task("seq1-monitor", "seq1")), "daily");
     }
 }

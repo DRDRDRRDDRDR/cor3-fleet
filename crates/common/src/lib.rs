@@ -220,6 +220,17 @@ pub enum TaskKind {
     Observe,
 }
 
+impl TaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskKind::Daily => "daily",
+            TaskKind::Market => "market",
+            TaskKind::Mainline => "mainline",
+            TaskKind::Observe => "observe",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
