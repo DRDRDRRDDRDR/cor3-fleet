@@ -12,3 +12,6 @@ bitbrowser.key
 data/
 # 助手的工作记忆，不属于代码
 .workbuddy/
+
+# 分发目录：含节点令牌与 bitbrowser.key，绝不入库
+dist/

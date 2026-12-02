@@ -18,6 +18,28 @@ pub struct Outcome {
     pub guard_hit: Option<crate::guard::GuardStop>,
 }
 
+/// 一个脚本跑了多少步、跳过多少步。
+///
+/// 跳过不是错误：脚本里带 `${参数}` 的步骤在没给参数时整步跳过，
+/// 一份脚本因此能当两份用。但跳过必须留下痕迹——账本上看到「跳过 2 步」
+/// 就知道是参数没对上，而不是脚本里的动作悄悄没执行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybookStat {
+    pub name: String,
+    pub ran: usize,
+    pub skipped: usize,
+}
+
+/// 汇总成任务结果里的 `playbooks` 字段，同时返回跳过总步数。
+pub fn playbook_report(stats: &[PlaybookStat]) -> (Value, usize) {
+    let skipped: usize = stats.iter().map(|s| s.skipped).sum();
+    let rows: Vec<Value> = stats
+        .iter()
+        .map(|s| json!({"name": s.name, "ran": s.ran, "skipped": s.skipped}))
+        .collect();
+    (json!(rows), skipped)
+}
+
 pub struct Executor {
     bb: BitBrowser,
     extension_dir: String,
@@ -210,6 +232,7 @@ impl Executor {
         let mut evidence: Vec<Evidence> = vec![];
         let mut status: Option<StatusReading> = None;
         let mut observed = serde_json::Map::new();
+        let mut books: Vec<PlaybookStat> = vec![];
 
         if let Err(e) = self.ensure_env(env_id).await {
             return Outcome {
@@ -251,19 +274,31 @@ impl Executor {
                 };
                 return Outcome {
                     state,
-                    result: json!({
-                        "error": hit.detail,
-                        "rule": hit.rule,
-                        "step": idx,
-                        "url": url,
-                    }),
+                    result: with_books(
+                        json!({
+                            "error": hit.detail,
+                            "rule": hit.rule,
+                            "step": idx,
+                            "url": url,
+                        }),
+                        &books,
+                    ),
                     evidence,
                     guard_hit: Some(hit),
                 };
             }
 
             let step_result = self
-                .execute(action, env_id, &mut cdp, guard, &dir, &mut evidence, &mut status)
+                .execute(
+                    action,
+                    env_id,
+                    &mut cdp,
+                    guard,
+                    &dir,
+                    &mut evidence,
+                    &mut status,
+                    &mut books,
+                )
                 .await;
 
             match step_result {
@@ -289,12 +324,15 @@ impl Executor {
                     // 出错后无法判断是否已经产生写入 → unknown，不重试
                     return Outcome {
                         state: TaskState::Unknown,
-                        result: json!({
-                            "error": e.to_string(),
-                            "step": idx,
-                            "action": action.name(),
-                            "url": url,
-                        }),
+                        result: with_books(
+                            json!({
+                                "error": e.to_string(),
+                                "step": idx,
+                                "action": action.name(),
+                                "url": url,
+                            }),
+                            &books,
+                        ),
                         evidence,
                         guard_hit: None,
                     };
@@ -302,7 +340,10 @@ impl Executor {
             }
         }
 
-        let mut result = json!({ "url": url, "steps": task.actions.len() });
+        let mut result = with_books(
+            json!({ "url": url, "steps": task.actions.len() }),
+            &books,
+        );
         for (k, v) in observed {
             result[k] = v;
         }
@@ -334,6 +375,7 @@ impl Executor {
         dir: &Path,
         evidence: &mut Vec<Evidence>,
         status: &mut Option<StatusReading>,
+        books: &mut Vec<PlaybookStat>,
     ) -> Result<String> {
         match action {
             Action::ObserveStatus => {
@@ -553,23 +595,34 @@ impl Executor {
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
                 let steps: Vec<Action> = serde_json::from_str(&raw)?;
-                let mut ran = 0usize;
-                let mut skipped = 0usize;
+                // 先占一个位置，边跑边填：中途出错时这条统计也不丢，
+                // 回执里能看出卡在哪个脚本、已经跑了几步。
+                let slot = books.len();
+                books.push(PlaybookStat {
+                    name: name.clone(),
+                    ran: 0,
+                    skipped: 0,
+                });
                 for (i, step) in steps.iter().enumerate() {
                     // 参数没给全的步骤直接跳过，脚本里不用写条件分支
                     let Some(step) = cor3_common::fill_args(step, args)
                         .with_context(|| format!("脚本 {name} 第 {i} 步的参数填不进去"))?
                     else {
-                        skipped += 1;
+                        books[slot].skipped += 1;
                         continue;
                     };
                     guard.check(&step, false)?;
-                    let boxed = Box::pin(self.execute(&step, env_id, cdp, guard, dir, evidence, status));
+                    let boxed = Box::pin(self.execute(
+                        &step, env_id, cdp, guard, dir, evidence, status, books,
+                    ));
                     boxed.await.with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
-                    ran += 1;
+                    books[slot].ran += 1;
                 }
+                let (ran, skipped) = (books[slot].ran, books[slot].skipped);
                 if ran == 0 {
-                    return Err(anyhow!("脚本 {name} 一步都没跑：参数一个都没对上"));
+                    return Err(anyhow!(
+                        "脚本 {name} 一步都没跑：{skipped} 步全因缺参数被跳过"
+                    ));
                 }
                 Ok(format!("playbook {name}（执行 {ran} 步，跳过 {skipped} 步）"))
             }
@@ -652,6 +705,18 @@ impl Executor {
         cdp.press_enter().await?;
         Ok(())
     }
+}
+
+/// 把脚本统计塞进任意一份结果里（成功、失败、护栏中断都带着）。
+///
+/// 没有跑过脚本时保持结果干净，不塞空的 `playbooks`。
+fn with_books(mut result: Value, books: &[PlaybookStat]) -> Value {
+    if !books.is_empty() {
+        let (rows, skipped) = playbook_report(books);
+        result["playbooks"] = rows;
+        result["skippedSteps"] = json!(skipped);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Default)]
@@ -781,6 +846,48 @@ mod tests {
     #[test]
     fn returns_none_when_missing() {
         assert!(parse_status("页面还在加载").is_none());
+    }
+
+    /// 脚本统计要能进回执：跑了多少、跳过多少，一眼看出参数对不对得上。
+    #[test]
+    fn playbook_report_counts_skipped_steps() {
+        let stats = vec![
+            PlaybookStat {
+                name: "market-refresh".into(),
+                ran: 3,
+                skipped: 2,
+            },
+            PlaybookStat {
+                name: "status-snapshot".into(),
+                ran: 2,
+                skipped: 0,
+            },
+        ];
+        let (rows, skipped) = playbook_report(&stats);
+        assert_eq!(skipped, 2);
+        assert_eq!(rows[0]["name"], "market-refresh");
+        assert_eq!(rows[0]["ran"], 3);
+        assert_eq!(rows[0]["skipped"], 2);
+        assert_eq!(rows[1]["skipped"], 0);
+    }
+
+    /// 没跑过脚本的任务，结果里不该出现空的 playbooks 字段。
+    #[test]
+    fn with_books_keeps_result_clean_without_playbook() {
+        let v = with_books(json!({"url": "/x"}), &[]);
+        assert!(v.get("playbooks").is_none());
+        assert!(v.get("skippedSteps").is_none());
+
+        let stats = vec![PlaybookStat {
+            name: "daily-ops".into(),
+            ran: 4,
+            skipped: 1,
+        }];
+        let v = with_books(json!({"url": "/x"}), &stats);
+        assert_eq!(v["skippedSteps"], 1);
+        assert_eq!(v["playbooks"][0]["name"], "daily-ops");
+        // 原有字段不能被覆盖
+        assert_eq!(v["url"], "/x");
     }
 
     /// 观察字段是封闭集合，只读且不碰页面状态。

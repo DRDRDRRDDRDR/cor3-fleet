@@ -34,6 +34,10 @@ const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你�
 3. 状态数字只引用输入里带时间的值；没有的写 unknown，不要猜。
 4. 某个目标连续两次没有进展时，先给这个账号派市场和每日任务继续刷收益，并在 notes 里写明卡在哪一步；不要反复硬试同一个主线步骤。
 5. 输出必须符合给定的 JSON 结构，不要输出任何解释文字。
+6. 脚本需要参数时用 args 传，键名照脚本里写的占位符：
+   {"do":"playbook","name":"market-refresh","args":{"jobId":"JOB-1234"}}
+   - 脚本里写成 ${jobId} 的步骤，没给这个参数就整步跳过：不报错，也不假装做过。
+   - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args，宁可直接跑不带参数的脚本。
 输出结构：
 {"decisions":[{"account":"seq1","kind":"daily","reason":"...","actions":[{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
 "#;
@@ -49,7 +53,7 @@ fn action_catalog() -> Value {
         {"do":"ui_click","selector":"或 text"},
         {"do":"ui_type","selector":"...","text":"..."},
         {"do":"helper_call","fn":"__cor3 开头的函数名","args":{}},
-        {"do":"playbook","name":"仓库里已审核的脚本名","args":{}},
+        {"do":"playbook","name":"仓库里已审核的脚本名","args":{"参数名":"脚本里 ${参数名} 的取值；不给就跳过对应步骤"}},
         {"do":"wait","ms":0}
     ])
 }
@@ -196,6 +200,20 @@ mod tests {
     fn rejects_unknown_action_shape() {
         let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"run_js","code":"alert(1)"}]}]}"#;
         assert!(serde_json::from_str::<PlannerOut>(raw).is_err(), "未定义的动作必须解析失败");
+    }
+
+    /// 提示词必须写清脚本参数怎么传，否则模型只会派生 `{"do":"playbook"}`，
+    /// 带参数的步骤全被跳过，任务看着成功、其实什么也没做。
+    #[test]
+    fn prompt_explains_playbook_args() {
+        assert!(SYSTEM_PROMPT.contains("args"), "提示词没提 args");
+        assert!(SYSTEM_PROMPT.contains("${jobId}"), "提示词没给占位符示例");
+        assert!(
+            SYSTEM_PROMPT.contains("跳过"),
+            "提示词没说明缺参数会跳过"
+        );
+        let catalog = action_catalog().to_string();
+        assert!(catalog.contains("args"), "动作表里 playbook 没有 args 字段");
     }
 
     #[test]
