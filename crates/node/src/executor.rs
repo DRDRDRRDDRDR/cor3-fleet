@@ -182,6 +182,7 @@ impl Executor {
 
         let mut evidence: Vec<Evidence> = vec![];
         let mut status: Option<StatusReading> = None;
+        let mut observed = serde_json::Map::new();
 
         if let Err(e) = self.ensure_env(env_id).await {
             return Outcome {
@@ -240,6 +241,16 @@ impl Executor {
 
             match step_result {
                 Ok(note) => {
+                    // observe_* 的输出要进 result，否则任务只回一个 url，外部什么也看不到
+                    if matches!(action, Action::ObservePage { .. }) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&note) {
+                            if let Some(obj) = v.as_object() {
+                                for (k, val) in obj {
+                                    observed.insert(k.clone(), val.clone());
+                                }
+                            }
+                        }
+                    }
                     evidence.push(Evidence {
                         kind: "step".into(),
                         path: None,
@@ -265,6 +276,9 @@ impl Executor {
         }
 
         let mut result = json!({ "url": url, "steps": task.actions.len() });
+        for (k, v) in observed {
+            result[k] = v;
+        }
         if let Some(s) = status {
             result["credits"] = json!(s.credits);
             result["renown"] = json!(s.renown);
@@ -345,22 +359,12 @@ impl Executor {
             Action::ObservePage { fields } => {
                 let mut out = serde_json::Map::new();
                 for f in fields {
-                    let expr = match f.as_str() {
-                        "url" | "location.href" => "location.href".to_string(),
-                        "progress" => {
-                            "localStorage.getItem('system-flow-progress') || ''".to_string()
-                        }
-                        "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length"
-                            .to_string(),
-                        "text" => "document.body ? document.body.innerText.slice(0,20000) : ''"
-                            .to_string(),
-                        other => {
-                            return Err(anyhow!(
-                                "observe_page 只允许 url / progress / helper / text 四个字段，收到 {other}"
-                            ))
-                        }
-                    };
-                    let v = cdp.eval(&expr).await.unwrap_or(Value::Null);
+                    let expr = observe_expr(f).ok_or_else(|| {
+                        anyhow!(
+                            "observe_page 只允许 url / progress / helper / text / functions / storageKeys，收到 {f}"
+                        )
+                    })?;
+                    let v = cdp.eval(expr).await.unwrap_or(Value::Null);
                     out.insert(f.clone(), v);
                 }
                 let text = serde_json::to_string(&out)?;
@@ -429,17 +433,30 @@ impl Executor {
                 guard.note_output(&s);
                 Ok(s)
             }
-            Action::Playbook { name, .. } => {
+            Action::Playbook { name, args } => {
                 let path = self.playbook_dir.join(format!("{name}.json"));
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
                 let steps: Vec<Action> = serde_json::from_str(&raw)?;
+                let mut ran = 0usize;
+                let mut skipped = 0usize;
                 for (i, step) in steps.iter().enumerate() {
-                    guard.check(step, false)?;
-                    let boxed = Box::pin(self.execute(step, cdp, guard, dir, evidence, status));
+                    // 参数没给全的步骤直接跳过，脚本里不用写条件分支
+                    let Some(step) = cor3_common::fill_args(step, args)
+                        .with_context(|| format!("脚本 {name} 第 {i} 步的参数填不进去"))?
+                    else {
+                        skipped += 1;
+                        continue;
+                    };
+                    guard.check(&step, false)?;
+                    let boxed = Box::pin(self.execute(&step, cdp, guard, dir, evidence, status));
                     boxed.await.with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
+                    ran += 1;
                 }
-                Ok(format!("playbook {name} ({} steps)", steps.len()))
+                if ran == 0 {
+                    return Err(anyhow!("脚本 {name} 一步都没跑：参数一个都没对上"));
+                }
+                Ok(format!("playbook {name}（执行 {ran} 步，跳过 {skipped} 步）"))
             }
             Action::Wait { ms } => {
                 let ms = (*ms).min(60_000);
@@ -568,6 +585,30 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
     None
 }
 
+/// `observe_page` 允许读取的字段 → 页面里的取值表达式。
+///
+/// 封闭集合：加字段只能改这里，任务里出现别的名字直接报错。
+/// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
+/// 第一次上机先用这两个字段把页面上的真实清单导出来，再回头改脚本。
+fn observe_expr(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "url" | "location.href" => "location.href",
+        "progress" => "localStorage.getItem('system-flow-progress') || ''",
+        "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length",
+        "text" => "document.body ? document.body.innerText.slice(0,20000) : ''",
+        // 页面上所有和 cor3 有关的全局名字，用来核对脚本里的函数名是否有对得上的
+        "functions" => {
+            r#"JSON.stringify(Object.keys(window).filter(k => /cor3/i.test(k)).sort())"#
+        }
+        // 扩展真实写进 chrome.storage.sync 的开关清单。
+        // MV3 里 get 返回 Promise，必须 await；页面里没有 chrome 对象时返回空数组，不报错。
+        "storageKeys" => {
+            r#"(async () => { try { const all = await chrome.storage.sync.get(null); return JSON.stringify(Object.keys(all || {}).sort()); } catch (e) { return "[]"; } })()"#
+        }
+        _ => return None,
+    })
+}
+
 fn first_number(s: &str) -> Option<f64> {
     let mut buf = String::new();
     let mut started = false;
@@ -625,5 +666,24 @@ mod tests {
     #[test]
     fn returns_none_when_missing() {
         assert!(parse_status("页面还在加载").is_none());
+    }
+
+    /// 观察字段是封闭集合，只读且不碰页面状态。
+    #[test]
+    fn observe_fields_are_closed_set() {
+        for f in ["url", "progress", "helper", "text", "functions", "storageKeys"] {
+            assert!(observe_expr(f).is_some(), "{f} 应当被允许");
+        }
+        // 典型误用：想读什么就写什么，必须拒绝
+        for f in ["eval", "cookie", "document.cookie", "", "reload"] {
+            assert!(observe_expr(f).is_none(), "{f} 不该被允许");
+        }
+        // 任何表达式里都不能出现刷新/导航
+        for f in ["url", "progress", "helper", "text", "functions", "storageKeys"] {
+            let e = observe_expr(f).unwrap().to_lowercase();
+            for bad in ["location.reload", "location.href =", "window.open", "navigate"] {
+                assert!(!e.contains(bad), "{f} 的表达式里出现了 {bad}");
+            }
+        }
     }
 }

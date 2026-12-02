@@ -3,7 +3,7 @@
 //! 回执先落盘再上传，服务器回 ack 后删掉本地文件。
 //! 断线重连时把没被确认的回执全部补发，保证服务器最终能拿到结果。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 

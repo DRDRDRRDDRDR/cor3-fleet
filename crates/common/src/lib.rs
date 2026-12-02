@@ -115,6 +115,81 @@ impl Action {
 }
 
 // ---------------------------------------------------------------------------
+// 脚本参数
+// ---------------------------------------------------------------------------
+
+/// 把脚本里的 `${名字}` 换成调用方给的参数。
+///
+/// 三条规则，够用但不多：
+/// - 整个字符串就是一个占位符（`"${jobId}"`）时，原样取参数值，数字/数组/对象都保留类型，
+///   这样 `helper_call` 的 `args` 才能把单号按原类型传进去。
+/// - 占位符夹在文字里（`"接 ${jobId} 这一单"`）时按文字拼接，数字也转成文字。
+/// - 取不到的参数 → 返回 `Ok(None)`，由调用方跳过这一步。
+///   同一个脚本因此既能「只刷新市场」，也能在总管给了单号时“刷新 → 接单 → 完成”，
+///   不用维护两份几乎一样的脚本。
+///
+/// 参数放在了非文字字段（例如把对象塞进 `text`）会解析失败，返回 `Err` 而不是悄悄跳过，
+/// 免得脚本少跑一步却看着像成功。
+pub fn fill_args(action: &Action, args: &Value) -> Result<Option<Action>, serde_json::Error> {
+    let raw = serde_json::to_value(action)?;
+    let Some(filled) = fill_value(&raw, args) else {
+        return Ok(None);
+    };
+    serde_json::from_value(filled).map(Some)
+}
+
+fn fill_value(v: &Value, args: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) => fill_str(s, args),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(fill_value(it, args)?);
+            }
+            Some(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, it) in map {
+                out.insert(k.clone(), fill_value(it, args)?);
+            }
+            Some(Value::Object(out))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+fn fill_str(s: &str, args: &Value) -> Option<Value> {
+    // 整串就是一个占位符：保留原类型
+    if let Some(inner) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        if !inner.is_empty() && !inner.contains('}') && !inner.contains("${") {
+            return args.get(inner).cloned();
+        }
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        let tail = &rest[start + 2..];
+        // 没闭合的 `${` 当普通文字，不吞掉后面的内容
+        let Some(end) = tail.find('}') else { break };
+        let name = &tail[..end];
+        out.push_str(&rest[..start]);
+        out.push_str(&scalar_text(args.get(name)?));
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    Some(Value::String(out))
+}
+
+fn scalar_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 任务
 // ---------------------------------------------------------------------------
 
@@ -568,5 +643,64 @@ mod tests {
         assert_eq!(j["t"], "beat");
         let t = ServerMsg::Ack { seq: 7 };
         assert_eq!(serde_json::to_value(&t).unwrap()["t"], "ack");
+    }
+
+    #[test]
+    fn fill_args_keeps_placeholder_type() {
+        let a = Action::HelperCall {
+            func: "__cor3AutoJobTake".into(),
+            args: serde_json::json!(["${jobId}"]),
+        };
+        let out = fill_args(&a, &serde_json::json!({ "jobId": 42 }))
+            .unwrap()
+            .unwrap();
+        match out {
+            Action::HelperCall { args, .. } => assert_eq!(args, serde_json::json!([42])),
+            other => panic!("动作变了：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fill_args_interpolates_text() {
+        let a = Action::UiType {
+            selector: "#search".into(),
+            text: "接 ${jobId} 这一单".into(),
+        };
+        let out = fill_args(&a, &serde_json::json!({ "jobId": "J-9" }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out,
+            Action::UiType {
+                selector: "#search".into(),
+                text: "接 J-9 这一单".into()
+            }
+        );
+    }
+
+    /// 缺参数时整步跳过，而不是把 `${jobId}` 原样送进页面。
+    #[test]
+    fn fill_args_skips_step_without_arg() {
+        let a = Action::HelperCall {
+            func: "__cor3AutoJobTake".into(),
+            args: serde_json::json!(["${jobId}"]),
+        };
+        assert!(fill_args(&a, &serde_json::json!({})).unwrap().is_none());
+        assert!(fill_args(&a, &Value::Null).unwrap().is_none());
+    }
+
+    /// 没有占位符的步骤必须原样保留，不能被拼坏。
+    #[test]
+    fn fill_args_leaves_plain_action_alone() {
+        let a = Action::TerminalCmd {
+            cmd: "daily".into(),
+        };
+        assert_eq!(fill_args(&a, &serde_json::json!({"x": 1})).unwrap(), Some(a.clone()));
+        // 没闭合的 `${` 当普通文字
+        let b = Action::UiType {
+            selector: "#a".into(),
+            text: "价格 ${100".into(),
+        };
+        assert_eq!(fill_args(&b, &Value::Null).unwrap(), Some(b));
     }
 }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use cor3_common::{Action, GuardPolicy, Task, TaskKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
