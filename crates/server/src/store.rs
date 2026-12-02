@@ -403,6 +403,19 @@ impl Store {
                 }
             }
 
+            // expect 判定：只记录是否达标，不改变任务状态
+            if let Some(expect) = db.tasks.get(task_id).and_then(|t| t.task.expect.clone()) {
+                let before = db
+                    .accounts
+                    .get(&account)
+                    .and_then(|a| a.last_status.as_ref())
+                    .map(|s| s.credits);
+                let verdict = eval_expect(&expect, &result, before);
+                if let Some(t) = db.tasks.get_mut(task_id) {
+                    t.result["expectMet"] = verdict;
+                }
+            }
+
             let next_account_state = match state {
                 TaskState::Done => "idle",
                 TaskState::Failed => "idle",
@@ -633,6 +646,77 @@ impl Store {
     }
 }
 
+/// 判定任务里的 expect 是否达成。只做比较，不改变状态。
+///
+/// 支持的写法：
+/// `{"anyOf":[{"metric":"credits","op":">","than":"before"},{"metric":"dailyDone","eq":true}]}`
+/// 也支持 anyOf 里只给一项。取不到的值记 null，不猜。
+pub fn eval_expect(expect: &Value, result: &Value, before_credits: Option<i64>) -> Value {
+    let clauses = expect
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| expect.as_array().cloned())
+        .unwrap_or_else(|| vec![expect.clone()]);
+
+    let mut details = vec![];
+    let mut any_true = false;
+    let mut any_known = false;
+
+    for c in clauses {
+        let metric = c.get("metric").and_then(Value::as_str).unwrap_or("");
+        let current = match metric {
+            "credits" => result.get("credits").and_then(Value::as_i64).map(|v| v as f64),
+            "renown" => result.get("renown").and_then(Value::as_f64),
+            "dailyDone" => result.get("dailyDone").and_then(Value::as_bool).map(|b| if b { 1.0 } else { 0.0 }),
+            _ => None,
+        };
+        let Some(cur) = current else {
+            details.push(json!({"metric": metric, "met": null, "reason": "结果里没有该指标"}));
+            continue;
+        };
+        // eq 直接比较
+        if let Some(eq) = c.get("eq") {
+            let target = eq.as_f64().or_else(|| eq.as_bool().map(|b| if b { 1.0 } else { 0.0 }));
+            let met = target.map(|t| (cur - t).abs() < f64::EPSILON).unwrap_or(false);
+            if target.is_some() {
+                any_known = true;
+            }
+            any_true |= met;
+            details.push(json!({"metric": metric, "met": met, "value": cur, "eq": eq}));
+            continue;
+        }
+
+        // op + than（than 可以是 before 或数字）
+        let op = c.get("op").and_then(Value::as_str).unwrap_or(">");
+        let baseline = match c.get("than") {
+            Some(Value::String(s)) if s == "before" => before_credits.map(|v| v as f64),
+            Some(Value::Number(n)) => n.as_f64(),
+            _ => None,
+        };
+        let Some(base) = baseline else {
+            details.push(json!({"metric": metric, "met": null, "reason": "没有可比的前值"}));
+            continue;
+        };
+        any_known = true;
+        let met = match op {
+            ">" => cur > base,
+            ">=" => cur >= base,
+            "<" => cur < base,
+            "<=" => cur <= base,
+            "==" => (cur - base).abs() < f64::EPSILON,
+            _ => false,
+        };
+        any_true |= met;
+        details.push(json!({"metric": metric, "met": met, "value": cur, "op": op, "than": base}));
+    }
+
+    json!({
+        "met": if !any_known { Value::Null } else { Value::Bool(any_true) },
+        "details": details,
+    })
+}
+
 /// 把截图写到服务器侧目录，返回可直接放进面板的路径。
 pub fn save_screenshot(dir: &std::path::Path, task_id: &str, b64: &str) -> Option<String> {
     use base64::Engine;
@@ -729,6 +813,29 @@ mod tests {
         s.enqueue(task("t1", "seq5"), 1);
         s.set_paused(true, "测试");
         assert!(s.claim_for_node("node-a", 2, 60).is_none());
+    }
+
+    #[test]
+    fn expect_credits_increased() {
+        let expect = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
+        let result = json!({"credits": 5200});
+        let v = eval_expect(&expect, &result, Some(5000));
+        assert_eq!(v["met"], true);
+        let v = eval_expect(&expect, &result, Some(6000));
+        assert_eq!(v["met"], false);
+    }
+
+    #[test]
+    fn expect_daily_done_and_unknown_metric() {
+        let expect = json!({"anyOf":[{"metric":"dailyDone","eq":true}]});
+        assert_eq!(eval_expect(&expect, &json!({"dailyDone": true}), None)["met"], true);
+        assert_eq!(eval_expect(&expect, &json!({"dailyDone": false}), None)["met"], false);
+
+        let unknown = json!({"anyOf":[{"metric":"somethingElse","eq":true}]});
+        assert_eq!(eval_expect(&unknown, &json!({}), None)["met"], Value::Null);
+        // 没有前值时不能猜
+        let need_before = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
+        assert_eq!(eval_expect(&need_before, &json!({"credits":1}), None)["met"], Value::Null);
     }
 
     #[test]
