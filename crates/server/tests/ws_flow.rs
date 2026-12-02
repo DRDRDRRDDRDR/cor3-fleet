@@ -4,8 +4,7 @@
 
 use std::sync::Arc;
 
-use cor3_gateway::{Gateway, GatewayConfig};
-use cor3_server::{build_router, store::Store, AppState};
+use cor3_server::{build_router, llm::LlmClient, store::Store, AppState};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
@@ -17,18 +16,10 @@ async fn start_server() -> String {
     let dir = std::env::temp_dir().join(format!("cor3-ws-{}", uuid_like()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(dir.join("state.json")).unwrap();
-    let gw = Gateway::new(GatewayConfig {
-        providers: vec![],
-        allowed_models: vec!["deepseek-v4-1-flash".into()],
-        daily_budget_usd: 1.0,
-        max_input_tokens: 8000,
-        gateway_token: None,
-        usd_per_1k_input: 0.0,
-        usd_per_1k_output: 0.0,
-    });
+    let llm = LlmClient::new("http://127.0.0.1:1/v1", None);
     let st = AppState::new(
         store,
-        gw,
+        llm,
         ADMIN,
         CODE,
         "deepseek-v4-1-flash",

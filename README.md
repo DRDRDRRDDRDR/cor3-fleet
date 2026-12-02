@@ -2,16 +2,16 @@
 
 六个 COR3 账号的自动化系统：**网关 + 总管在一台服务器上，指纹浏览器分散在其它机器上，由服务器管理的独立软件操作。**
 
-全部 Rust。没有 Agent 宿主，没有子会话，模型不碰键盘。
+节点与服务器是 Rust；网关用现成的 LiteLLM，配置是一份 YAML。没有 Agent 宿主，没有子会话，模型不碰键盘。
 
 ## 结构
 
 ```
 crates/
   common/    共用的数据结构与护栏规则（纯逻辑，可单测）
-  gateway/   网关：OpenAI 兼容入口，模型白名单、预算、输入长度上限
-  server/    服务器程序：状态库、任务队列、总管、只读面板，内嵌网关
+  server/    服务器程序：状态库、任务队列、总管、只读面板
   node/      节点：连接服务器，操作本机指纹浏览器，护栏 + 执行器
+gateway/     网关：LiteLLM 的 config.yaml 与 compose 文件
 schemas/     任务、动作、总管输出的 JSON Schema
 playbooks/   已审核的脚本（动作序列）
 docs/        交接文档：复盘与游戏知识
@@ -21,9 +21,9 @@ docs/        交接文档：复盘与游戏知识
 
 | 部分 | 状态 |
 |---|---|
-| 动作表与任务校验 | 完成，32 项测试（含 2 项端到端） |
+| 动作表与任务校验 | 完成，29 项测试（含 2 项端到端） |
 | 护栏 G1–G9 | 完成，每条一个测试 |
-| 网关：白名单、预算、长度上限、上游转发、费用日志 | 完成 |
+| 网关 | 用 LiteLLM，`gateway/config.yaml` 里配白名单、预算、速率、上下文上限 |
 | 服务器：注册、长连接、心跳、任务领取、回执、账本、事件、暂停、G9 自动 blocked | 完成 |
 | 总管：组装输入、调模型、校验输出、入队 | 完成 |
 | 节点：指纹浏览器接口、CDP、执行器 | 完成 |
@@ -39,7 +39,7 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-32 项：动作与消息 6、护栏 7、网关 3、存储 11、总管解析 3、端到端 2。
+29 项：动作与消息 6、护栏 7、存储 11、总管解析 3、端到端 2。
 
 端到端测试（`crates/server/tests/ws_flow.rs`）真的起了一个服务器，用一个假节点走完注册 → 鉴权 → 领任务 → 交回执 → 账本落库，并验证严重护栏事件会让全局暂停、恢复必须带理由。
 
@@ -68,7 +68,8 @@ export COR3_LISTEN=0.0.0.0:8421
 export COR3_STATE=./cor3-state.json
 export COR3_ADMIN_TOKEN=<管理员令牌，至少 8 位>
 export COR3_REGISTER_CODE=<节点注册码>
-export COR3_GATEWAY_CONFIG=./gateway.json
+export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
+export COR3_GATEWAY_TOKEN=<与 LiteLLM 的 master_key 相同>
 export COR3_MODEL=deepseek-v4-1-flash
 export COR3_PLANNER=on
 export COR3_PLANNER_INTERVAL_SECS=600
@@ -77,7 +78,7 @@ export COR3_PLANNER_INTERVAL_SECS=600
 
 浏览器打开 `http://<服务器>:8421/`，填入管理员令牌，就是只读面板。
 
-`gateway.json` 见 `configs/gateway.example.json`：供应商列表、允许的模型、每日预算、输入长度上限。
+网关先起来：见 `gateway/README.md`，`docker compose up -d`，配置全在 `gateway/config.yaml`。
 
 ### 2. 节点
 

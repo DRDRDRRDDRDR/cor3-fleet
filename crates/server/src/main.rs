@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cor3_gateway::{Gateway, GatewayConfig};
-use cor3_server::{build_router, store::Store, AppState};
+use cor3_server::{build_router, llm::LlmClient, store::Store, AppState};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -34,28 +33,16 @@ async fn main() -> Result<()> {
     let playbook_dir = PathBuf::from(env_or("COR3_PLAYBOOKS", "./playbooks"));
     let evidence_dir = PathBuf::from(env_or("COR3_EVIDENCE_DIR", "./evidence"));
 
-    let gw_path = env_or("COR3_GATEWAY_CONFIG", "./gateway.json");
-    let gw_cfg: GatewayConfig = if std::path::Path::new(&gw_path).exists() {
-        let raw = std::fs::read_to_string(&gw_path)?;
-        serde_json::from_str(&raw).context("gateway.json 格式不对")?
-    } else {
-        tracing::warn!(path = %gw_path, "没有找到网关配置，使用空配置；总管调用会失败");
-        GatewayConfig {
-            providers: vec![],
-            allowed_models: vec![planner_model.clone()],
-            daily_budget_usd: 1.0,
-            max_input_tokens: 8_000,
-            gateway_token: None,
-            usd_per_1k_input: 0.0,
-            usd_per_1k_output: 0.0,
-        }
-    };
-    let gw = Gateway::new(gw_cfg);
+    // 网关是独立的 LiteLLM 进程，用 gateway/config.yaml 配置
+    let gateway_url = env_or("COR3_GATEWAY_URL", "http://127.0.0.1:4000/v1");
+    let gateway_token = std::env::var("COR3_GATEWAY_TOKEN").ok().filter(|s| !s.is_empty());
+    let llm = LlmClient::new(gateway_url.clone(), gateway_token);
+    tracing::info!(%gateway_url, "使用外部网关");
 
     let store = Store::open(&state_path)?;
     let st = AppState::new(
         store,
-        gw,
+        llm,
         admin_token,
         register_code,
         planner_model.clone(),

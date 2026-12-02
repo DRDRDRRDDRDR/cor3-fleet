@@ -26,7 +26,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 cor3-common = { path = "../common" }
-cor3-gateway = { path = "../gateway" }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

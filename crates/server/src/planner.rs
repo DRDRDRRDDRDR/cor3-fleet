@@ -81,11 +81,8 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
     });
 
     let started = std::time::Instant::now();
-    let resp = st.gw.complete(req).await.map_err(|e| anyhow!(e.message()))?;
-    let content = resp
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("模型返回里没有 choices[0].message.content"))?;
+    let content = st.llm.complete(&req).await?;
+    let content = content.as_str();
 
     let cleaned = strip_fences(content);
     let parsed: PlannerOut = serde_json::from_str(&cleaned)

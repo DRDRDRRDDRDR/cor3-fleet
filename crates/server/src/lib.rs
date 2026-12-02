@@ -1,6 +1,7 @@
 //! 服务器程序的库部分，便于集成测试直接起一个实例。
 
 pub mod api;
+pub mod llm;
 pub mod panel;
 pub mod planner;
 pub mod store;
@@ -9,14 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use cor3_gateway::Gateway;
 use sha2::{Digest, Sha256};
 
+use llm::LlmClient;
 use store::Store;
 
 pub struct AppState {
     pub store: Store,
-    pub gw: Arc<Gateway>,
+    pub llm: LlmClient,
     pub admin_token: String,
     pub register_code: String,
     pub planner_model: String,
@@ -27,7 +28,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         store: Store,
-        gw: Arc<Gateway>,
+        llm: LlmClient,
         admin_token: impl Into<String>,
         register_code: impl Into<String>,
         planner_model: impl Into<String>,
@@ -36,7 +37,7 @@ impl AppState {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
-            gw,
+            llm,
             admin_token: admin_token.into(),
             register_code: register_code.into(),
             planner_model: planner_model.into(),
@@ -70,8 +71,8 @@ pub fn hash_token(token: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// 组装完整的 HTTP 路由：管理接口、节点长连接、网关。
+/// 组装 HTTP 路由：管理接口、节点长连接、面板。
+/// 网关是独立进程（LiteLLM），不在本进程里。
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let gw = state.gw.clone();
-    api::router(state).merge(gw.router())
+    api::router(state)
 }

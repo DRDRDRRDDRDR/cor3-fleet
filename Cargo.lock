@@ -178,21 +178,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cor3-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "cor3-common",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "cor3-node"
 version = "0.1.0"
 dependencies = [
@@ -219,7 +204,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cor3-common",
- "cor3-gateway",
  "futures-util",
  "reqwest",
  "serde",
