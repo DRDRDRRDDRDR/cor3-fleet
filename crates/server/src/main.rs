@@ -1,53 +1,12 @@
 //! COR3 服务器程序：网关、状态库、任务队列、总管、面板，一个进程。
 
-mod api;
-mod panel;
-mod planner;
-mod store;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use cor3_gateway::{Gateway, GatewayConfig};
-use sha2::{Digest, Sha256};
-
-use store::Store;
-
-pub struct AppState {
-    pub store: Store,
-    pub gw: Arc<Gateway>,
-    pub admin_token: String,
-    pub register_code: String,
-    pub planner_model: String,
-    pub playbook_dir: PathBuf,
-}
-
-impl AppState {
-    pub fn playbook_names(&self) -> Vec<String> {
-        let mut out = vec![];
-        if let Ok(rd) = std::fs::read_dir(&self.playbook_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("yaml") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        out.push(stem.to_string());
-                    }
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-}
-
-pub fn hash_token(token: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(token.as_bytes());
-    format!("{:x}", h.finalize())
-}
+use cor3_server::{build_router, store::Store, AppState};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -93,14 +52,14 @@ async fn main() -> Result<()> {
     let gw = Gateway::new(gw_cfg);
 
     let store = Store::open(&state_path)?;
-    let st = Arc::new(AppState {
+    let st = AppState::new(
         store,
-        gw: gw.clone(),
+        gw,
         admin_token,
         register_code,
-        planner_model: planner_model.clone(),
+        planner_model.clone(),
         playbook_dir,
-    });
+    );
 
     if env_or("COR3_PLANNER", "on") == "on" {
         let interval: u64 = env_or("COR3_PLANNER_INTERVAL_SECS", "600")
@@ -112,7 +71,7 @@ async fn main() -> Result<()> {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                match planner::run_once(&st2).await {
+                match cor3_server::planner::run_once(&st2).await {
                     Ok(v) => tracing::info!(result = %v, "总管运行结束"),
                     Err(e) => tracing::warn!(error = %e, "总管运行失败"),
                 }
@@ -121,8 +80,7 @@ async fn main() -> Result<()> {
         tracing::info!(interval_secs = interval, "总管已启动");
     }
 
-    let app = api::router(st).merge(gw.router());
-
+    let app = build_router(st);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "服务器已启动");
     println!("cor3-server listening on http://{listen}");

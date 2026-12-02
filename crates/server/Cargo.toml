@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "COR3 服务器程序：状态库、任务队列、总管、面板、网关"
 
+[lib]
+name = "cor3_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cor3-server"
 path = "src/main.rs"
@@ -22,3 +26,8 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 cor3-common = { path = "../common" }
 cor3-gateway = { path = "../gateway" }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+tokio-tungstenite = { workspace = true }
