@@ -10,3 +10,5 @@ node.json
 bitbrowser.key
 .env
 data/
+# 助手的工作记忆，不属于代码
+.workbuddy/
