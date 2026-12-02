@@ -225,20 +225,29 @@ impl BitBrowser {
         let pages = list
             .as_array()
             .ok_or_else(|| anyhow!("调试端口返回的不是列表"))?;
+        // 一个环境里可能同时有启动页 cor3.gg 和游戏页 os.cor3.gg，
+        // 也可能有指纹浏览器自己的控制台标签。优先游戏页，其次任何 cor3 页面。
+        // 只挑已有的页面连接，绝不新建标签、绝不导航。
+        let is_page = |p: &&Value| p.get("type").and_then(Value::as_str) == Some("page");
+        let url_of = |p: &&Value| {
+            p.get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
         let pick = pages
             .iter()
-            .find(|p| {
-                p.get("type").and_then(Value::as_str) == Some("page")
-                    && p.get("url")
-                        .and_then(Value::as_str)
-                        .map(|u| u.contains("cor3.gg"))
-                        .unwrap_or(false)
-            })
+            .filter(is_page)
+            .find(|p| url_of(p).contains("os.cor3.gg"))
             .or_else(|| {
                 pages
                     .iter()
-                    .find(|p| p.get("type").and_then(Value::as_str) == Some("page"))
+                    .filter(is_page)
+                    .filter(|p| !url_of(p).contains("console.bitbrowser"))
+                    .find(|p| url_of(p).contains("cor3.gg"))
             })
+            .or_else(|| pages.iter().filter(is_page).find(|p| !url_of(p).contains("console.bitbrowser")))
+            .or_else(|| pages.iter().find(is_page))
             .ok_or_else(|| anyhow!("这个环境里没有可用页面"))?;
 
         let ws = pick

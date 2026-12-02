@@ -27,6 +27,8 @@ pub struct NodeConfig {
     pub server: String,
     pub version: String,
     pub accounts: Vec<AccountEnv>,
+    /// 是否允许节点自行打开关闭着的环境。默认 false。
+    pub allow_open: bool,
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<
@@ -129,11 +131,12 @@ pub async fn run(
         });
     }
 
-    // 启动时把本机负责的环境都打开，否则扩展维护与任务都无从谈起
+    // 启动时只探测环境是否已在运行，绝不主动打开。
+    // 重新打开会让浏览器重载页面，有丢登录授权的风险。
     for a in &cfg.accounts {
         match executor.ensure_env(&a.env_id).await {
-            Ok(()) => tracing::info!(account = %a.alias, "环境已就绪"),
-            Err(e) => tracing::warn!(account = %a.alias, error = %e, "环境启动失败"),
+            Ok(()) => tracing::info!(account = %a.alias, env = %a.env_id, "环境已在运行，复用现有登录态"),
+            Err(e) => tracing::warn!(account = %a.alias, env = %a.env_id, error = %e, "环境不可用"),
         }
     }
 

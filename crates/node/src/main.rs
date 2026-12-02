@@ -40,6 +40,9 @@ struct FileConfig {
     playbook_dir: String,
     #[serde(default = "default_spool")]
     spool_dir: String,
+    /// 默认 false：绝不在没人看着的时候打开或重开环境。
+    #[serde(default)]
+    allow_open: bool,
     #[serde(default)]
     accounts: Vec<AccountCfg>,
 }
@@ -104,6 +107,7 @@ async fn main() -> Result<()> {
         fc.extension_dir.clone(),
         &fc.evidence_dir,
         &fc.playbook_dir,
+        fc.allow_open,
     ));
 
     if check_mode {
@@ -114,6 +118,7 @@ async fn main() -> Result<()> {
         node_id: fc.node_id.clone(),
         server: fc.server.clone(),
         version: VERSION.to_string(),
+        allow_open: fc.allow_open,
         accounts: fc
             .accounts
             .iter()

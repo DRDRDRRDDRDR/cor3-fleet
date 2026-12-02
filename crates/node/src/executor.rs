@@ -23,6 +23,8 @@ pub struct Executor {
     extension_dir: String,
     evidence_root: PathBuf,
     playbook_dir: PathBuf,
+    /// 是否允许自行打开关闭着的环境。默认 false。
+    allow_open: bool,
 }
 
 impl Executor {
@@ -31,20 +33,31 @@ impl Executor {
         extension_dir: impl Into<String>,
         evidence_root: impl Into<PathBuf>,
         playbook_dir: impl Into<PathBuf>,
+        allow_open: bool,
     ) -> Self {
         Self {
             bb,
             extension_dir: extension_dir.into(),
             evidence_root: evidence_root.into(),
             playbook_dir: playbook_dir.into(),
+            allow_open,
         }
     }
 
-    /// 打开环境并等到端口就绪。
+    /// 确认环境可用。
+    ///
+    /// `allow_open=false`（默认）时只探测，绝不自行打开：重新打开环境会让浏览器重载，
+    /// 有丢登录授权的风险。环境没开就报错，由人决定什么时候开。
     pub async fn ensure_env(&self, env_id: &str) -> Result<()> {
         if self.bb.port_of(env_id).await.is_ok() {
             return Ok(());
         }
+        if !self.allow_open {
+            return Err(anyhow!(
+                "环境 {env_id} 当前没有打开。程序不会自行打开（重新打开会重载页面，可能丢失登录授权），请先在指纹浏览器里手动启动它"
+            ));
+        }
+        tracing::warn!(env = %env_id, "配置允许自动打开环境，正在打开；注意这会让页面重新加载");
         self.bb.open(env_id, &self.extension_dir).await?;
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -281,6 +294,15 @@ impl Executor {
     ) -> Result<String> {
         match action {
             Action::ObserveStatus => {
+                // 首选：直接读右上角账号面板。不碰终端，不产生任何输入，
+                // 也不会让页面重新加载。
+                if let Ok(Some(p)) = self.read_panel(cdp).await {
+                    guard.note_output(&p.raw);
+                    *status = Some(p.clone());
+                    return Ok(format!("credits={} renown={}", p.credits, p.renown));
+                }
+
+                // 退路：在终端里跑 status。终端没开时才去开。
                 self.open_app(cdp, "TERMINAL").await.ok();
                 self.terminal(cdp, guard, "status").await?;
                 tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -425,6 +447,41 @@ impl Executor {
                 Ok(format!("wait {ms}ms"))
             }
         }
+    }
+
+    /// 读右上角账号面板（余额、名望、进度、FREEL 编号）。
+    ///
+    /// 纯读取，不发按键、不点击、不导航。读到就返回，读不到返回 Ok(None)。
+    async fn read_panel(&self, cdp: &mut Cdp) -> Result<Option<StatusReading>> {
+        let js = r#"(() => {
+  const t = (document.body && document.body.innerText) || "";
+  const grab = (re) => { const m = t.match(re); return m ? m[1] : null; };
+  const toNum = (s) => s === null ? null : Number(String(s).replace(/[^0-9.]/g, ""));
+  const credits = toNum(grab(/余额[^\d]{0,24}([\d,]+)/));
+  const renown = toNum(grab(/([\d]+(?:\.[\d]+)?)\s*名望/));
+  const prog = grab(/\[\s*(\d+)\s*\/\s*(\d+)\s*\]/);
+  const freel = grab(/(FREEL_[0-9A-Fa-f-]+)/);
+  return JSON.stringify({
+    credits, renown,
+    progress: prog,
+    total: grab(/\[\s*\d+\s*\/\s*(\d+)\s*\]/),
+    freel,
+    sample: t.slice(0, 800)
+  });
+})()"#;
+        let v = cdp.eval(js).await?;
+        let text = v.as_str().unwrap_or("").to_string();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let credits = parsed.get("credits").and_then(Value::as_f64);
+        let Some(c) = credits else {
+            return Ok(None);
+        };
+        let renown = parsed.get("renown").and_then(Value::as_f64).unwrap_or(0.0);
+        Ok(Some(StatusReading {
+            credits: c as i64,
+            renown,
+            raw: text,
+        }))
     }
 
     async fn open_app(&self, cdp: &mut Cdp, app: &str) -> Result<()> {

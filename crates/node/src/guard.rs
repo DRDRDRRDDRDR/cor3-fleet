@@ -131,6 +131,15 @@ impl Guard {
             }
         }
 
+        // G10 禁止刷新与导航：页面登录态靠指纹浏览器 profile 维持，
+        // 任何刷新、跳转、开新标签都可能让游戏重新走授权，一律拒绝。
+        if let Some(hit) = forbidden_reload(action) {
+            return Err(GuardStop::critical(
+                "G10",
+                format!("拒绝会刷新或跳转页面的动作：{hit}"),
+            ));
+        }
+
         // G5 每任务动作总数
         self.action_count += 1;
         if self.action_count > self.policy.max_actions_per_task {
@@ -304,5 +313,88 @@ mod tests {
         g.policy.max_keys_per_minute = 5;
         assert!(g.note_keys(3).is_ok());
         assert!(g.note_keys(3).is_err());
+    }
+}
+
+/// G10 的判定：找出任何隐含刷新、导航、开新标签的动作。
+///
+/// 这不是"防手滑"，是防丢授权：游戏会话存在指纹浏览器的 profile 里，
+/// 一旦刷新或跳转，有的页面会重新走一次授权流程，可能直接掉登录。
+fn forbidden_reload(action: &Action) -> Option<String> {
+    const BAD: [&str; 8] = [
+        "reload",
+        "refresh",
+        "navigate",
+        "location.href",
+        "location.replace",
+        "location.assign",
+        "window.open",
+        "goto(",
+    ];
+    match action {
+        Action::HelperCall { func, args } => {
+            let s = format!(
+                "{func} {}",
+                serde_json::to_string(args).unwrap_or_default()
+            )
+            .to_lowercase();
+            BAD.iter()
+                .find(|k| s.contains(*k))
+                .map(|k| format!("扩展函数调用里出现 {k}"))
+        }
+        Action::UiClick { selector, text } => {
+            let t = format!(
+                "{} {}",
+                text.clone().unwrap_or_default(),
+                selector.clone().unwrap_or_default()
+            );
+            ["刷新", "重新加载", "重新载入", "重新登陆", "重新登录"]
+                .iter()
+                .find(|k| t.contains(*k))
+                .map(|k| format!("点击目标含「{k}」"))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod g10_tests {
+    use super::*;
+    use cor3_common::{Action, GuardPolicy};
+
+    #[test]
+    fn g10_rejects_helper_that_reloads() {
+        let mut g = Guard::new(GuardPolicy::default());
+        let a = Action::HelperCall {
+            func: "__cor3Refresh".into(),
+            args: serde_json::json!([]),
+        };
+        let e = g.check(&a, false).unwrap_err();
+        assert_eq!(e.rule, "G10");
+    }
+
+    #[test]
+    fn g10_rejects_navigate_in_args() {
+        let mut g = Guard::new(GuardPolicy::default());
+        let a = Action::HelperCall {
+            func: "__cor3Do".into(),
+            args: serde_json::json!(["location.href = 'x'"]),
+        };
+        assert_eq!(g.check(&a, false).unwrap_err().rule, "G10");
+    }
+
+    #[test]
+    fn g10_rejects_refresh_click_but_allows_normal_click() {
+        let mut g = Guard::new(GuardPolicy::default());
+        let bad = Action::UiClick {
+            selector: None,
+            text: Some("刷新页面".into()),
+        };
+        assert_eq!(g.check(&bad, false).unwrap_err().rule, "G10");
+        let ok = Action::UiClick {
+            selector: None,
+            text: Some("点击以靠近".into()),
+        };
+        assert!(g.check(&ok, false).is_ok());
     }
 }
