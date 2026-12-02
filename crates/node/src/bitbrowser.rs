@@ -15,6 +15,8 @@ pub struct BitBrowser {
     base: String,
     key: String,
     http: reqwest::Client,
+    /// 指纹浏览器本机接口限制每秒 5 个请求，这里串行化并保持最小间隔。
+    gate: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl BitBrowser {
@@ -26,10 +28,36 @@ impl BitBrowser {
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("http client"),
+            gate: tokio::sync::Mutex::new(None),
         }
     }
 
+    /// 保证两次调用之间至少间隔 300 毫秒（约每秒 3 次，留出余量）。
+    async fn pace(&self) {
+        let mut last = self.gate.lock().await;
+        if let Some(prev) = *last {
+            let min = std::time::Duration::from_millis(300);
+            let elapsed = prev.elapsed();
+            if elapsed < min {
+                tokio::time::sleep(min - elapsed).await;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+
     async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        self.pace().await;
+        // 429 时重试一次，仍失败就如实报错
+        match self.tool_once(name, args.clone()).await {
+            Err(e) if e.to_string().contains("429") => {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                self.tool_once(name, args).await
+            }
+            other => other,
+        }
+    }
+
+    async fn tool_once(&self, name: &str, args: Value) -> Result<Value> {
         let url = format!("{}/mcp", self.base);
         let body = json!({
             "jsonrpc": "2.0",
@@ -104,10 +132,21 @@ impl BitBrowser {
         let mut out = HashMap::new();
         if let Some(obj) = data.as_object() {
             for (k, val) in obj {
-                if let Some(p) = val.as_u64() {
-                    out.insert(k.clone(), p as u32);
-                } else if let Some(p) = val.get("port").and_then(Value::as_u64) {
-                    out.insert(k.clone(), p as u32);
+                // 端口有时是数字，有时是字符串，两种都要认
+                let port = val
+                    .as_u64()
+                    .map(|p| p as u32)
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+                    .or_else(|| {
+                        val.get("port")
+                            .and_then(|p| {
+                                p.as_u64()
+                                    .map(|n| n as u32)
+                                    .or_else(|| p.as_str().and_then(|s| s.parse::<u32>().ok()))
+                            })
+                    });
+                if let Some(p) = port {
+                    out.insert(k.clone(), p);
                 }
             }
         }

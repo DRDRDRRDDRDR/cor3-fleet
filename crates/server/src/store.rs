@@ -649,7 +649,7 @@ impl Store {
                 v.iter().take(50).map(|t| json!({
                     "id": t.task.id, "account": t.task.account, "kind": t.task.kind,
                     "state": t.state, "createdAt": t.created_at, "finishedAt": t.finished_at,
-                    "result": t.result,
+                    "result": t.result, "evidence": t.evidence,
                 })).collect()
             };
             let events: Vec<Value> = db.events.iter().rev().take(100).map(|e| json!({

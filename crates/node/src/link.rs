@@ -129,6 +129,14 @@ pub async fn run(
         });
     }
 
+    // 启动时把本机负责的环境都打开，否则扩展维护与任务都无从谈起
+    for a in &cfg.accounts {
+        match executor.ensure_env(&a.env_id).await {
+            Ok(()) => tracing::info!(account = %a.alias, "环境已就绪"),
+            Err(e) => tracing::warn!(account = %a.alias, error = %e, "环境启动失败"),
+        }
+    }
+
     // 扩展开关维持：每 30 分钟写一次并回读确认
     {
         let executor = executor.clone();

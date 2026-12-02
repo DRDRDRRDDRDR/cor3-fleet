@@ -46,13 +46,13 @@ impl Executor {
             return Ok(());
         }
         self.bb.open(env_id, &self.extension_dir).await?;
-        for _ in 0..15 {
+        for _ in 0..30 {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if self.bb.port_of(env_id).await.is_ok() {
                 return Ok(());
             }
         }
-        Err(anyhow!("环境 {env_id} 打开后 30 秒内仍没有端口"))
+        Err(anyhow!("环境 {env_id} 打开后 60 秒内仍没有端口"))
     }
 
     /// 生成一次心跳快照：端口、扩展函数数、定时器数量、当前网址。

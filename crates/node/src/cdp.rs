@@ -165,9 +165,12 @@ pub fn click_by_text_js(text: &str) -> String {
     format!(
         r#"(() => {{
   const target = {t}.trim();
-  const nodes = Array.from(document.querySelectorAll('div,span,a,button,li,p'));
-  const hit = nodes.filter(n => (n.innerText||'').trim() === target)
-                   .sort((a,b) => a.childElementCount - b.childElementCount)[0];
+  const norm = t => (t||'').replace(/[\[\]【】\s]/g,'');
+  const want = norm(target);
+  const nodes = Array.from(document.querySelectorAll('div,span,a,button,li,p,h1,h2,h3,label'));
+  const bySize = (a,b) => a.childElementCount - b.childElementCount;
+  const hit = nodes.filter(n => norm(n.innerText) === want).sort(bySize)[0]
+            || nodes.filter(n => want.length >= 2 && norm(n.innerText).includes(want)).sort(bySize)[0];
   if (!hit) return {{ok:false, reason:'not-found'}};
   const r = hit.getBoundingClientRect();
   if (r.width < 1 || r.height < 1) return {{ok:false, reason:'invisible'}};

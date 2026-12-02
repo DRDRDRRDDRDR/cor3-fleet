@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -48,6 +48,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/register", post(register))
         .route("/api/node/ws", get(ws_upgrade))
         .route("/api/admin/overview", get(overview))
+        .route("/api/evidence", get(evidence_file))
         .route("/api/admin/accounts", post(upsert_account))
         .route("/api/admin/tasks", post(create_task))
         .route("/api/admin/control", post(control))
@@ -464,6 +465,39 @@ async fn run_planner(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Res
     match crate::planner::run_once(&st).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EvidenceQuery {
+    path: String,
+    token: String,
+}
+
+/// 读证据文件。浏览器 <img> 带不了 Authorization 头，所以用查询参数传令牌。
+async fn evidence_file(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<EvidenceQuery>,
+) -> Response {
+    if st.admin_token.is_empty() || q.token != st.admin_token {
+        return unauthorized();
+    }
+    let root = st.evidence_dir.canonicalize().unwrap_or_else(|_| st.evidence_dir.clone());
+    let target = std::path::PathBuf::from(&q.path);
+    let target = target.canonicalize().unwrap_or(target);
+    if !target.starts_with(&root) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"path outside evidence dir"}))).into_response();
+    }
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = if target.extension().and_then(|s| s.to_str()) == Some("png") {
+                "image/png"
+            } else {
+                "application/octet-stream"
+            };
+            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response(),
     }
 }
 

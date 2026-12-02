@@ -1,94 +1,157 @@
-//! 只读面板：一页 HTML，数据来自 /api/admin/overview。
+//! 面板：一页 HTML，数据来自 /api/admin/overview。只读 + 冻结/恢复两个动作。
 
-pub const PAGE: &str = r#"<!doctype html>
+pub const PAGE: &str = r##"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>COR3 舰队</title>
 <style>
-:root{color-scheme:dark}
-body{margin:0;background:#0e1116;color:#e6edf3;font:14px/1.5 -apple-system,"Segoe UI",system-ui,sans-serif}
-header{display:flex;gap:12px;align-items:center;padding:14px 20px;border-bottom:1px solid #21262d}
-h1{font-size:16px;margin:0;font-weight:600}
-input,button{background:#161b22;border:1px solid #30363d;color:#e6edf3;padding:6px 10px;border-radius:6px;font-size:13px}
-button{cursor:pointer}
-button:hover{background:#1f2630}
-main{padding:20px;display:grid;gap:20px;max-width:1200px}
-section{border:1px solid #21262d;border-radius:8px;overflow:hidden}
-h2{font-size:13px;margin:0;padding:10px 14px;background:#161b22;color:#8b949e;font-weight:600;letter-spacing:.04em}
+:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#21262d;--text:#e6edf3;--dim:#8b949e;
+--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 -apple-system,"Segoe UI",system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+padding:10px 18px;background:#10151c;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0;font-weight:600}
+input,button{background:var(--panel);border:1px solid #30363d;color:var(--text);
+padding:5px 10px;border-radius:6px;font-size:12px;font-family:inherit}
+button{cursor:pointer}button:hover{background:#222a35}
+button.mini{padding:2px 8px;font-size:11px}
+.spacer{flex:1}
+.pill{padding:2px 8px;border-radius:999px;background:#1f2630;color:var(--dim);font-size:11px}
+.pill.on{color:var(--ok)}.pill.off{color:var(--bad)}
+#banner{display:none;padding:10px 18px;background:#3d1418;color:#ffb3ad;border-bottom:1px solid #f8514955;
+align-items:center;gap:12px}
+#banner button{background:var(--bad);border-color:var(--bad);color:#0d1117;font-weight:600}
+main{padding:16px 18px;display:grid;gap:16px;max-width:1400px}
+section{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel)}
+h2{font-size:12px;margin:0;padding:9px 14px;background:#1a2029;color:var(--dim);font-weight:600;
+letter-spacing:.06em;text-transform:uppercase}
 table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:8px 14px;border-top:1px solid #21262d;font-variant-numeric:tabular-nums}
-th{color:#8b949e;font-weight:500;font-size:12px}
-.ok{color:#3fb950}.warn{color:#d29922}.bad{color:#f85149}
-#banner{display:none;padding:12px 20px;background:#3d1418;color:#ffb3ad;border-bottom:1px solid #f8514955}
-#banner button{margin-left:12px;background:#f85149;border-color:#f85149;color:#0e1116;font-weight:600}
-.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+th,td{text-align:left;padding:7px 14px;border-top:1px solid var(--line);vertical-align:middle}
+th{color:var(--dim);font-weight:500;font-size:11px;background:#131920}
+tr:hover td{background:#1a2029}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.thumb{height:34px;border-radius:4px;border:1px solid #30363d;vertical-align:middle;margin-right:4px;cursor:pointer}
+.empty{color:var(--dim);padding:12px 14px}
+.sum{display:flex;gap:22px;flex-wrap:wrap;padding:10px 14px}
+.sum div{font-size:11px;color:var(--dim)}
+.sum b{display:block;font-size:18px;color:var(--text);font-weight:600}
+#lightbox{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;z-index:20}
+#lightbox img{max-width:92vw;max-height:92vh;border:1px solid #30363d}
 </style></head><body>
 <header>
   <h1>COR3 舰队</h1>
-  <input id="token" type="password" placeholder="管理员令牌" size="30">
+  <span id="p_pause" class="pill">—</span>
+  <span id="p_nodes" class="pill">节点 —</span>
+  <input id="token" type="password" placeholder="管理员令牌" size="22">
   <button onclick="saveToken()">保存</button>
   <button onclick="load()">刷新</button>
-  <span id="meta" class="mono"></span>
+  <span class="spacer"></span>
+  <span id="meta" class="mono" style="color:#8b949e"></span>
 </header>
-<div id="banner"><span id="bannerText"></span><button onclick="resume()">恢复</button></div>
+<div id="banner"><span id="bannerText"></span><span class="spacer"></span>
+  <button onclick="resume()">填写理由并恢复</button></div>
 <main>
+  <section><h2>概览</h2><div class="sum" id="sum"></div></section>
   <section><h2>节点</h2><table id="nodes"></table></section>
   <section><h2>账号</h2><table id="accounts"></table></section>
   <section><h2>任务</h2><table id="tasks"></table></section>
-  <section><h2>护栏与事件</h2><table id="events"></table></section>
+  <section><h2>事件与护栏</h2><table id="events"></table></section>
 </main>
+<div id="lightbox" onclick="this.style.display='none'"><img id="lightimg"></div>
 <script>
 const $ = s => document.getElementById(s);
-let data = null;
-function token(){ return localStorage.getItem('cor3_admin') || ''; }
+const token = () => localStorage.getItem('cor3_admin') || '';
 function saveToken(){ localStorage.setItem('cor3_admin', $('token').value.trim()); load(); }
-function esc(v){ return String(v ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-function ago(t){ if(!t) return '—'; const d = Math.max(0, Math.floor(Date.now()/1000 - t)); return d < 60 ? d+'秒前' : (d<3600 ? Math.floor(d/60)+'分前' : Math.floor(d/3600)+'小时前'); }
+function esc(v){ return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function ago(t){ if(!t) return '—'; const d = Math.max(0, Math.floor(Date.now()/1000 - t));
+  return d < 60 ? d+' 秒前' : (d<3600 ? Math.floor(d/60)+' 分前' : Math.floor(d/3600)+' 小时前'); }
+function sc(s){ return (s==='blocked'||s==='failed'||s==='unknown') ? 'bad' : ((s==='running'||s==='done') ? 'ok' : ''); }
+function showImg(p){
+  $('lightimg').src = '/api/evidence?token='+encodeURIComponent(token())+'&path='+encodeURIComponent(p);
+  $('lightbox').style.display='flex';
+}
 async function load(){
-  $('token').value = $('token').value || token();
-  const r = await fetch('/api/admin/overview', { headers: { Authorization: 'Bearer ' + token() } });
-  if(!r.ok){ $('meta').textContent = '读取失败 ' + r.status; return; }
-  data = await r.json();
-  $('meta').textContent = '策略 v' + data.policyVersion + ' · ' + new Date().toLocaleTimeString();
-  $('banner').style.display = data.paused ? 'block' : 'none';
+  if(!$('token').value) $('token').value = token();
+  let r;
+  try { r = await fetch('/api/admin/overview', { headers: { Authorization: 'Bearer ' + token() } }); }
+  catch(e){ $('meta').textContent = '网络错误'; return; }
+  if(!r.ok){ $('meta').textContent = '读取失败 ' + r.status + '（令牌是否正确）'; return; }
+  const data = await r.json();
+  $('meta').textContent = '策略 v' + data.policyVersion + ' · ' + new Date().toLocaleTimeString() + ' · 每 10 秒刷新';
+  $('banner').style.display = data.paused ? 'flex' : 'none';
   const crit = (data.events||[]).find(e => e.kind === 'guard' && e.details && e.details.level === 'critical');
-  $('bannerText').textContent = data.paused ? ('全局暂停' + (crit ? '：' + crit.details.rule + ' — ' + crit.details.detail : '')) : '';
+  $('bannerText').textContent = data.paused
+    ? ('全局暂停' + (crit ? '：' + crit.details.rule + ' — ' + crit.details.detail : '')) : '';
+  $('p_pause').className = 'pill ' + (data.paused ? 'off' : 'on');
+  $('p_pause').textContent = data.paused ? '已暂停' : '运行中';
 
-  $('nodes').innerHTML = '<tr><th>节点</th><th>版本</th><th>环境</th><th>最近心跳</th></tr>' +
-    (data.nodes||[]).map(n => `<tr><td class="mono">${esc(n.nodeId)}</td><td>${esc(n.version)}</td>
-      <td class="mono">${(n.envIds||[]).length}</td>
-      <td class="${n.online?'ok':'bad'}">${n.online?'在线':'离线'} · ${ago(n.lastSeen)}</td></tr>`).join('');
+  const nodes = data.nodes || [], accs = data.accounts || [], tasks = data.tasks || [];
+  const online = nodes.filter(n => n.online).length;
+  $('p_nodes').className = 'pill ' + (online ? 'on' : 'off');
+  $('p_nodes').textContent = '节点 ' + online + '/' + nodes.length;
 
-  $('accounts').innerHTML = '<tr><th>账号</th><th>节点</th><th>模式</th><th>状态</th><th>余额</th><th>今日</th><th>名望</th><th>最近任务</th><th>读数时间</th></tr>' +
-    (data.accounts||[]).map(a => {
-      const d = a.todayDelta ?? 0;
-      const dtxt = (d > 0 ? '+' : '') + d;
-      const last = a.lastTask ? (a.lastTask.kind + ' ' + a.lastTask.state + ' · ' + ago(a.lastTask.at)) : '—';
-      return `<tr><td class="mono">${esc(a.alias)}</td><td class="mono">${esc(a.nodeId)}</td>
-      <td>${esc(a.mode)}${a.frozen?' <span class="warn">冻结</span>':''}</td>
-      <td class="${a.state==='blocked'?'bad':(a.state==='running'?'ok':'')}">${esc(a.state)}</td>
-      <td>${a.credits ?? '—'}</td>
-      <td class="${d>0?'ok':(d<0?'bad':'')}">${dtxt}</td>
-      <td>${a.renown ?? '—'}</td><td class="mono">${esc(last)}</td><td>${ago(a.statusAt)}</td></tr>`;
-    }).join('');
+  const running = tasks.filter(t => t.state === 'running').length;
+  const queued = tasks.filter(t => t.state === 'queued').length;
+  const today = accs.reduce((s,a) => s + (a.todayDelta || 0), 0);
+  const blocked = accs.filter(a => a.state === 'blocked').length;
+  $('sum').innerHTML = [['账号',accs.length],['在线节点',online],['执行中',running],
+    ['排队',queued],['卡住',blocked],['今日合计',(today>0?'+':'')+today]]
+    .map(([k,v]) => '<div>'+k+'<b>'+v+'</b></div>').join('');
 
-  $('tasks').innerHTML = '<tr><th>任务</th><th>账号</th><th>类型</th><th>状态</th><th>创建</th></tr>' +
-    (data.tasks||[]).slice(0,20).map(t => `<tr><td class="mono">${esc(t.id)}</td><td class="mono">${esc(t.account)}</td>
-      <td>${esc(t.kind)}</td><td class="${t.state==='failed'?'bad':(t.state==='done'?'ok':'')}">${esc(t.state)}</td>
-      <td>${ago(t.createdAt)}</td></tr>`).join('');
+  $('nodes').innerHTML = '<tr><th>节点</th><th>版本</th><th>环境数</th><th>心跳</th></tr>' +
+    (nodes.length ? nodes.map(n => '<tr><td class="mono">'+esc(n.nodeId)+'</td><td>'+esc(n.version)+'</td>'+
+      '<td>'+(n.envIds||[]).length+'</td>'+
+      '<td class="'+(n.online?'ok':'bad')+'">'+(n.online?'在线':'离线')+' · '+ago(n.lastSeen)+'</td></tr>').join('')
+      : '<tr><td colspan="4" class="empty">还没有节点注册</td></tr>');
+
+  $('accounts').innerHTML = '<tr><th>账号</th><th>节点</th><th>模式</th><th>状态</th><th>余额</th><th>今日</th><th>名望</th><th>最近任务</th><th>操作</th></tr>' +
+    (accs.length ? accs.map(a => {
+      const d = a.todayDelta || 0;
+      const last = a.lastTask ? a.lastTask.kind+' '+a.lastTask.state+' · '+ago(a.lastTask.at) : '—';
+      return '<tr><td class="mono">'+esc(a.alias)+'</td><td class="mono">'+esc(a.nodeId)+'</td>'+
+        '<td>'+esc(a.mode)+(a.frozen?' <span class="warn">冻结</span>':'')+'</td>'+
+        '<td class="'+sc(a.state)+'">'+esc(a.state)+'</td>'+
+        '<td class="mono">'+(a.credits ?? '—')+'</td>'+
+        '<td class="mono '+(d>0?'ok':(d<0?'bad':''))+'">'+(d>0?'+':'')+d+'</td>'+
+        '<td class="mono">'+(a.renown ?? '—')+'</td>'+
+        '<td class="mono">'+esc(last)+'</td>'+
+        '<td><button class="mini" onclick="toggleFreeze(\''+esc(a.alias)+'\',\''+esc(a.nodeId)+'\',\''+esc(a.envId)+'\','+(a.frozen?0:1)+')">'+(a.frozen?'解冻':'冻结')+'</button></td></tr>';
+    }).join('') : '<tr><td colspan="9" class="empty">还没有账号</td></tr>');
+
+  $('tasks').innerHTML = '<tr><th>任务</th><th>账号</th><th>类型</th><th>状态</th><th>结果</th><th>截图</th><th>时间</th></tr>' +
+    (tasks.length ? tasks.slice(0,25).map(t => {
+      const ev = (t.evidence||[]).filter(e => e.kind === 'screenshot' && e.path);
+      const shots = ev.slice(-2).map(e => '<img class="thumb" src="/api/evidence?token='+encodeURIComponent(token())+'&path='+encodeURIComponent(e.path)+'" onclick="showImg(\''+esc(e.path)+'\')">').join('');
+      const res = t.result ? JSON.stringify(t.result).slice(0,90) : '';
+      return '<tr><td class="mono">'+esc(t.id)+'</td><td class="mono">'+esc(t.account)+'</td>'+
+        '<td>'+esc(t.kind)+'</td><td class="'+sc(t.state)+'">'+esc(t.state)+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+esc(res)+'</td><td>'+shots+'</td>'+
+        '<td>'+ago(t.finishedAt || t.createdAt)+'</td></tr>';
+    }).join('') : '<tr><td colspan="7" class="empty">还没有任务</td></tr>');
 
   $('events').innerHTML = '<tr><th>时间</th><th>来源</th><th>类型</th><th>详情</th></tr>' +
-    (data.events||[]).slice(0,25).map(e => `<tr><td>${ago(e.at)}</td><td class="mono">${esc(e.source)}</td>
-      <td class="${e.kind==='guard'?'bad':''}">${esc(e.kind)}</td>
-      <td class="mono">${esc(JSON.stringify(e.details)).slice(0,160)}</td></tr>`).join('');
+    ((data.events||[]).length ? data.events.slice(0,30).map(e => '<tr><td>'+ago(e.at)+'</td>'+
+      '<td class="mono">'+esc(e.source)+'</td>'+
+      '<td class="'+(e.kind==='guard'?'bad':'')+'">'+esc(e.kind)+'</td>'+
+      '<td class="mono" style="color:#8b949e">'+esc(JSON.stringify(e.details)).slice(0,150)+'</td></tr>').join('')
+      : '<tr><td colspan="4" class="empty">还没有事件</td></tr>');
+}
+async function toggleFreeze(alias, nodeId, envId, frozen){
+  await fetch('/api/admin/accounts', { method:'POST',
+    headers:{ 'Content-Type':'application/json', Authorization:'Bearer '+token() },
+    body: JSON.stringify({ alias, nodeId, envId, frozen: !!frozen }) });
+  load();
 }
 async function resume(){
-  const reason = prompt('请填写恢复原因（会记入事件表）');
+  const reason = prompt('恢复原因（会记入事件表）');
   if(!reason) return;
   await fetch('/api/admin/control', { method:'POST',
     headers:{ 'Content-Type':'application/json', Authorization:'Bearer '+token() },
     body: JSON.stringify({ op:'resume', reason }) });
   load();
 }
-load(); setInterval(load, 15000);
+load(); setInterval(load, 10000);
 </script></body></html>
-"#;
+"##;
