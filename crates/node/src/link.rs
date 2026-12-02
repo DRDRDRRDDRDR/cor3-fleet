@@ -121,6 +121,29 @@ pub async fn run(
         });
     }
 
+    // 扩展开关维持：每 30 分钟写一次并回读确认
+    {
+        let executor = executor.clone();
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1800));
+            loop {
+                tick.tick().await;
+                for a in &cfg.accounts {
+                    match executor.maintain_extension(&a.env_id).await {
+                        Ok(s) => tracing::info!(
+                            account = %a.alias,
+                            alarms = s.alarms,
+                            enabled = s.enabled,
+                            "扩展开关已维持"
+                        ),
+                        Err(e) => tracing::warn!(account = %a.alias, error = %e, "扩展开关维持失败"),
+                    }
+                }
+            }
+        });
+    }
+
     let mut guard = Guard::new(policy);
     let mut busy = false;
     let started = std::time::Instant::now();

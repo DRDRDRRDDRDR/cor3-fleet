@@ -81,7 +81,79 @@ impl Executor {
         {
             snap.helper_loaded = n.as_u64().unwrap_or(0) > 0;
         }
+        if let Ok(report) = self.extension_state(env_id).await {
+            snap.alarm_count = report.alarms;
+        }
         snap
+    }
+
+    /// 读扩展后台的真实状态：已注册的定时器数量，以及关键开关是否真的写进去了。
+    pub async fn extension_state(&self, env_id: &str) -> Result<ExtensionState> {
+        let ws = self.bb.extension_target(env_id).await?;
+        let mut cdp = Cdp::connect(&ws).await?;
+        let js = r#"(async () => {
+  const keys = ["autoFinishAllJobsEnabled","autoChoose","automationQueueStatus","COR3_DAILY_HACK_DISABLE_TOGGLE"];
+  const got = await chrome.storage.sync.get(keys);
+  const alarms = await chrome.alarms.getAll();
+  return JSON.stringify({ got, alarms: alarms.map(a => a.name) });
+})()"#;
+        let v = cdp.eval(js).await?;
+        let text = v.as_str().unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let alarms = parsed
+            .get("alarms")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u32)
+            .unwrap_or(0);
+        let enabled = parsed
+            .pointer("/got/autoFinishAllJobsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(ExtensionState { alarms, enabled })
+    }
+
+    /// 把扩展开关写进 chrome.storage.sync，写完回读确认，并确保定时器已注册。
+    pub async fn maintain_extension(&self, env_id: &str) -> Result<ExtensionState> {
+        let ws = self.bb.extension_target(env_id).await?;
+        let mut cdp = Cdp::connect(&ws).await?;
+        let js = r#"(async () => {
+  const want = {
+    autoFinishAllJobsEnabled: true,
+    autoChoose: true,
+    autoChooseMerc: true,
+    autoChooseUsolFirst: true,
+    noWaitAutoChoose: true,
+    automationQueueStatus: true,
+    COR3_DAILY_HACK_DISABLE_TOGGLE: false,
+    COR3_FETCH_DAILY_OPS: true
+  };
+  await chrome.storage.sync.set(want);
+  const back = await chrome.storage.sync.get(Object.keys(want));
+  const missing = Object.keys(want).filter(k => back[k] !== want[k]);
+  if (!chrome.alarms.getAll) return JSON.stringify({ missing, alarms: -1 });
+  const alarms = await chrome.alarms.getAll();
+  if (alarms.length === 0 && chrome.alarms.create) {
+    chrome.alarms.create("autoFinishAllJobs", { periodInMinutes: 30 });
+  }
+  const after = await chrome.alarms.getAll();
+  return JSON.stringify({ missing, alarms: after.length });
+})()"#;
+        let v = cdp.eval(js).await?;
+        let text = v.as_str().unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let missing = parsed
+            .get("missing")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if missing > 0 {
+            return Err(anyhow!("有 {missing} 个开关写入后回读不一致"));
+        }
+        let alarms = parsed.get("alarms").and_then(Value::as_i64).unwrap_or(0);
+        Ok(ExtensionState {
+            alarms: alarms.max(0) as u32,
+            enabled: true,
+        })
     }
 
     pub async fn run_task(
@@ -389,6 +461,12 @@ impl Executor {
         cdp.press_enter().await?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionState {
+    pub alarms: u32,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]

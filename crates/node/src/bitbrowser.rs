@@ -149,6 +149,33 @@ impl BitBrowser {
         Ok(())
     }
 
+    /// 环境的全部调试目标（页面、扩展的 service worker 都在里面）。
+    pub async fn targets(&self, env_id: &str) -> Result<Vec<Value>> {
+        let port = self.port_of(env_id).await?;
+        let list: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/list"))
+            .await?
+            .json()
+            .await?;
+        Ok(list.as_array().cloned().unwrap_or_default())
+    }
+
+    /// 扩展的后台地址。扩展开关只能在这个上下文里读写。
+    pub async fn extension_target(&self, env_id: &str) -> Result<String> {
+        let targets = self.targets(env_id).await?;
+        targets
+            .iter()
+            .find(|t| {
+                t.get("type").and_then(Value::as_str) == Some("service_worker")
+                    && t.get("url")
+                        .and_then(Value::as_str)
+                        .map(|u| u.starts_with("chrome-extension://"))
+                        .unwrap_or(false)
+            })
+            .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("环境 {env_id} 里没有扩展的后台进程，扩展可能没加载"))
+    }
+
     /// 找到环境里 cor3 页面的调试地址。
     pub async fn page_target(&self, env_id: &str) -> Result<(String, String)> {
         let port = self.port_of(env_id).await?;
