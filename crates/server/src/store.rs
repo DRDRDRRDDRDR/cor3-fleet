@@ -394,8 +394,26 @@ impl Store {
 
     // ---- 账号 ----
 
-    pub fn upsert_account(&self, row: AccountRow) {
-        self.with(|db| db.accounts.insert(row.alias.clone(), row));
+    /// 写入账号。已有的读数、最近任务时间、连续无进展计数会保留下来——
+    /// 解封或改模式不该把余额清成空。
+    ///
+    /// 注意：所有读取都在这一个 `with` 闭包里做。
+    /// 如果先调 `self.account()` 再调 `self.with()`，会在同一把锁上嵌套加锁，直接死锁。
+    pub fn upsert_account(&self, mut row: AccountRow) {
+        self.with(|db| {
+            if let Some(old) = db.accounts.get(&row.alias) {
+                if row.last_status.is_none() {
+                    row.last_status = old.last_status.clone();
+                }
+                if row.last_task_at.is_none() {
+                    row.last_task_at = old.last_task_at;
+                }
+                if row.no_progress == 0 {
+                    row.no_progress = old.no_progress;
+                }
+            }
+            db.accounts.insert(row.alias.clone(), row);
+        });
     }
 
     pub fn accounts_of_node(&self, node_id: &str) -> Vec<AccountRow> {
