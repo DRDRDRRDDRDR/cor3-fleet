@@ -530,7 +530,8 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
   第 3 次 `Failed to connect to github.com:443 after 21415 ms`。同一刻 `git ls-remote origin main`
   也是 `Connection was reset`——这轮**整条链路不通**（不是凭据：全程没有 401）。
   按规程未改 remote、未 force push、未动凭据文件，重试满 3 次即停。
-  本地比远端多 35 条且**没有分叉**，网络恢复后 `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
+  本地与远端**没有分叉**，只是一串线性领先的提交（条数每轮都变，不写死），
+  网络恢复后 `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
 
 - `20a085f`（合并远端 `afe5a8c`）与 `b849c11`（状态文件损坏不再静默清空）2026-12-03 18:20：
   本轮 4 次 `git push` 全部失败，三种表现——第 1 次 90 秒零输出被超时杀掉；
