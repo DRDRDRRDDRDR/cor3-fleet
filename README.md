@@ -301,7 +301,7 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 - `7f45392`（空转自动停发）2026-12-03 09:30：3 次 `git push` 全失败——两次
   `Recv failure: Connection was reset`，第三次 `Failed to connect to github.com:443`（21 秒超时）；
   同一刻 `git ls-remote` 也连不上，说明整条链路断了，不是凭据问题（此前一次 push 走通过，
-  远端已到 `5663910`）。未改 remote、未 force push。本地比远端多 12 条（含本轮之前合并的重复副本）。
+  远端已到 `5663910`）。未改 remote、未 force push。本地比远端多 13 条（含本轮之前合并的重复副本）。
   网络恢复后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
 - `b607fa7`（工作流统计）2026-12-03 07:44：3 次 `git push` 各 100 秒无任何输出，超时杀掉；
   同一刻 `git ls-remote` 秒回 `3875424`（读没问题，是上传方向不通）。提交都在本地，含上一批。
