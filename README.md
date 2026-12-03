@@ -324,11 +324,12 @@ README 没写清切换时**预算、白名单、速率仍然按 `model_name` 生
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
-- `f7cb0bd`（换行符统一）2026-12-03 10:35：这次不是网络，是**凭据**。`git push` 无输出，
-  `GIT_CURL_VERBOSE` 里握手正常、紧接着 `HTTP/1.1 401 Unauthorized`；`~/.git-credentials` 里
-  github 那条是 `x-access-token`（安装令牌，已过期），本机无 `gh`、环境变量里也没有可用令牌。
-  fetch 是匿名读所以照常。按规程未改 remote、未 force push、未动凭据文件，重试无意义故只试一次。
-  凭据更新后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
+- `f7cb0bd`（换行符统一）与 `b4090bf`（README）2026-12-03 10:35：四种表现混在一起，都不是我们这边能改的。
+  第一次 `git push` 无输出，`GIT_CURL_VERBOSE` 显示握手正常后直接 `HTTP/1.1 401 Unauthorized`——
+  `~/.git-credentials` 里 github 那条是 `x-access-token`（安装令牌，已过期），本机无 `gh`、环境变量里也没有可用令牌；
+  隔 10 秒重试两次，又变成 `Recv failure: Connection was reset`（schannel error 56）。fetch 是匿名读，所以一直正常。
+  按规程未改 remote、未 force push、未动凭据文件，重试已满 3 次即停。
+  凭据更新 + 网络恢复后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
 
 - `7f45392`（空转自动停发）2026-12-03 09:30：3 次 `git push` 全失败——两次
   `Recv failure: Connection was reset`，第三次 `Failed to connect to github.com:443`（21 秒超时）；
