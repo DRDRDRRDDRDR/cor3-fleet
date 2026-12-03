@@ -505,8 +505,8 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
   `schannel: server closed abruptly (missing close_notify)`；第 3、4 次又是零输出超时。
   同一刻 `git ls-remote origin main` 秒回 `afe5a8c`（读通写不通），所以不是凭据（全程没有 401），
   是这条链路对上传方向不通。按规程未改 remote、未 force push、未动凭据文件。
-  **分叉已经合上了**：本地现在只是比远端多 32 条（含本条 README 记录），
-  网络恢复后 `git push origin main` 一次推上去即可，不需要再 merge、不需要 rebase。
+  **分叉已经合上了**：本地与远端现在没有分叉，只是一串线性领先的提交（本轮新增 3 条：
+  合并、功能、本条记录），网络恢复后 `git push origin main` 一次推上去即可，不需要再 merge、不需要 rebase。
 
 - `08504dc`（脚本名口径对齐）2026-12-03 16:52：3 次 `git push` 仍不通，但这次**没有 401**——
   第 1 次 60 秒零输出被杀，第 2 次 `GIT_CURL_VERBOSE` 显示 `Trying 20.205.243.166:443` 后
