@@ -870,6 +870,42 @@ impl Store {
         });
     }
 
+    // ---- 空转告警 ----
+
+    /// 当前卡住的工作流：账号 × 工作流最近连续失败达到 `STALL_STREAK`。
+    pub fn stalled_workflows(&self) -> Vec<Stalled> {
+        self.with(|db| stalled_locked(db, STALL_STREAK))
+    }
+
+    /// 给一条卡住的工作流落 `workflow.stalled` 事件，同一账号 × 同一工作流每天至多一条。
+    ///
+    /// 返回 true 表示这次真的写了。调度器每轮都会问一遍，去重直接回查事件表，
+    /// 不另存状态：状态越少，重启和裁剪时越不容易对不上。
+    pub fn report_stall_once(&self, account: &str, workflow: &str, streak: i64, now: i64) -> bool {
+        self.with(|db| {
+            let day_start = today_start(now);
+            let already = db.events.iter().any(|e| {
+                e.kind == "workflow.stalled"
+                    && e.account_alias.as_deref() == Some(account)
+                    && e.details.get("workflow").and_then(Value::as_str) == Some(workflow)
+                    && e.at >= day_start
+            });
+            if already {
+                return false;
+            }
+            self.push_event_at(
+                db,
+                now,
+                "scheduler",
+                "workflow.stalled",
+                None,
+                Some(account),
+                json!({"workflow": workflow, "streak": streak}),
+            );
+            true
+        })
+    }
+
     pub fn policy(&self) -> GuardPolicy {
         self.with(|db| db.policy.clone())
     }
@@ -991,6 +1027,10 @@ impl Store {
                 "nodes": nodes,
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
+                "stalled": stalled_locked(db, STALL_STREAK)
+                    .iter()
+                    .map(Stalled::to_json)
+                    .collect::<Vec<_>>(),
                 "tasks": tasks,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
@@ -1156,6 +1196,76 @@ fn workflow_rollup(db: &Db) -> Vec<Value> {
             )
         };
         key(a).cmp(&key(b))
+    });
+    out
+}
+
+/// 连续几条失败算「这条工作流卡住了」。
+///
+/// 三条是个折中：一条失败可能只是页面慢，两条还可能是运气，
+/// 三条连着一条没成，按原间隔继续发就只是在烧浏览器了。
+pub const STALL_STREAK: i64 = 3;
+
+/// 一条卡住的工作流。只用于提示与调度器跳过，不改任何任务状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stalled {
+    pub account: String,
+    pub workflow: String,
+    /// 最近连续失败的条数（撤销的不算，也不打断）。
+    pub streak: i64,
+    pub last_at: i64,
+}
+
+impl Stalled {
+    fn to_json(&self) -> Value {
+        json!({
+            "account": self.account,
+            "workflow": self.workflow,
+            "streak": self.streak,
+            "lastAt": self.last_at,
+        })
+    }
+}
+
+/// 算出所有卡住的工作流。
+///
+/// 口径与 `workflow_rollup` 保持一致：`failed` / `unknown` / `blocked` 都算没成；
+/// `cancelled` 从未下发，既不计数也不打断连续——否则一暂停就把所有工作流洗白。
+/// 一条 `done` 就把连续清零。排序按连续条数倒序，面板从上往下就是最该修的那条。
+fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
+    let mut per: HashMap<(String, String), Vec<&TaskRow>> = HashMap::new();
+    for t in db.tasks.values() {
+        if t.is_open() || t.state == TaskState::Cancelled.as_str() {
+            continue;
+        }
+        per.entry((t.task.account.clone(), workflow_of(&t.task)))
+            .or_default()
+            .push(t);
+    }
+
+    let mut out = vec![];
+    for ((account, workflow), mut rows) in per {
+        rows.sort_by_key(|t| (t.ended_at(), t.created_at));
+        let mut n = 0;
+        let mut last_at = 0;
+        for t in rows.iter().rev() {
+            if t.state == TaskState::Done.as_str() {
+                break;
+            }
+            n += 1;
+            if last_at == 0 {
+                last_at = t.ended_at();
+            }
+        }
+        if n >= streak {
+            out.push(Stalled { account, workflow, streak: n, last_at });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.streak
+            .cmp(&a.streak)
+            .then_with(|| a.account.cmp(&b.account))
+            .then_with(|| a.workflow.cmp(&b.workflow))
     });
     out
 }
@@ -1645,5 +1755,90 @@ mod tests {
         // 手工任务（id 不合规）退回任务类型
         assert_eq!(workflow_of(&task("t1", "seq1")), "daily");
         assert_eq!(workflow_of(&task("seq1-monitor", "seq1")), "daily");
+    }
+
+    // ---- 空转告警 ----
+
+    /// 落一条已结束的任务，省得每个用例都写三行。
+    fn settle(s: &Store, id: &str, alias: &str, state: TaskState, at: i64) {
+        s.enqueue(task(id, alias), at);
+        s.claim_for_node("node-a", at, 20);
+        s.finish_task(id, state, json!({"error": "x"}), vec![], at + 1);
+    }
+
+    #[test]
+    fn stalled_needs_three_failures_in_a_row() {
+        let s = tmp_store("stall-three");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        settle(&s, "seq1-monitor-1", "seq1", TaskState::Failed, 1_000);
+        settle(&s, "seq1-monitor-2", "seq1", TaskState::Failed, 1_100);
+        assert!(s.stalled_workflows().is_empty(), "两条失败还可能只是运气");
+
+        settle(&s, "seq1-monitor-3", "seq1", TaskState::Failed, 1_200);
+        let stalled = s.stalled_workflows();
+        assert_eq!(stalled.len(), 1);
+        assert_eq!(stalled[0].account, "seq1");
+        assert_eq!(stalled[0].workflow, "monitor");
+        assert_eq!(stalled[0].streak, 3);
+        assert_eq!(stalled[0].last_at, 1_201);
+
+        // 同样的口径进 overview，面板直接用，不另算一遍
+        let ov = s.overview();
+        assert_eq!(ov["stalled"][0]["workflow"], "monitor");
+        assert_eq!(ov["stalled"][0]["streak"], 3);
+    }
+
+    #[test]
+    fn one_success_resets_the_stall_streak() {
+        let s = tmp_store("stall-reset");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        settle(&s, "seq1-monitor-1", "seq1", TaskState::Failed, 1_000);
+        settle(&s, "seq1-monitor-2", "seq1", TaskState::Failed, 1_100);
+        settle(&s, "seq1-monitor-3", "seq1", TaskState::Done, 1_200);
+        settle(&s, "seq1-monitor-4", "seq1", TaskState::Failed, 1_300);
+        settle(&s, "seq1-monitor-5", "seq1", TaskState::Failed, 1_400);
+        assert!(
+            s.stalled_workflows().is_empty(),
+            "中间成过一次，连续就断了，不能算卡住"
+        );
+    }
+
+    #[test]
+    fn cancelled_tasks_neither_count_nor_break_the_streak() {
+        let s = tmp_store("stall-cancel");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        settle(&s, "seq1-monitor-1", "seq1", TaskState::Failed, 1_000);
+        settle(&s, "seq1-monitor-2", "seq1", TaskState::Failed, 1_100);
+        // 暂停时排队被撤销的那条从未下发，不该把连续打断
+        s.enqueue(task("seq1-monitor-3", "seq1"), 1_200);
+        s.finish_task("seq1-monitor-3", TaskState::Cancelled, Value::Null, vec![], 1_201);
+        settle(&s, "seq1-monitor-4", "seq1", TaskState::Failed, 1_300);
+
+        let stalled = s.stalled_workflows();
+        assert_eq!(stalled.len(), 1);
+        assert_eq!(stalled[0].streak, 3, "撤销不算，三条失败照样连起来");
+    }
+
+    #[test]
+    fn stall_event_is_written_once_per_day_per_workflow() {
+        let s = tmp_store("stall-event");
+        let now = 1_700_000_000;
+        assert!(s.report_stall_once("seq1", "monitor", 3, now));
+        assert!(
+            !s.report_stall_once("seq1", "monitor", 4, now + 600),
+            "同一天同一工作流只报一次，别刷满事件表"
+        );
+        assert!(
+            s.report_stall_once("seq2", "monitor", 3, now),
+            "别的账号另算一条"
+        );
+        assert!(
+            s.report_stall_once("seq1", "collect-all", 3, now),
+            "同一账号的别的工作流另算"
+        );
+        assert!(
+            s.report_stall_once("seq1", "monitor", 3, now + 90_000),
+            "第二天可以再报"
+        );
     }
 }

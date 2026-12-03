@@ -171,9 +171,28 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
         .map(|t| t.task.id.clone())
         .collect();
 
+    // 卡住的工作流本轮不发。连续三条没成还按原间隔发，只是换个方式烧账号：
+    // 页面没变、接口没变，重试第三次和第一次是同一个结果。修好之前让位。
+    let stalled = st.store.stalled_workflows();
+
     for job in jobs {
         let slot = now / job.every_secs.max(1);
         for alias in &targets {
+            if let Some(s) = stalled
+                .iter()
+                .find(|s| &s.account == alias && s.workflow == job.name)
+            {
+                // 每天每账号每工作流只落一条事件，别把事件表刷满
+                if st.store.report_stall_once(alias, job.name, s.streak, now) {
+                    tracing::warn!(
+                        account = %alias,
+                        workflow = job.name,
+                        streak = s.streak,
+                        "工作流连续失败，暂停下发"
+                    );
+                }
+                continue;
+            }
             let id = format!("{alias}-{}-{slot}", job.name);
             if existing.iter().any(|x| x == &id) {
                 continue;
@@ -317,5 +336,130 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].state, "cancelled");
         assert_eq!(rows[1].state, "queued");
+    }
+
+    /// 落三条已失败的 monitor 任务，让这条工作流进入「卡住」。
+    fn three_failures(st: &Arc<AppState>) {
+        for i in 0..3 {
+            let id = format!("seq1-monitor-{}", i + 1);
+            st.store.enqueue(
+                Task {
+                    id: id.clone(),
+                    request_key: id.clone(),
+                    account: "seq1".into(),
+                    kind: TaskKind::Observe,
+                    actions: vec![Action::ObserveStatus],
+                    expect: None,
+                    max_actions: 20,
+                },
+                100 + i,
+            );
+            st.store
+                .finish_task(&id, cor3_common::TaskState::Failed, serde_json::json!({}), vec![], 200 + i);
+        }
+    }
+
+    /// 三条失败会把账号推进 blocked（G9），这里只测调度器对工作流的判断，
+    /// 所以先把账号放回 idle——否则测的是 G9 而不是空转告警。
+    fn back_to_idle(st: &Arc<AppState>) {
+        let mut a = st
+            .store
+            .all_accounts()
+            .into_iter()
+            .find(|a| a.alias == "seq1")
+            .expect("账号");
+        a.state = "idle".into();
+        a.no_progress = 0;
+        st.store.upsert_account(a);
+    }
+
+    fn stall_events(st: &Arc<AppState>) -> usize {
+        st.store
+            .overview()["events"]
+            .as_array()
+            .map(|v| v.iter().filter(|e| e["kind"] == "workflow.stalled").count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn stalled_workflow_is_skipped_but_others_still_run() {
+        let st = app("stalled");
+        st.store.upsert_account(account("seq1"));
+        three_failures(&st);
+        back_to_idle(&st);
+
+        let jobs = vec![
+            Job {
+                name: "monitor",
+                every_secs: 600,
+                kind: TaskKind::Observe,
+                actions: vec![Action::ObserveStatus],
+                min_gap_secs: 0,
+            },
+            Job {
+                name: "keep-alive",
+                every_secs: 900,
+                kind: TaskKind::Daily,
+                actions: vec![Action::ExtTrigger {
+                    kind: "keep_alive".into(),
+                }],
+                min_gap_secs: 0,
+            },
+        ];
+
+        let created = tick_with(&st, 10_000, &jobs);
+        assert_eq!(created, 1, "monitor 卡住了，只该发保活");
+        let queued: Vec<String> = st
+            .store
+            .tasks()
+            .into_iter()
+            .filter(|t| t.state == "queued")
+            .map(|t| t.task.id)
+            .collect();
+        assert_eq!(queued, vec!["seq1-keep-alive-11".to_string()]);
+        assert!(st.store.stalled_workflows().iter().any(|s| s.workflow == "monitor"));
+        assert_eq!(stall_events(&st), 1, "卡住要落一条事件，人得能看见");
+
+        // 下一轮：monitor 还是不发（只发下一个时间槽的保活），事件也不重复写
+        let created = tick_with(&st, 20_000, &jobs);
+        assert_eq!(created, 1, "只发保活");
+        assert!(
+            !st.store.tasks().iter().any(|t| t.task.id == "seq1-monitor-33"),
+            "卡住的 monitor 换到下一个时间槽也不该发"
+        );
+        assert_eq!(stall_events(&st), 1);
+    }
+
+    #[test]
+    fn recovered_workflow_resumes_on_next_slot() {
+        let st = app("recovered");
+        st.store.upsert_account(account("seq1"));
+        three_failures(&st);
+        back_to_idle(&st);
+        assert_eq!(tick_with(&st, 10_000, &one_job()), 0);
+
+        // 人修好之后，手工跑成功一条 —— 连续清零，下一轮照常发
+        let id = "seq1-monitor-9";
+        st.store.enqueue(
+            Task {
+                id: id.into(),
+                request_key: id.into(),
+                account: "seq1".into(),
+                kind: TaskKind::Observe,
+                actions: vec![Action::ObserveStatus],
+                expect: None,
+                max_actions: 20,
+            },
+            11_000,
+        );
+        st.store.finish_task(
+            id,
+            cor3_common::TaskState::Done,
+            serde_json::json!({"credits": 7000}),
+            vec![],
+            11_100,
+        );
+        assert!(st.store.stalled_workflows().is_empty());
+        assert_eq!(tick_with(&st, 12_000, &one_job()), 1);
     }
 }

@@ -22,6 +22,8 @@ button.mini{padding:2px 8px;font-size:11px}
 #banner{display:none;padding:10px 18px;background:#3d1418;color:#ffb3ad;border-bottom:1px solid #f8514955;
 align-items:center;gap:12px}
 #banner button{background:var(--bad);border-color:var(--bad);color:#0d1117;font-weight:600}
+#notice{display:none;padding:9px 18px;background:#3a2c0c;color:#f0d68a;border-bottom:1px solid #d2992255;font-size:12px}
+#notice b{color:#ffd76e}
 main{padding:16px 18px;display:grid;gap:16px;max-width:1400px}
 section{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel)}
 h2{font-size:12px;margin:0;padding:9px 14px;background:#1a2029;color:var(--dim);font-weight:600;
@@ -53,6 +55,7 @@ tr:hover td{background:#1a2029}
 </header>
 <div id="banner"><span id="bannerText"></span><span class="spacer"></span>
   <button onclick="resume()">填写理由并恢复</button></div>
+<div id="notice"></div>
 <main>
   <section><h2>概览</h2><div class="sum" id="sum"></div></section>
   <section><h2>节点</h2><table id="nodes"></table></section>
@@ -88,6 +91,22 @@ async function load(){
     ? ('全局暂停' + (crit ? '：' + crit.details.rule + ' — ' + crit.details.detail : '')) : '';
   $('p_pause').className = 'pill ' + (data.paused ? 'off' : 'on');
   $('p_pause').textContent = data.paused ? '已暂停' : '运行中';
+
+  // 空转告警：调度器已经停发这些工作流，这里说清是哪条、哪个号、连续几次。
+  const stalled = data.stalled || [];
+  if(stalled.length){
+    const byWf = {};
+    stalled.forEach(s => { (byWf[s.workflow] = byWf[s.workflow] || []).push(s); });
+    $('notice').innerHTML = '<b>空转告警</b>：' + Object.keys(byWf).sort().map(wf => {
+      const rows = byWf[wf];
+      const most = Math.max.apply(null, rows.map(r => r.streak || 0));
+      return '<b>' + esc(wf) + '</b>（' + rows.map(r => esc(r.account) + ' ' + (r.streak||0) + ' 次').join('、') +
+        '）连续 ' + most + ' 次没成，已暂停下发，修好后再等一轮';
+    }).join(' · ');
+    $('notice').style.display = 'block';
+  } else {
+    $('notice').style.display = 'none';
+  }
 
   const nodes = data.nodes || [], accs = data.accounts || [], tasks = data.tasks || [];
   const online = nodes.filter(n => n.online).length;
@@ -129,7 +148,9 @@ async function load(){
   const wfCell = (v, cls) => '<td'+(cls?' class="'+cls+'"':'')+'>'+(v===null||v===undefined?'—':v)+'</td>';
   const wfRows = wfs.map(w => {
     const accs = w.accounts || [];
-    let html = '<tr class="wf"><td><b>'+esc(w.workflow)+'</b>'+(w.spinning?' <span class="bad">空转</span>':'')+'</td>'+
+    const stopped = stalled.some(s => s.workflow === w.workflow);
+    let html = '<tr class="wf"><td><b>'+esc(w.workflow)+'</b>'+
+      (stopped?' <span class="warn">已停发</span>':'')+(w.spinning?' <span class="bad">空转</span>':'')+'</td>'+
       '<td style="color:#8b949e">'+accs.length+' 个号</td>'+
       wfCell(w.total)+'<td class="ok">'+w.done+'</td>'+
       '<td class="'+(w.failed?'bad':'')+'">'+w.failed+'</td>'+wfCell(w.cancelled)+
@@ -183,3 +204,29 @@ async function resume(){
 load(); setInterval(load, 10000);
 </script></body></html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::PAGE;
+
+    /// 空转告警是给人看的，模板里那几块不能被人手滑删掉。
+    #[test]
+    fn page_shows_stall_notice() {
+        for needle in ["id=\"notice\"", "data.stalled", "空转告警", "已停发"] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+    }
+
+    /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。
+    #[test]
+    fn page_script_braces_balance() {
+        let script = PAGE
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(s, _)| s)
+            .expect("找到内联脚本");
+        let open = script.matches('{').count();
+        let close = script.matches('}').count();
+        assert_eq!(open, close, "花括号不配平");
+    }
+}
