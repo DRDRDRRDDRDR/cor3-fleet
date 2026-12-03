@@ -40,6 +40,12 @@ async fn main() -> Result<()> {
     tracing::info!(%gateway_url, "使用外部网关");
 
     let store = Store::open(&state_path)?;
+    if let Some(limit) = std::env::var("COR3_PLANNER_DAILY_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        store.set_planner_limit(limit);
+    }
     let st = AppState::new(
         store,
         llm,

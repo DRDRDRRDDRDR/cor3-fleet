@@ -48,3 +48,13 @@
 **第一版先只让它做一件事**：每 30 分钟看一遍六个号，判断谁该跑 `daily-ops`、谁该跑
 `valuable-sell`、谁卡住了需要换方法，产出的任务和调度器的固定工作流并存。
 跑顺了再让它接管主线。
+
+## 实测记录（2026-12-03 08:55）
+
+- `litellm[proxy]` 已装（清华源没有这个包，用官方 PyPI）
+- 网关跑在 `127.0.0.1:4000`，`/v1/models` 只返回 `deepseek-v4-1-flash`、`glm-5-3`，无 key 返回 401
+- **预算这块有个坑**：`litellm_settings.max_budget` 必须有 PostgreSQL 才生效，
+  给 sqlite 会直接报 `DATABASE_URL uses unsupported scheme 'sqlite'` 并退出。
+  为了一条预算装 PG 不划算，所以钱改在服务器侧管：
+  `crates/server/src/planner.rs` 有调用次数闸，默认每天 48 次，
+  用 `COR3_PLANNER_DAILY_LIMIT` 调。网关层保留每个模型的 `rpm` 限制。

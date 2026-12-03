@@ -63,5 +63,10 @@ router_settings:
 general_settings:
   # 调用网关必须带这个 master key；服务器程序的 COR3_GATEWAY_TOKEN 填同一个值
   master_key: os.environ/COR3_GATEWAY_MASTER_KEY
+  # 注意：LiteLLM 的 max_budget 必须有 PostgreSQL 才生效，
+  # 它明确拒绝 sqlite（"DATABASE_URL uses unsupported scheme 'sqlite'"）。
+  # 这里不接数据库，所以网关层的预算不会拦人；
+  # 真正管钱的是服务器侧（crates/server/src/planner.rs 的预算闸），
+  # 网关层只保留模型的 rpm 限制。
   # 单次请求体上限，防止把整个会话历史灌进来
   max_request_size_mb: 8

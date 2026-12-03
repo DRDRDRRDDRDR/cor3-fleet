@@ -62,6 +62,16 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
     if st.store.paused() {
         return Ok(json!({"ok": false, "skipped": "全局暂停中"}));
     }
+    // 预算闸。网关层没有数据库，max_budget 不会真的拦人，
+    // 所以钱要在这里管：每天最多调多少次，超了就等明天。
+    let (_, used, limit) = st.store.planner_budget();
+    if used >= limit {
+        return Ok(json!({
+            "ok": false,
+            "skipped": format!("今日已调用 {used} 次，达到上限 {limit}，明天再继续")
+        }));
+    }
+
     let snapshot = st.store.snapshot_for_planner();
     let playbooks = st.playbook_names();
     let user = format!(
@@ -85,6 +95,8 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
     });
 
     let started = std::time::Instant::now();
+    // 先记账再调用：模型回了不合法的东西也算花掉了这次额度
+    st.store.note_planner_call();
     let content = st.llm.complete(&req).await?;
     let content = content.as_str();
 
