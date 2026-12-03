@@ -28,56 +28,21 @@ pub struct Job {
 /// 默认计划。改这里就能调节奏，不用改代码别处。
 pub fn default_jobs() -> Vec<Job> {
     vec![
-        // 每 10 分钟读一次余额与名望，留一张截图。纯只读。
+        // 顺序即优先级：先试间隔长的重任务，最后才轮到高频的监控。
+        // 反过来的话，monitor 每 10 分钟就占住账号一次，
+        // 2 小时和 6 小时一次的任务永远抢不到空档。
+        // 每 6 小时卖一次值钱物品。
         Job {
-            name: "monitor",
-            every_secs: 600,
-            kind: TaskKind::Observe,
-            actions: vec![
-                Action::ObserveStatus,
-                Action::ObserveShot {
-                    tag: Some("periodic".into()),
-                },
-            ],
-            min_gap_secs: 240,
-        },
-        // 每 15 分钟保活，防挂机被踢下线。
-        Job {
-            name: "keep-alive",
-            every_secs: 900,
-            kind: TaskKind::Daily,
-            actions: vec![Action::ExtTrigger {
-                kind: "keep_alive".into(),
-            }],
-            min_gap_secs: 300,
-        },
-        // 每 30 分钟让扩展跑一轮：读市场、接单、解任务。
-        // 这一步是收益的主体。
-        Job {
-            name: "auto-jobs",
-            every_secs: 1800,
-            kind: TaskKind::Daily,
-            actions: vec![
-                Action::ExtTrigger {
-                    kind: "auto_jobs".into(),
-                },
-                Action::Wait { ms: 8000 },
-                Action::ObserveStatus,
-            ],
-            min_gap_secs: 900,
-        },
-        // 每 2 小时刷新四个市场的数据，供扩展选任务用。
-        Job {
-            name: "refresh-markets",
-            every_secs: 7200,
+            name: "valuable-seller",
+            every_secs: 21600,
             kind: TaskKind::Market,
             actions: vec![
                 Action::ExtTrigger {
-                    kind: "refresh_markets".into(),
+                    kind: "valuable_seller".into(),
                 },
-                Action::Wait { ms: 20000 },
+                Action::Wait { ms: 30000 },
             ],
-            min_gap_secs: 3600,
+            min_gap_secs: 7200,
         },
         // 每 2 小时收一次远征和佣兵。
         Job {
@@ -92,18 +57,55 @@ pub fn default_jobs() -> Vec<Job> {
             ],
             min_gap_secs: 1800,
         },
-        // 每 6 小时卖一次值钱物品。
+        // 每 2 小时刷新四个市场的数据，供扩展选任务用。
         Job {
-            name: "valuable-seller",
-            every_secs: 21600,
+            name: "refresh-markets",
+            every_secs: 7200,
             kind: TaskKind::Market,
             actions: vec![
                 Action::ExtTrigger {
-                    kind: "valuable_seller".into(),
+                    kind: "refresh_markets".into(),
                 },
-                Action::Wait { ms: 30000 },
+                Action::Wait { ms: 20000 },
             ],
-            min_gap_secs: 7200,
+            min_gap_secs: 3600,
+        },
+        // 每 30 分钟让扩展跑一轮：读市场、接单、解任务。收益主体。
+        Job {
+            name: "auto-jobs",
+            every_secs: 1800,
+            kind: TaskKind::Daily,
+            actions: vec![
+                Action::ExtTrigger {
+                    kind: "auto_jobs".into(),
+                },
+                Action::Wait { ms: 8000 },
+                Action::ObserveStatus,
+            ],
+            min_gap_secs: 900,
+        },
+        // 每 15 分钟保活，防挂机被踢下线。
+        Job {
+            name: "keep-alive",
+            every_secs: 900,
+            kind: TaskKind::Daily,
+            actions: vec![Action::ExtTrigger {
+                kind: "keep_alive".into(),
+            }],
+            min_gap_secs: 300,
+        },
+        // 每 10 分钟读一次余额与名望，留一张截图。纯只读。
+        Job {
+            name: "monitor",
+            every_secs: 600,
+            kind: TaskKind::Observe,
+            actions: vec![
+                Action::ObserveStatus,
+                Action::ObserveShot {
+                    tag: Some("periodic".into()),
+                },
+            ],
+            min_gap_secs: 240,
         },
     ]
 }

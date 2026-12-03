@@ -4,7 +4,7 @@
 //! 表结构、字段和查询语义与设计文档一致，规模是六个账号，单进程加锁即可。
 //! 将来换 SQLite 只需要替换本文件的持久化部分，接口不变。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,9 @@ use cor3_common::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// 事件表上限。超了从最旧的整段丢掉，序号继续涨。
+const EVENT_KEEP: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +94,53 @@ pub struct TaskRow {
     pub finished_at: Option<i64>,
     #[serde(default)]
     pub node_id: Option<String>,
+}
+
+impl TaskRow {
+    /// 还没落地：排队中或执行中。这类任务永远不能裁剪。
+    pub fn is_open(&self) -> bool {
+        self.state == TaskState::Queued.as_str() || self.state == TaskState::Running.as_str()
+    }
+
+    /// 结束时刻，用于按时间裁剪。没写 finished_at 的退回 created_at。
+    pub fn ended_at(&self) -> i64 {
+        self.finished_at.unwrap_or(self.created_at)
+    }
+}
+
+/// 本地时区今天的零点（时间戳）。面板的「今日收益」都以它为界。
+pub fn today_start(now: i64) -> i64 {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(now, 0)
+        .single()
+        .map(|dt| {
+            dt.date_naive()
+                .and_hms_opt(0, 0, 0)
+                .map(|d| {
+                    chrono::Local
+                        .from_local_datetime(&d)
+                        .single()
+                        .map(|x| x.timestamp())
+                        .unwrap_or_else(|| d.and_utc().timestamp())
+                })
+                .unwrap_or(now)
+        })
+        .unwrap_or(now)
+}
+
+/// 一次裁剪的结果，写进日志和事件表，方便回头看「文件怎么突然小了」。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    pub tasks: usize,
+    pub ledger: usize,
+    pub events: usize,
+}
+
+impl PruneReport {
+    pub fn is_empty(&self) -> bool {
+        self.tasks == 0 && self.ledger == 0 && self.events == 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,7 +536,7 @@ impl Store {
                 t.finished_at = Some(now);
                 t.result = result.clone();
                 t.evidence = evidence.clone();
-                (t.task.account.clone(), format!("{:?}", t.task.kind).to_lowercase())
+                (t.task.account.clone(), t.task.kind.as_str().to_string())
             };
 
             // 账本：observe_status 的回执里若带 credits 与 renown，记一笔
@@ -598,6 +648,106 @@ impl Store {
         })
     }
 
+    // ---- 历史裁剪 ----
+
+    /// 裁剪历史，控制状态文件体积。
+    ///
+    /// 任务表与账本只增不减：六个账号 × 六条工作流，一天几百行，全塞进一个
+    /// JSON 状态文件里，几个月后单次落盘就是几十兆，锁一长服务器就卡。
+    ///
+    /// 规则（宁可留多，不可留错）：
+    /// - 排队中 / 执行中的任务永远不删；
+    /// - 每个账号最近一条已结束任务必须留着 —— 面板的「最近任务」列、
+    ///   调度器的最小间隔判断都靠它；
+    /// - 其余已结束任务：早于 `keep_days` 天的删掉，再把超出 `keep_tasks` 条的从最旧的补删；
+    /// - 账本只保留 `keep_days` 天，但**今天一条都不删**，否则「今日收益」会在凌晨变少。
+    ///   `delta` 是落库时就算好的，删旧行不会改变今天的合计。
+    pub fn prune(&self, now: i64, keep_days: i64, keep_tasks: usize) -> PruneReport {
+        let keep_days = keep_days.max(1);
+        let keep_tasks = keep_tasks.max(1);
+        let cutoff = now - keep_days * 86_400;
+
+        self.with(|db| {
+            let mut report = PruneReport::default();
+
+            // 每个账号最后一条已结束任务：锁死
+            let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+            for t in db.tasks.values().filter(|t| !t.is_open()) {
+                let at = t.ended_at();
+                let slot = newest
+                    .entry(t.task.account.clone())
+                    .or_insert_with(|| (at, t.task.id.clone()));
+                if at >= slot.0 {
+                    *slot = (at, t.task.id.clone());
+                }
+            }
+            let protected: HashSet<String> = newest.into_values().map(|(_, id)| id).collect();
+
+            let mut finished: Vec<(i64, String)> = db
+                .tasks
+                .values()
+                .filter(|t| !t.is_open() && !protected.contains(&t.task.id))
+                .map(|t| (t.ended_at(), t.task.id.clone()))
+                .collect();
+            finished.sort_by_key(|(at, _)| *at);
+
+            let mut drop: HashSet<String> = finished
+                .iter()
+                .filter(|(at, _)| *at < cutoff)
+                .map(|(_, id)| id.clone())
+                .collect();
+
+            // 按条数收口：算一下还剩多少，再从最旧的补删
+            let mut remaining = db.tasks.len() - drop.len();
+            if remaining > keep_tasks {
+                for (_, id) in &finished {
+                    if remaining <= keep_tasks {
+                        break;
+                    }
+                    if drop.contains(id) {
+                        continue;
+                    }
+                    drop.insert(id.clone());
+                    remaining -= 1;
+                }
+            }
+            for id in &drop {
+                db.tasks.remove(id);
+            }
+            report.tasks = drop.len();
+
+            let keep_from = cutoff.max(today_start(now));
+            let before = db.ledger.len();
+            db.ledger.retain(|l| l.at >= keep_from);
+            report.ledger = before - db.ledger.len();
+
+            if db.events.len() > EVENT_KEEP {
+                let cut = db.events.len() - EVENT_KEEP;
+                db.events.drain(0..cut);
+                report.events = cut;
+            }
+
+            if !report.is_empty() {
+                self.push_event_at(
+                    db,
+                    now,
+                    "scheduler",
+                    "state.pruned",
+                    None,
+                    None,
+                    json!({
+                        "tasks": report.tasks,
+                        "ledger": report.ledger,
+                        "events": report.events,
+                        "keepDays": keep_days,
+                        "keepTasks": keep_tasks,
+                    }),
+                );
+            }
+            report
+        })
+    }
+
     // ---- 事件与暂停 ----
 
     pub fn push_event(
@@ -609,21 +759,37 @@ impl Store {
         details: Value,
         now: i64,
     ) {
-        self.with(|db| {
-            db.next_event_seq += 1;
-            let seq = db.next_event_seq;
-            db.events.push(EventRow {
-                seq,
-                at: now,
-                source: source.to_string(),
-                kind: kind.to_string(),
-                task_id: task_id.map(str::to_string),
-                account_alias: account.map(str::to_string),
-                details,
-            });
+        self.with(|db| self.push_event_at(db, now, source, kind, task_id, account, details));
+    }
+
+    fn push_event_at(
+        &self,
+        db: &mut Db,
+        at: i64,
+        source: &str,
+        kind: &str,
+        task_id: Option<&str>,
+        account: Option<&str>,
+        details: Value,
+    ) {
+        db.next_event_seq += 1;
+        let seq = db.next_event_seq;
+        if db.events.len() >= EVENT_KEEP {
+            let cut = db.events.len() + 1 - EVENT_KEEP;
+            db.events.drain(0..cut);
+        }
+        db.events.push(EventRow {
+            seq,
+            at,
+            source: source.to_string(),
+            kind: kind.to_string(),
+            task_id: task_id.map(str::to_string),
+            account_alias: account.map(str::to_string),
+            details,
         });
     }
 
+    /// 事件表上限。超了从最旧的整段丢掉，序号继续涨。
     fn push_event_locked(
         &self,
         db: &mut Db,
@@ -633,22 +799,15 @@ impl Store {
         account: Option<&str>,
         details: Value,
     ) {
-        db.next_event_seq += 1;
-        let seq = db.next_event_seq;
-        // 事件只保留最近 5000 条，避免状态文件无限增长
-        if db.events.len() > 500 {
-            let cut = db.events.len() - 500;
-            db.events.drain(0..cut);
-        }
-        db.events.push(EventRow {
-            seq,
-            at: chrono::Utc::now().timestamp(),
-            source: source.to_string(),
-            kind: kind.to_string(),
-            task_id: task_id.map(str::to_string),
-            account_alias: account.map(str::to_string),
+        self.push_event_at(
+            db,
+            chrono::Utc::now().timestamp(),
+            source,
+            kind,
+            task_id,
+            account,
             details,
-        });
+        );
     }
 
     pub fn paused(&self) -> bool {
@@ -686,6 +845,7 @@ impl Store {
     }
 
     pub fn snapshot_for_planner(&self) -> Value {
+        let now = chrono::Utc::now().timestamp();
         self.with(|db| {
             let mut accounts = vec![];
             let mut aliases: Vec<&String> = db.accounts.keys().collect();
@@ -701,15 +861,11 @@ impl Store {
                     v.sort_by_key(|t| t.created_at);
                     v.iter().rev().take(3).copied().collect()
                 };
-                let today_start = chrono::Local::now()
-                    .date_naive()
-                    .and_hms_opt(0, 0, 0)
-                    .map(|d| d.and_utc().timestamp())
-                    .unwrap_or(0);
+                let day_start = today_start(now);
                 let today: i64 = db
                     .ledger
                     .iter()
-                    .filter(|l| &l.account_alias == alias && l.at >= today_start)
+                    .filter(|l| &l.account_alias == alias && l.at >= day_start)
                     .map(|l| l.delta)
                     .sum();
                 accounts.push(json!({
@@ -746,11 +902,9 @@ impl Store {
                     }))
                     .collect()
             };
-            let today_start = chrono::Local::now()
-                .date_naive()
-                .and_hms_opt(0, 0, 0)
-                .map(|d| d.and_utc().timestamp())
-                .unwrap_or(0);
+            // 用同一个「今天零点」：面板的今日合计与精算结果对不上，
+            // 八成是两处各算了一次本地时区。
+            let day_start = today_start(now);
             let accounts: Vec<Value> = {
                 let mut v: Vec<&AccountRow> = db.accounts.values().collect();
                 v.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -759,7 +913,7 @@ impl Store {
                         let today: i64 = db
                             .ledger
                             .iter()
-                            .filter(|l| l.account_alias == a.alias && l.at >= today_start)
+                            .filter(|l| l.account_alias == a.alias && l.at >= day_start)
                             .map(|l| l.delta)
                             .sum();
                         let last = db
@@ -800,12 +954,174 @@ impl Store {
                 "policyVersion": db.policy.version,
                 "nodes": nodes,
                 "accounts": accounts,
+                "workflows": workflow_rollup(db),
                 "tasks": tasks,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
             })
         })
     }
+}
+
+/// 任务属于哪条工作流。
+///
+/// 调度器发的任务 id 固定是 `账号-工作流-时间槽`（slot 是纯数字），
+/// 工作流名从中段取；别人手工塞的任务（id 随便起）退回任务类型。
+/// 别用 `id.contains(name)` 反推——`keep-alive` 与 `alive` 会互相误伤。
+pub fn workflow_of(task: &Task) -> String {
+    let prefix = format!("{}-", task.account);
+    let Some(rest) = task.id.strip_prefix(&prefix) else {
+        return task.kind.as_str().to_string();
+    };
+    match rest.rsplit_once('-') {
+        Some((name, slot)) if !name.is_empty() && slot.chars().all(|c| c.is_ascii_digit()) => {
+            name.to_string()
+        }
+        _ => task.kind.as_str().to_string(),
+    }
+}
+
+/// 一条账号 × 工作流的累计口径。
+#[derive(Default)]
+struct WfAcc {
+    total: i64,
+    done: i64,
+    failed: i64,
+    cancelled: i64,
+    /// 只累加同时有 started_at 与 finished_at 的任务，平均耗时才有意义。
+    dur_sum: i64,
+    dur_n: i64,
+    last_at: Option<i64>,
+    last_state: String,
+}
+
+impl WfAcc {
+    fn add(&mut self, other: &WfAcc) {
+        self.total += other.total;
+        self.done += other.done;
+        self.failed += other.failed;
+        self.cancelled += other.cancelled;
+        self.dur_sum += other.dur_sum;
+        self.dur_n += other.dur_n;
+        if other.last_at > self.last_at {
+            self.last_at = other.last_at;
+            self.last_state = other.last_state.clone();
+        }
+    }
+
+    /// 撤销的任务不算分母：暂停期间排队被作废，不该把成功率拉到 0。
+    fn judged(&self) -> i64 {
+        self.total - self.cancelled
+    }
+
+    fn rate(&self) -> Option<i64> {
+        match self.judged() {
+            0 => None,
+            n => Some((self.done as f64 * 100.0 / n as f64).round() as i64),
+        }
+    }
+
+    fn avg_secs(&self) -> Option<i64> {
+        match self.dur_n {
+            0 => None,
+            n => Some((self.dur_sum as f64 / n as f64).round() as i64),
+        }
+    }
+
+    /// 空转：跑过至少三次、一次都没成。间隔再密也只是在烧浏览器。
+    fn spinning(&self) -> bool {
+        self.judged() >= 3 && self.done == 0
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "total": self.total,
+            "done": self.done,
+            "failed": self.failed,
+            "cancelled": self.cancelled,
+            "successRate": self.rate(),
+            "avgSecs": self.avg_secs(),
+            "spinning": self.spinning(),
+            "lastAt": self.last_at,
+            "lastState": if self.last_state.is_empty() { Value::Null } else { json!(self.last_state) },
+        })
+    }
+}
+
+/// 每个账号 × 每条工作流的成功率与平均耗时，再按工作流汇总。
+///
+/// 排序把有问题的放前面：空转优先，其次成功率低的，再按次数和名字，
+/// 面板从上往下看就是「先调哪条间隔、先修哪条」的顺序。
+fn workflow_rollup(db: &Db) -> Vec<Value> {
+    let mut per: HashMap<(String, String), WfAcc> = HashMap::new();
+    for t in db.tasks.values() {
+        // 排队中 / 执行中还没结果，算进去会把平均值拉低
+        if t.is_open() {
+            continue;
+        }
+        let e = per
+            .entry((t.task.account.clone(), workflow_of(&t.task)))
+            .or_default();
+        e.total += 1;
+        match t.state.as_str() {
+            "done" => e.done += 1,
+            "cancelled" => e.cancelled += 1,
+            // failed / unknown / blocked 都算没成
+            _ => e.failed += 1,
+        }
+        if let (Some(s), Some(f)) = (t.started_at, t.finished_at) {
+            if f >= s {
+                e.dur_sum += f - s;
+                e.dur_n += 1;
+            }
+        }
+        let ended = t.ended_at();
+        if e.last_at.map(|l| ended >= l).unwrap_or(true) {
+            e.last_at = Some(ended);
+            e.last_state = t.state.clone();
+        }
+    }
+
+    let mut by_wf: HashMap<String, Vec<(String, WfAcc)>> = HashMap::new();
+    for ((account, wf), acc) in per {
+        by_wf.entry(wf).or_default().push((account, acc));
+    }
+
+    let mut out: Vec<Value> = by_wf
+        .into_iter()
+        .map(|(wf, mut rows)| {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut agg = WfAcc::default();
+            let accounts: Vec<Value> = rows
+                .iter()
+                .map(|(account, acc)| {
+                    agg.add(acc);
+                    let mut v = acc.to_json();
+                    v["account"] = json!(account);
+                    v
+                })
+                .collect();
+            let mut v = agg.to_json();
+            v["workflow"] = json!(wf);
+            v["accounts"] = Value::Array(accounts);
+            v
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                // 空转排最前
+                !v["spinning"].as_bool().unwrap_or(false),
+                // 没跑过的（rate 为 null）排在有数据的后面
+                v["successRate"].as_i64().unwrap_or(999),
+                -v["total"].as_i64().unwrap_or(0),
+                v["workflow"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    out
 }
 
 /// 判定任务里的 expect 是否达成。只做比较，不改变状态。
@@ -1091,5 +1407,207 @@ mod tests {
         // 第一次读数是基线，没有前值可比，增量记 0
         assert_eq!(ov["ledger"][0]["delta"], 0);
         assert_eq!(ov["ledger"][0]["balanceAfter"], 5000);
+    }
+
+    #[test]
+    fn prune_keeps_open_tasks_and_latest_result() {
+        let s = tmp_store("prune-tasks");
+        s.upsert_account(account("seqA", "node-a", "automation"));
+
+        // 三条已结束（时间从早到晚），再排一条没跑的
+        for (i, at) in [(0, 1_000), (1, 2_000), (2, 3_000)] {
+            let t = task(&format!("t{i}"), "seqA");
+            s.enqueue(t.clone(), at);
+            s.finish_task(&t.id, TaskState::Done, json!({"ok": true}), vec![], at + 10);
+        }
+        s.enqueue(task("t9", "seqA"), 4_000);
+
+        let now = 3_000 + 30 * 86_400;
+        let r = s.prune(now, 7, 100);
+
+        let rows = s.tasks();
+        let ids: Vec<&str> = rows.iter().map(|t| t.task.id.as_str()).collect();
+        assert_eq!(r.tasks, 2, "只该删两条过期的");
+        assert_eq!(ids, vec!["t2", "t9"], "最新那条已结束任务要留着给面板");
+        // 排队中的任务一条都不能动
+        assert_eq!(rows.iter().find(|t| t.task.id == "t9").unwrap().state, "queued");
+        // 裁剪本身要留痕
+        let ev = s
+            .overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "state.pruned")
+            .cloned()
+            .expect("应当有裁剪事件");
+        assert_eq!(ev["details"]["tasks"], 2);
+    }
+
+    #[test]
+    fn prune_never_touches_todays_ledger() {
+        let s = tmp_store("prune-ledger");
+        let now = chrono::Utc::now().timestamp();
+        let old = now - 40 * 86_400;
+
+        // 老账号：40 天前的读数，早该被裁掉
+        s.upsert_account(account("old", "node-a", "automation"));
+        let t = task("old1", "old");
+        s.enqueue(t.clone(), old);
+        s.finish_task(&t.id, TaskState::Done, json!({"credits": 100}), vec![], old);
+
+        // 今天的账号：两次读数，凑出一笔真实增量
+        s.upsert_account(account("today", "node-a", "automation"));
+        for (id, at, credits) in [("n1", now - 60, 100), ("n2", now, 250)] {
+            let t = task(id, "today");
+            s.enqueue(t.clone(), at);
+            s.finish_task(&t.id, TaskState::Done, json!({"credits": credits}), vec![], at);
+        }
+
+        let r = s.prune(now, 7, 100);
+        assert_eq!(r.ledger, 1, "只该删 40 天前那一笔");
+
+        let ov = s.overview();
+        let accs = ov["accounts"].as_array().unwrap();
+        let today_delta = |alias: &str| {
+            accs.iter()
+                .find(|a| a["alias"] == alias)
+                .unwrap()["todayDelta"]
+                .as_i64()
+                .unwrap()
+        };
+        // 裁剪不能把今天的收益算丢
+        assert_eq!(today_delta("today"), 150);
+        assert_eq!(today_delta("old"), 0);
+    }
+
+    #[test]
+    fn prune_caps_task_count_from_the_oldest() {
+        let s = tmp_store("prune-cap");
+        s.upsert_account(account("seqB", "node-a", "automation"));
+        for i in 0..10 {
+            let t = task(&format!("c{i}"), "seqB");
+            let at = 1_000 + i as i64;
+            s.enqueue(t.clone(), at);
+            s.finish_task(&t.id, TaskState::Done, json!({}), vec![], at);
+        }
+
+        // 天数给足，只按条数收口
+        let r = s.prune(1_100, 3_650, 4);
+        assert_eq!(r.tasks, 6);
+        let ids: Vec<String> = s.tasks().into_iter().map(|t| t.task.id).collect();
+        assert_eq!(ids, vec!["c6", "c7", "c8", "c9"], "该留最新的四条");
+        // 没有可裁的时候是空操作，不刷事件
+        assert!(s.prune(1_100, 3_650, 4).is_empty());
+    }
+
+    #[test]
+    fn workflow_stats_group_by_account_and_name() {
+        let s = tmp_store("wf-stats");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.upsert_account(account("seq2", "node-a", "automation"));
+
+        // seq1：monitor 两次成功（40 秒、20 秒），auto-jobs 一次失败（5 秒）
+        for (id, at, len, state) in [
+            ("seq1-monitor-1", 1_000, 40, TaskState::Done),
+            ("seq1-monitor-2", 2_000, 20, TaskState::Done),
+            ("seq1-auto-jobs-1", 3_000, 5, TaskState::Failed),
+        ] {
+            s.enqueue(task(id, "seq1"), at);
+            s.claim_for_node("node-a", at, 20);
+            s.finish_task(id, state, json!({}), vec![], at + len);
+        }
+        // seq2：monitor 一次失败（10 秒）
+        s.enqueue(task("seq2-monitor-1", "seq2"), 4_000);
+        s.claim_for_node("node-a", 4_000, 20);
+        s.finish_task("seq2-monitor-1", TaskState::Failed, json!({}), vec![], 4_010);
+        // seq2：keep-alive 没经过领取就结束（没有 started_at），平均耗时要跳过它
+        s.enqueue(task("seq2-keep-alive-1", "seq2"), 5_000);
+        s.finish_task("seq2-keep-alive-1", TaskState::Done, json!({}), vec![], 5_000);
+
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        let get = |name: &str| wfs.iter().find(|w| w["workflow"] == name).unwrap();
+
+        let monitor = get("monitor");
+        assert_eq!(monitor["total"], 3);
+        assert_eq!(monitor["done"], 2);
+        assert_eq!(monitor["failed"], 1);
+        assert_eq!(monitor["successRate"], 67, "2/3 四舍五入到 67");
+        assert_eq!(monitor["avgSecs"], 23, "(40+20+10)/3 四舍五入到 23");
+        assert_eq!(monitor["spinning"], false);
+
+        let jobs = get("auto-jobs");
+        assert_eq!(jobs["successRate"], 0);
+        assert_eq!(jobs["spinning"], false, "只跑过一次还不能叫空转");
+
+        let ka = get("keep-alive");
+        assert_eq!(ka["successRate"], 100);
+        assert_eq!(ka["avgSecs"], Value::Null, "没有 started_at 就不算平均");
+
+        // 每个账号单独一行，别把 seq1 的成绩算到 seq2 头上
+        let per = monitor["accounts"].as_array().unwrap();
+        assert_eq!(per.len(), 2);
+        assert_eq!(per[0]["account"], "seq1");
+        assert_eq!(per[0]["total"], 2);
+        assert_eq!(per[0]["successRate"], 100);
+        assert_eq!(per[1]["account"], "seq2");
+        assert_eq!(per[1]["successRate"], 0);
+    }
+
+    #[test]
+    fn workflow_stats_ignore_cancelled_and_open_tasks() {
+        let s = tmp_store("wf-cancel");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        s.enqueue(task("seq1-monitor-1", "seq1"), 1_000);
+        s.claim_for_node("node-a", 1_000, 20);
+        s.finish_task("seq1-monitor-1", TaskState::Done, json!({}), vec![], 1_005);
+
+        // 暂停会把排队中的两条就地撤销
+        s.enqueue(task("seq1-monitor-2", "seq1"), 2_000);
+        s.enqueue(task("seq1-monitor-3", "seq1"), 2_100);
+        s.set_paused(true, "测试");
+
+        // 暂停期间排进来、还没跑的那条同样不该进统计
+        s.enqueue(task("seq1-monitor-4", "seq1"), 3_000);
+
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        let m = wfs.iter().find(|w| w["workflow"] == "monitor").unwrap();
+        assert_eq!(m["total"], 3, "成功一条 + 撤销两条，排队那条不算");
+        assert_eq!(m["cancelled"], 2);
+        assert_eq!(m["done"], 1);
+        assert_eq!(m["successRate"], 100, "撤销不是失败，不该把成功率拉下来");
+        assert_eq!(m["failed"], 0);
+    }
+
+    #[test]
+    fn workflow_stats_flag_spinning() {
+        let s = tmp_store("wf-spin");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        for i in 0..3 {
+            let id = format!("seq1-valuable-seller-{i}");
+            s.enqueue(task(&id, "seq1"), 1_000 + i);
+            s.claim_for_node("node-a", 1_000 + i, 20);
+            s.finish_task(&id, TaskState::Failed, json!({"error":"x"}), vec![], 1_002 + i);
+        }
+        let ov = s.overview();
+        let wfs = ov["workflows"].as_array().unwrap();
+        assert_eq!(wfs[0]["workflow"], "valuable-seller", "空转的排第一");
+        assert_eq!(wfs[0]["spinning"], true);
+        assert_eq!(wfs[0]["successRate"], 0);
+    }
+
+    #[test]
+    fn workflow_name_comes_from_task_id_or_falls_back_to_kind() {
+        assert_eq!(workflow_of(&task("seq1-monitor-12", "seq1")), "monitor");
+        // 别名的横杠不能把工作流名截错
+        assert_eq!(
+            workflow_of(&task("seq-1-keep-alive-42", "seq-1")),
+            "keep-alive"
+        );
+        // 手工任务（id 不合规）退回任务类型
+        assert_eq!(workflow_of(&task("t1", "seq1")), "daily");
+        assert_eq!(workflow_of(&task("seq1-monitor", "seq1")), "daily");
     }
 }
