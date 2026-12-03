@@ -110,6 +110,12 @@ impl Cdp {
             .ok_or_else(|| anyhow!("截图没有返回数据"))
     }
 
+    /// 按屏幕坐标点一下。
+    ///
+    /// 现在没有动作调用它：元素选择器能覆盖的场合都用 DOM 点击，
+    /// 坐标点击只对 canvas / iframe 内部这类选不到的元素有用。留着是给后面「游戏画布内点击」
+    /// 用的，删了下次还得重写这三段 CDP。
+    #[allow(dead_code)]
     pub async fn click_xy(&mut self, x: f64, y: f64) -> Result<()> {
         self.rpc(
             "Input.dispatchMouseEvent",

@@ -118,7 +118,6 @@ async fn main() -> Result<()> {
         node_id: fc.node_id.clone(),
         server: fc.server.clone(),
         version: VERSION.to_string(),
-        allow_open: fc.allow_open,
         accounts: fc
             .accounts
             .iter()
@@ -208,7 +207,7 @@ fn tcp_reachable(server: &str) -> bool {
 /// 自检：不开浏览器，只验证配置、密钥、目录与服务器连通性。
 fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
     let mut ok = true;
-    let mut line = |name: &str, pass: bool, detail: String| {
+    let line = |name: &str, pass: bool, detail: String| {
         println!("{} {:<28} {}", if pass { "[ok]  " } else { "[fail]" }, name, detail);
     };
 
@@ -229,6 +228,15 @@ fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
     line("回执目录可写", spool_ok, fc.spool_dir.clone());
     ok &= spool_ok;
 
+    // 目录里躺着的 json 就是「还没被服务器确认的回执」。断线补发靠它们，
+    // 数量一直不掉说明服务器那条路没通（自检不阻止启动，只把这个数报出来）。
+    let waiting = spool::Spool::new(&fc.spool_dir).count();
+    line(
+        "待补发回执",
+        true,
+        format!("{waiting} 条（>0 且不下降说明服务器没回 ack）"),
+    );
+
     let evidence_ok = std::fs::create_dir_all(&fc.evidence_dir).is_ok();
     line("证据目录可写", evidence_ok, fc.evidence_dir.clone());
     ok &= evidence_ok;
@@ -237,7 +245,7 @@ fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
     line("服务器端口可达", health, fc.server.clone());
     ok &= health;
 
-    // 令牌如果还不存在，这里会真的注册一次，同时验证注册码
+    // 令牌不存在不算失败：首次正常启动会用注册码换一个，自检只看它读得到读不到
     match std::fs::read_to_string(&fc.token_file) {
         Ok(t) if !t.trim().is_empty() => line("节点令牌", true, "已存在".into()),
         // 没有令牌不是错误：首次正常启动会用注册码换一个

@@ -5,6 +5,10 @@
 //! 一 请求头必须同时带 application/json 与 text/event-stream，否则 406
 //! 二 响应是 SSE，要剥掉 data: 前缀再解析
 //! 端口每次重启都会变，所以每次任务开始前现查，不缓存。
+//!
+//! 这里**故意没有关闭环境的方法**：关掉环境会让登录态重新走授权，可能直接掉号。
+//! 从前那个 `close` 没人调用，留着只是给「顺手关一下」留了条路，已删除；
+//! `crates/server/tests/hard_rules.rs` 会扫源码，谁再把这行加回来就红。
 
 use std::collections::HashMap;
 
@@ -176,14 +180,6 @@ impl BitBrowser {
             .await?;
         if let Some(err) = v.get("error") {
             return Err(anyhow!("打开环境失败：{err}"));
-        }
-        Ok(())
-    }
-
-    pub async fn close(&self, env_id: &str) -> Result<()> {
-        let v = self.tool("browser-close", json!({ "id": env_id })).await?;
-        if let Some(err) = v.get("error") {
-            return Err(anyhow!("关闭环境失败：{err}"));
         }
         Ok(())
     }

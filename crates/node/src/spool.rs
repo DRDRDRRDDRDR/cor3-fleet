@@ -75,9 +75,11 @@ mod tests {
         s.save(1, "{\"a\":1}").unwrap();
         let p = s.pending();
         assert_eq!(p.len(), 2);
+        assert_eq!(s.count(), 2, "自检报的待补发数要和实际条数一致");
         assert_eq!(p[0].0, 1, "按序号排序");
         s.ack(1);
         assert_eq!(s.pending().len(), 1);
+        assert_eq!(s.count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

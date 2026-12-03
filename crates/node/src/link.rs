@@ -27,8 +27,6 @@ pub struct NodeConfig {
     pub server: String,
     pub version: String,
     pub accounts: Vec<AccountEnv>,
-    /// 是否允许节点自行打开关闭着的环境。默认 false。
-    pub allow_open: bool,
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<
@@ -101,7 +99,7 @@ pub async fn run(
     policy: GuardPolicy,
     spool: Arc<Spool>,
 ) -> Result<()> {
-    let (mut sink, mut stream) = ws.split();
+    let (sink, mut stream) = ws.split();
     let sink = Arc::new(Mutex::new(sink));
 
     // 心跳
@@ -173,7 +171,6 @@ pub async fn run(
     }
 
     let mut guard = Guard::new(policy);
-    let mut busy = false;
     // 触发严重护栏事件后停在这里，不再领任务，等人工处理
     let mut halted = false;
     let started = std::time::Instant::now();
@@ -183,8 +180,10 @@ pub async fn run(
         let incoming = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
         match incoming {
             Err(_) => {
-                // 超时：空闲则要任务
-                if !busy && !halted && started.elapsed() > Duration::from_secs(3) {
+                // 超时：空闲则要任务。
+                // 这里不需要「正在跑任务」的标志：任务是在本循环里 inline await 的，
+                // 跑到任务时根本回不到这个判断点，能走到这里就一定是空闲。
+                if !halted && started.elapsed() > Duration::from_secs(3) {
                     let msg = NodeMsg::Claim;
                     if let Ok(txt) = serde_json::to_string(&msg) {
                         let mut s = sink.lock().await;
@@ -215,7 +214,6 @@ pub async fn run(
                         tracing::warn!(op = %op, "收到控制指令");
                         match op.as_str() {
                             "pause" => {
-                                busy = false;
                                 halted = true;
                             }
                             "resume" => halted = false,
@@ -229,13 +227,9 @@ pub async fn run(
                     ServerMsg::Error { message } => {
                         tracing::warn!(%message, "服务器返回错误");
                     }
-                    ServerMsg::Task { task: None } => {
-                        busy = false;
-                    }
+                    ServerMsg::Task { task: None } => {}
                     ServerMsg::Task { task: Some(task) } => {
-                        busy = true;
                         let halt = handle_task(&task, &cfg, &executor, &mut guard, &sink, &spool).await;
-                        busy = false;
                         if halt {
                             halted = true;
                             tracing::error!("本节点已停止领取任务，等待人工处理");

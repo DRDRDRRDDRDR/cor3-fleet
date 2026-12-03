@@ -6,8 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cor3_common::{
@@ -260,7 +259,6 @@ fn default_planner_limit() -> u32 {
 
 pub struct Store {
     inner: Mutex<Db>,
-    path: PathBuf,
     /// 待落盘的内容。每次写入只覆盖这一个槽，天然合并高频写。
     pending: Arc<Mutex<Option<Vec<u8>>>>,
 }
@@ -304,7 +302,6 @@ impl Store {
         }
         Ok(Self {
             inner: Mutex::new(db),
-            path,
             pending,
         })
     }
@@ -326,18 +323,6 @@ impl Store {
             }
         }
         r
-    }
-
-    fn persist(&self, db: &Db) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(db)?.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
     }
 
     // ---- 节点 ----
