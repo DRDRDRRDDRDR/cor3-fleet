@@ -45,7 +45,11 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-63 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 23、总管解析 4、脚本校验 1、调度器 5、面板 2、端到端 2。
+65 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 23、总管解析 4、脚本校验 1、调度器 5、面板 2、行尾守卫 2、端到端 2。
+
+其中 `line_endings` 两项守换行符：`gitattributes_pins_lf_and_marks_binaries` 检查 `.gitattributes` 里还写着
+`* text=auto eol=lf`、图片与 exe 被标成 `binary`；`tracked_text_files_use_lf` 会扫一遍全仓文本文件，
+谁把 CRLF 提交进来就直接失败并列出文件名。
 
 其中 `stalled_*` / `stall_*` 四项守着空转判定：要连续三条失败才算、中间成过一次就清零、
 撤销既不计也不打断、事件每账号每工作流每天只写一条；调度器那两项验证卡住的工作流被跳过、
@@ -63,6 +67,25 @@ cargo test
 
 脚本的执行情况会进回执：结果里有 `playbooks: [{"name":"daily-ops","ran":4,"skipped":0}]` 与 `skippedSteps`，
 失败与护栏中断的结果也带着这两个字段。看到「跳过 2 步」就是参数没对上，不是跑成功了。
+
+### 换行符只有一种：LF
+
+以前本机 `core.autocrlf=true`，同一份改动在 Windows 上按 CRLF 检出、再按 CRLF 提交，
+远端就多出一条「内容一样、行尾不同」的历史——每次合并都像整个文件被重写，
+`1dee220` 与 `3875424` 那次就是这么来的。
+
+现在根上掐掉：`.gitattributes` 写死 `* text=auto eol=lf`，属性优先级高于 `core.autocrlf`，
+谁检出都是 LF；图片、exe、`.key` 标 `binary`，不做任何转换。本仓库的 `core.autocrlf` 也改成了 `false`，
+免得两套规则打架（新克隆的机器不用管，属性已经管住了）。
+
+工作区里存量文件如果还是 CRLF，让它按新属性重新检出一次即可，内容不会变：
+
+```bash
+git ls-files --eol | grep 'w/crlf' | sed -E 's/^.*\t//' | while read -r f; do rm -f "$f"; done
+git checkout -- .
+```
+
+改完跑 `cargo test`，`tracked_text_files_use_lf` 会告诉你还有没有漏的。
 
 ## 还没做
 
@@ -273,9 +296,12 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 换行符该断根了。本地与远端反复出现「同内容两条历史」，都是 CRLF/LF 差异造成的，
-本轮又要靠 `-X ours` 合一次。下轮加 `.gitattributes`（`* text=auto eol=lf`）再统一 renormalize 一轮，
-之后不再需要合并这种副本；动全仓文件，所以单独占一轮，做完先跑全量测试再提交。
+**下一轮打算：** 网关「同名两条上游 = 自动故障切换」这件事在 `gateway/config.yaml` 里只有两行注释，
+README 没写清切换时**预算、白名单、速率仍然按 `model_name` 生效**（换的是上游，不是模型），
+新人容易以为多配一条就能绕开限制。下轮把这层写进 README 与 `docs/GATEWAY.md`，
+并补一段「主上游挂掉时的实际表现」验证步骤（停掉主上游 → 看响应与日志 → 恢复）。
+
+- 2026-12-03 10:35 换行符断根：新增 `.gitattributes`（`* text=auto eol=lf`，png/exe/key 标 `binary`），本仓库 `core.autocrlf` 改 `false`，53 个受控文件重新检出后全部 LF；新增 `crates/server/tests/line_endings.rs` 两项守卫（属性文件本身 + 全仓扫 CRLF）（65 项测试）
 
 - 2026-12-03 09:20 空转自动停发：调度器每轮先算「最近连续失败」，同一账号 × 工作流连续 3 条没成就本轮不发（撤销不计也不打断、成一次即清零），每天每工作流最多一条 `workflow.stalled` 事件；`/api/admin/overview` 新增 `stalled`，面板顶部黄色横幅 + 工作流表「已停发」，横幅写明哪个号几次、怎么恢复；只跳工作流不封账号（63 项测试）
 
@@ -297,6 +323,12 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 ## 未推送
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
+
+- `f7cb0bd`（换行符统一）2026-12-03 10:35：这次不是网络，是**凭据**。`git push` 无输出，
+  `GIT_CURL_VERBOSE` 里握手正常、紧接着 `HTTP/1.1 401 Unauthorized`；`~/.git-credentials` 里
+  github 那条是 `x-access-token`（安装令牌，已过期），本机无 `gh`、环境变量里也没有可用令牌。
+  fetch 是匿名读所以照常。按规程未改 remote、未 force push、未动凭据文件，重试无意义故只试一次。
+  凭据更新后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
 
 - `7f45392`（空转自动停发）2026-12-03 09:30：3 次 `git push` 全失败——两次
   `Recv failure: Connection was reset`，第三次 `Failed to connect to github.com:443`（21 秒超时）；
