@@ -361,6 +361,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `2809367`（网关故障切换写清楚）2026-12-03 11:37：又是 **401 Unauthorized**，不是链路问题。
+  `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 直接回
+  `HTTP/1.1 401 Unauthorized`（`www-authenticate: Basic realm="GitHub"`），
+  同一刻 `git ls-remote` 匿名读正常返回 `5663910`。`~/.git-credentials` 里 github 那条是
+  `x-access-token`（安装令牌，`Dec 3 00:45` 写入，已失效），本机无 `gh`。
+  按规程未改 remote、未 force push、未动凭据文件，3 次重试后停止。本地比远端多 19 条。
+  **下次先修凭据**（换一个有效 PAT 或装 `gh` 登录），否则重试只会再撞 401。
+
 - `f7cb0bd`（换行符统一）与 `b4090bf`（README）2026-12-03 10:35：四种表现混在一起，都不是我们这边能改的。
   第一次 `git push` 无输出，`GIT_CURL_VERBOSE` 显示握手正常后直接 `HTTP/1.1 401 Unauthorized`——
   `~/.git-credentials` 里 github 那条是 `x-access-token`（安装令牌，已过期），本机无 `gh`、环境变量里也没有可用令牌；
