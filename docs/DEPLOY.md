@@ -45,6 +45,7 @@ export COR3_ADMIN_TOKEN=$(openssl rand -hex 16)      # 记下来，面板和调�
 export COR3_REGISTER_CODE=$(openssl rand -hex 8)     # 记下来，节点注册要用
 export COR3_EVIDENCE_DIR=./data/evidence
 export COR3_PLAYBOOKS=./playbooks
+export COR3_LOG_DIR=./logs            # 日志落文件；`off` 则只写 stdout
 export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
 export COR3_GATEWAY_TOKEN=$COR3_GATEWAY_MASTER_KEY   # 与网关 master_key 相同
 export COR3_MODEL=deepseek-v4-1-flash
@@ -154,6 +155,34 @@ curl -X POST http://<服务器>:8421/api/admin/tasks \
 | 冻结某个号 | `POST /api/admin/accounts` 带 `"frozen":true` |
 | 改护栏阈值 | `PUT /api/admin/policies`，提交完整策略，版本号自动加一 |
 
+### 日志在哪
+
+两台程序都写两处：stdout 一份，文件一份。
+
+| 程序 | 文件 | 谁决定目录 |
+|---|---|---|
+| 服务器 | `logs/server-YYYYMMDD.log` | 环境变量 `COR3_LOG_DIR`，默认 `./logs` |
+| 节点 | `logs/node-YYYYMMDD.log` | `node.json` 的 `logDir`，默认 `./logs`；`COR3_LOG_DIR` 可临时改道 |
+
+- 每天一个文件，本地日期跨天自动换（`server-20261203.log` 后面是 `server-20261204.log`）；
+- 换文件时顺手删过期的，**留最近 7 天**（`server-*` 以外的东西一个都不碰）；
+- `COR3_LOG_DIR=off`（`none`/`0`/`false` 同理）关掉落文件，只写 stdout；
+- 文件写不进去不拦启动：stdout 还有一份，进程不会因为磁盘满跟着挂掉。
+
+找「昨晚为什么断了」：
+
+```bash
+ls -t logs/ | head            # 最近几天
+grep -n "总管运行失败\|状态文件读不出来" logs/server-*.log | tail
+grep -n "连接失败\|注册失败" logs/node-*.log | tail      # 节点机器上
+```
+
+节点开机先跑一次自检，日志目录写不进去会当场标 `[fail]`：
+
+```bash
+./cor3-node --check node.json     # 其中一行「日志目录可写」
+```
+
 ## 6. 状态文件坏了怎么回退
 
 服务器每次**读得动**状态文件时，都会在同一目录留一份 `<原名>.prev.json`（内容是上一次读得动的那份，逐字复制）。
@@ -165,7 +194,7 @@ curl -X POST http://<服务器>:8421/api/admin/tasks \
 | `cor3-state.prev.json` | 上一次读得动的那份 | **能直接退回去** |
 | `cor3-state.json.bad-<时间>` | 读不出来的坏文件原件 | 证据，解析不了 |
 
-坏掉之后 `server.log` 里会有一行 error，直接点名退路：
+坏掉之后 `logs/server-YYYYMMDD.log` 里会有一行 error，直接点名退路：
 
 ```
 状态文件读不出来，本次以空状态启动
@@ -194,9 +223,9 @@ cp /data/cor3-state.prev.json /data/cor3-state.json
 
 | 现象 | 先看 |
 |---|---|
-| 节点显示离线 | 节点机器上 `node.log`；服务器端口通不通 |
+| 节点显示离线 | 节点机器上 `logs/node-YYYYMMDD.log`；服务器端口通不通 |
 | 任务一直 `queued` | 账号是不是 `blocked`/`disabled`；节点在不在这台机器上 |
-| 任务 `failed` 且带 `rule` | `guard.log`，那是护栏在拦，不是程序坏 |
+| 任务 `failed` 且带 `rule` | 任务结果里的 `rule` 字段与节点日志同一行，那是护栏在拦，不是程序坏 |
 | 任务 `unknown` | 执行到一半出错，**不会自动重试**，需要人看截图后手动处理 |
-| 扩展开关不生效 | `node.log` 里「扩展开关已维持」是否出现；`alarms` 是否为 0 |
+| 扩展开关不生效 | 节点日志里「扩展开关已维持」是否出现；`alarms` 是否为 0 |
 | 总管不派任务 | `events` 里 `planner.run` 的 `rejected` 字段写了原因 |

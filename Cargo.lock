@@ -178,12 +178,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cor3-log"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cor3-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "cor3-common",
+ "cor3-log",
  "futures-util",
  "reqwest",
  "serde",
@@ -204,6 +213,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cor3-common",
+ "cor3-log",
  "futures-util",
  "reqwest",
  "serde",

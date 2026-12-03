@@ -20,6 +20,7 @@ use serde::Deserialize;
 use crate::bitbrowser::BitBrowser;
 use crate::executor::Executor;
 use crate::link::{AccountEnv, NodeConfig};
+use cor3_log::{DailyLog, LogTarget};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +42,9 @@ struct FileConfig {
     playbook_dir: String,
     #[serde(default = "default_spool")]
     spool_dir: String,
+    /// 日志目录。空 = 用默认 `./logs`，`off` = 只写 stdout。
+    #[serde(default)]
+    log_dir: Option<String>,
     /// 默认 false：绝不在没人看着的时候打开或重开环境。
     #[serde(default)]
     allow_open: bool,
@@ -75,13 +79,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cor3_node=info".into()),
-        )
-        .init();
-
     let args: Vec<String> = std::env::args().collect();
     let check_mode = args.iter().any(|a| a == "--check");
     let cfg_path = args
@@ -93,6 +90,37 @@ async fn main() -> Result<()> {
     let raw = std::fs::read_to_string(&cfg_path)
         .with_context(|| format!("读不到配置文件 {cfg_path}"))?;
     let fc: FileConfig = serde_json::from_str(&raw).context("配置文件格式不对")?;
+
+    // 日志在读到配置之后才接线：目录是配置里的（`logDir`，默认 ./logs），
+    // `COR3_LOG_DIR` 可以临时改道或设成 off。配置读不出来时还没日志，
+    // 但那种错会由 main 返回、打到 stderr 上，本来就看得见。
+    let log_target = cor3_log::target(
+        std::env::var("COR3_LOG_DIR").ok().as_deref(),
+        fc.log_dir.as_deref().unwrap_or("./logs"),
+    );
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "cor3_node=info".into())
+    };
+    match &log_target {
+        LogTarget::Dir(dir) => {
+            let log = DailyLog::new(dir, "node");
+            let path = log.path_for_today();
+            tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_writer(log)
+                .init();
+            tracing::info!(
+                file = %path.display(),
+                keep_days = cor3_log::DEFAULT_KEEP_DAYS,
+                "日志同时写文件（每天一个，过期的自动清）"
+            );
+        }
+        LogTarget::Off => {
+            tracing_subscriber::fmt().with_env_filter(filter()).init();
+            tracing::info!("日志只写 stdout（COR3_LOG_DIR=off）");
+        }
+    }
 
     if fc.accounts.is_empty() {
         tracing::warn!("配置里没有任何账号");
@@ -112,7 +140,7 @@ async fn main() -> Result<()> {
     ));
 
     if check_mode {
-        return self_check(&fc, &executor);
+        return self_check(&fc, &executor, &log_target);
     }
 
     let node_cfg = NodeConfig {
@@ -206,7 +234,7 @@ fn tcp_reachable(server: &str) -> bool {
 }
 
 /// 自检：不开浏览器，只验证配置、密钥、目录与服务器连通性。
-fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
+fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> Result<()> {
     let mut ok = true;
     let line = |name: &str, pass: bool, detail: String| {
         println!("{} {:<28} {}", if pass { "[ok]  " } else { "[fail]" }, name, detail);
@@ -241,6 +269,28 @@ fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
     let evidence_ok = std::fs::create_dir_all(&fc.evidence_dir).is_ok();
     line("证据目录可写", evidence_ok, fc.evidence_dir.clone());
     ok &= evidence_ok;
+
+    // 日志写不进去不会拦住启动（stdout 还有一份），但等真出事那天才发现
+    // 「日志一直是空的」就晚了，所以自检顺手写一个探针文件。
+    match log_target {
+        LogTarget::Dir(dir) => {
+            let writable = cor3_log::probe_writable(dir);
+            line(
+                "日志目录可写",
+                writable,
+                format!(
+                    "{}（每天一个文件，留 {} 天）",
+                    dir.display(),
+                    cor3_log::DEFAULT_KEEP_DAYS
+                ),
+            );
+            ok &= writable;
+        }
+        LogTarget::Off => println!(
+            "[info] {:<28} 已关闭（只写 stdout）",
+            "日志目录"
+        ),
+    }
 
     // 脚本目录：少拷 playbooks/ 或名字对不上，只会在跑任务时静默「跳过 N 步」，
     // 所以自检就按动作表把每个脚本过一遍，坏的逐个点名。

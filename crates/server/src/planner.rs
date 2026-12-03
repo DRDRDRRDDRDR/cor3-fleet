@@ -80,7 +80,7 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
             Ok(out)
         }
         Err(e) => {
-            // 用 `{:#}` 把上下文链带上：面板上看到的应该和 server.log 里一样，
+            // 用 `{:#}` 把上下文链带上：面板上看到的应该和 `logs/server-YYYYMMDD.log` 里一样，
             // 「总管输出不是合法的 JSON：...」比一句 anyhow 的顶层错误有用得多。
             let streak = st
                 .store

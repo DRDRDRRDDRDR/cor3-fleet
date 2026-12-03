@@ -26,7 +26,7 @@
    - 故意的超长输入应当被网关拒绝
 5. 服务器侧：`COR3_GATEWAY_URL=http://127.0.0.1:4000/v1`、`COR3_GATEWAY_TOKEN=<master key>`、
    `COR3_PLANNER=on`、`COR3_PLANNER_INTERVAL_SECS=1800`
-6. 观察第一轮：看 `server.log` 里"总管运行结束"的返回、任务是否合法、有没有被护栏拒绝
+6. 观察第一轮：看 `logs/server-YYYYMMDD.log` 里"总管运行结束"的返回、任务是否合法、有没有被护栏拒绝
 
 ## 白名单、预算、长度上限在哪
 

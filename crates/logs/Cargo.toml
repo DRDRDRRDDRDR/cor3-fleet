@@ -1,0 +1,10 @@
+[package]
+name = "cor3-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "COR3 日志落文件：每天一个文件、自动轮转与过期清理"
+
+[dependencies]
+chrono = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -26,6 +26,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 cor3-common = { path = "../common" }
+cor3-log = { path = "../logs" }
 reqwest = { workspace = true }
 
 [dev-dependencies]

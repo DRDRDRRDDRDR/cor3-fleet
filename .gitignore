@@ -5,6 +5,7 @@ cor3-state.json.tmp
 node-token.txt
 evidence/
 *.log
+/logs/
 gateway/.env
 node.json
 bitbrowser.key

@@ -5,10 +5,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cor3_log::{DailyLog, LogTarget};
 use cor3_server::{build_router, llm::LlmClient, store::Store, AppState};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "cor3_server=info,cor3_gateway=info,axum=warn".into())
 }
 
 #[tokio::main]
@@ -24,12 +30,28 @@ async fn main() -> Result<()> {
             .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
     }));
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cor3_server=info,cor3_gateway=info,axum=warn".into()),
-        )
-        .init();
+    // 日志两处各一份：stdout（systemd / 服务包装器收）与
+    // `{COR3_LOG_DIR}/server-YYYYMMDD.log`（默认 ./logs，每天一个，留 7 天）。
+    // 以前只有 stdout，服务一装上就什么都没有了，事后只能靠人回忆。
+    match cor3_log::target(std::env::var("COR3_LOG_DIR").ok().as_deref(), "./logs") {
+        LogTarget::Dir(dir) => {
+            let log = DailyLog::new(&dir, "server");
+            let path = log.path_for_today();
+            tracing_subscriber::fmt()
+                .with_env_filter(log_filter())
+                .with_writer(log)
+                .init();
+            tracing::info!(
+                file = %path.display(),
+                keep_days = cor3_log::DEFAULT_KEEP_DAYS,
+                "日志同时写文件（每天一个，过期的自动清）"
+            );
+        }
+        LogTarget::Off => {
+            tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+            tracing::info!("日志只写 stdout（COR3_LOG_DIR=off）");
+        }
+    }
 
     let listen: SocketAddr = env_or("COR3_LISTEN", "127.0.0.1:8421")
         .parse()

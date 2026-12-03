@@ -9,6 +9,7 @@
   "evidenceDir": "./evidence",
   "playbookDir": "./playbooks",
   "spoolDir": "./spool",
+  "logDir": "./logs",
   "accounts": [
     { "alias": "seq1", "envId": "PUT_ENV_ID_HERE" },
     { "alias": "seq2", "envId": "PUT_ENV_ID_HERE" },
