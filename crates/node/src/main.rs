@@ -258,7 +258,7 @@ fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
         line(&format!("脚本 {file}"), false, why.clone());
     }
     for file in &books.ignored {
-        println!("[warn] 脚本 {file} 节点读不了（执行器只认 .json，服务器却会把它算进名字清单）");
+        println!("[warn] 脚本 {file} 不是 .json，节点与服务器都不会用到（脚本库只放 .json）");
     }
 
     let health = tcp_reachable(&fc.server);

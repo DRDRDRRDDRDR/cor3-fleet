@@ -580,7 +580,9 @@ impl Executor {
                 Ok(s)
             }
             Action::Playbook { name, args } => {
-                let path = self.playbook_dir.join(format!("{name}.json"));
+                // 按名字在目录里找文件，不拼路径：名字带 `../` 也出不了脚本目录
+                let path = crate::playbooks::resolve(&self.playbook_dir, name)
+                    .with_context(|| format!("脚本目录里没有 {name}.json"))?;
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
                 // 和 --check 同一套规则：动作红线、空脚本、脚本套脚本，在执行第一步之前就拒

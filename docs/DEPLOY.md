@@ -92,6 +92,17 @@ cp configs/node.example.json node.json
 [fail] 脚本 danger.json                第 0 步：终端命令被禁止：restore
 ```
 
+脚本库要跟着节点一起拷：服务器那份 `playbooks/` 只用来把名字列给总管看，节点跑的是本机的。
+两边数量对不上，总管就会派一个本机没有的脚本，表现在回执里是「跳过 N 步」，看着像参数没给对。
+拷完在服务器与本机各数一次，两个数字必须相同、也等于 `--check` 报的那个数：
+
+```bash
+ls playbooks/*.json | wc -l          # Linux / macOS
+(ls playbooks\*.json).Count          # Windows PowerShell
+```
+
+只放 `.json`：`.yaml` 两边都不会用到，自检会单独打一行 `[warn]` 提示，但不影响通过。
+
 全部 `[ok]` 后正式启动：
 
 ```bash

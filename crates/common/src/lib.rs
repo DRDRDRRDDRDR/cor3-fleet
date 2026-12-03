@@ -611,6 +611,21 @@ pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) ->
 // 脚本
 // ---------------------------------------------------------------------------
 
+/// 脚本文件的扩展名。节点执行器只会拼 `<名字>.json`。
+pub const PLAYBOOK_EXT: &str = "json";
+
+/// 从文件名取脚本名（去掉 `.json`），只认这一个扩展名，大小写不敏感。
+///
+/// 服务器列名字给总管看、节点展开脚本，两边必须用同一套规则：服务器多列一个
+/// `.yaml`，总管就会派一个节点根本读不到的脚本，跑起来是「跳过 N 步」而不是报错。
+pub fn playbook_stem(file_name: &str) -> Option<&str> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() || !ext.eq_ignore_ascii_case(PLAYBOOK_EXT) {
+        return None;
+    }
+    Some(stem)
+}
+
 /// 解析一份脚本正文（`playbooks/<名字>.json` 的全部内容），顺便按动作表校验。
 ///
 /// 纯字符串处理：目录怎么遍历、报错怎么打由调用方决定，服务器测试与节点自检因此共用同一套规则。
@@ -790,6 +805,21 @@ mod tests {
 
     fn policy() -> GuardPolicy {
         GuardPolicy::default()
+    }
+
+    /// 脚本名的规则：只有 `.json` 算脚本，大小写不敏感的只是扩展名。
+    ///
+    /// 服务器拿它列名字给总管，节点拿它判断「这个文件要不要当脚本读」，
+    /// 两边必须一模一样，否则就会出现「总管看得到、节点跑不了」。
+    #[test]
+    fn playbook_stem_takes_only_json() {
+        assert_eq!(playbook_stem("daily-ops.json"), Some("daily-ops"));
+        assert_eq!(playbook_stem("market.JSON"), Some("market"));
+        assert_eq!(playbook_stem("with.dot.json"), Some("with.dot"));
+        assert_eq!(playbook_stem("notes.md"), None);
+        assert_eq!(playbook_stem("legacy.yaml"), None);
+        assert_eq!(playbook_stem("noext"), None);
+        assert_eq!(playbook_stem(".json"), None, "只有扩展名没有名字的不算");
     }
 
     #[test]
