@@ -23,7 +23,7 @@ docs/        交接文档：复盘与游戏知识
 |---|---|
 | 动作表与任务校验 | 完成，31 项测试（含 2 项端到端） |
 | 护栏 G1–G9 | 完成，每条一个测试 |
-| 网关 | 用 LiteLLM，`gateway/config.yaml` 里配白名单、预算、速率、上下文上限 |
+| 网关 | 用 LiteLLM，`gateway/config.yaml` 里配白名单、预算、速率、上下文上限；同一 `model_name` 两条上游 = 自动故障切换（换上游不换模型，见下） |
 | 服务器：注册、长连接、心跳、任务领取、回执、账本、事件、暂停、G9 自动 blocked | 完成 |
 | 总管：组装输入、调模型、校验输出、入队 | 完成 |
 | 节点：指纹浏览器接口、CDP、执行器 | 完成 |
@@ -33,6 +33,8 @@ docs/        交接文档：复盘与游戏知识
 | Windows 服务安装脚本 | 完成（`scripts/install-service.ps1`） |
 | 面板 | 完成，只读，含全局暂停横幅与需填理由的恢复；每账号显示今日收益与最近任务 |
 | 工作流统计 | 完成：`/api/admin/overview` 的 `workflows` 给每个账号 × 每条工作流的次数、成功率、平均耗时；撤销不算分母，跑过 3 次一次没成标「空转」；面板按问题优先级排序 |
+| 空转自动停发 | 完成：同一账号 × 工作流最近连续 3 条没成就本轮不发（`workflow.stalled` 事件每工作流每天一条），`overview.stalled` 进面板黄色横幅与「已停发」标注，成一次自动恢复 |
+| 总管健康度 | 完成：总管失败写 `planner.failed`（头三次每轮一条、之后每小时一条，详情始终带 `streak`），`overview.planner` 给连败数、最近错误、今日额度；连败 2 次面板挂橙色横幅并给 `curl /v1/models` 自查命令；暂停与额度用完的跳过不算失败 |
 | 暂停语义 | 完成：暂停时不派活、队列就地作废；恢复只按当前时间槽发，不补跑暂停期间积压 |
 | 历史裁剪 | 完成：每小时裁一次任务与账本（`COR3_KEEP_DAYS` 默认 14 天、`COR3_KEEP_TASKS` 默认 3000 条），今日账本与每账号最新结果永不裁剪 |
 | 脚本库 | 5 个：状态快照、每日任务、市场刷新、卖货、远征收取；`${参数}` 由任务填，缺参的步骤自动跳过；执行/跳过步数写进回执；`playbooks/README.md` 标出待现场核实的函数名 |
@@ -44,7 +46,21 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-55 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 19、总管解析 4、脚本校验 1、调度器 3、端到端 2。
+78 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 28、总管解析 4、脚本校验 1、调度器 5、面板 3、网关配置 7、行尾守卫 2、端到端 2。
+
+其中 `gateway_config.rs` 七项守着「同名两条上游 = 换上游不换模型」：两条 deployment 的
+`api_base` / `api_key` 必须指向不同上游且都是 `os.environ/...` 引用、两条上限必须写一样、
+`num_retries` / `allowed_fails` / `cooldown_time` 必须生效、不许给备用上游另起名字、
+README 与 `docs/GATEWAY.md` 必须写清预算口径，另有一项扫全仓文本文件抓字面密钥
+（`sk-` 长串、GitHub 令牌），它还自带一个反证用例，确保扫描器不是永远返回空。
+
+其中 `line_endings` 两项守换行符：`gitattributes_pins_lf_and_marks_binaries` 检查 `.gitattributes` 里还写着
+`* text=auto eol=lf`、图片与 exe 被标成 `binary`；`tracked_text_files_use_lf` 会扫一遍全仓文本文件，
+谁把 CRLF 提交进来就直接失败并列出文件名。
+
+其中 `stalled_*` / `stall_*` 四项守着空转判定：要连续三条失败才算、中间成过一次就清零、
+撤销既不计也不打断、事件每账号每工作流每天只写一条；调度器那两项验证卡住的工作流被跳过、
+别的工作流照发、修好之后下一轮自动恢复。
 
 其中 `workflow_*` 四项守着工作流统计的口径：按账号分组不串行、撤销不算失败、
 跑过三次一次没成才叫空转、任务 id 不合规时退回任务类型。
@@ -52,12 +68,35 @@ cargo test
 其中 `prune_*` 三项守着历史裁剪的边界：排队/执行中的任务不删、每账号最新一条结果不删、
 今日账本一条不删（否则「今日收益」会在凌晨掉数）。
 
+其中 `planner_*` / `overview_reports_planner_*` / `fresh_store_gets_*` 五项守着总管健康度：
+一次失败只算抖动、两次才 `alert`；成功清零但保留上次错误；事件头三次每轮一条、之后每小时一条
+而计数不许丢；`overview.planner` 的连败数与额度口径和状态一致；新装的状态文件必须拿到 48 次额度。
+
 端到端测试（`crates/server/tests/ws_flow.rs`）真的起了一个服务器，用一个假节点走完注册 → 鉴权 → 领任务 → 交回执 → 账本落库，并验证严重护栏事件会让全局暂停、恢复必须带理由。
 
 `playbooks_parse_and_are_safe` 会把 `playbooks/*.json` 全部按动作表解析一遍，脚本写错动作名或塞进 `restore` 都过不了测试。
 
 脚本的执行情况会进回执：结果里有 `playbooks: [{"name":"daily-ops","ran":4,"skipped":0}]` 与 `skippedSteps`，
 失败与护栏中断的结果也带着这两个字段。看到「跳过 2 步」就是参数没对上，不是跑成功了。
+
+### 换行符只有一种：LF
+
+以前本机 `core.autocrlf=true`，同一份改动在 Windows 上按 CRLF 检出、再按 CRLF 提交，
+远端就多出一条「内容一样、行尾不同」的历史——每次合并都像整个文件被重写，
+`1dee220` 与 `3875424` 那次就是这么来的。
+
+现在根上掐掉：`.gitattributes` 写死 `* text=auto eol=lf`，属性优先级高于 `core.autocrlf`，
+谁检出都是 LF；图片、exe、`.key` 标 `binary`，不做任何转换。本仓库的 `core.autocrlf` 也改成了 `false`，
+免得两套规则打架（新克隆的机器不用管，属性已经管住了）。
+
+工作区里存量文件如果还是 CRLF，让它按新属性重新检出一次即可，内容不会变：
+
+```bash
+git ls-files --eol | grep 'w/crlf' | sed -E 's/^.*\t//' | while read -r f; do rm -f "$f"; done
+git checkout -- .
+```
+
+改完跑 `cargo test`，`tracked_text_files_use_lf` 会告诉你还有没有漏的。
 
 ## 还没做
 
@@ -85,6 +124,9 @@ cargo build --release
 
 三张表：账号（今日收益、最近任务）、工作流（每账号 × 每条工作流的成功率与平均耗时，空转标红）、
 任务与事件（含截图，点开看大图）。工作流表排在账号表下面，从上往下就是「先修哪条」。
+有空转停发的工作流时，顶部会出现一条黄色横幅，写明哪个号连续几次、怎么恢复。
+总管连续失败时另有一条橙色横幅（连败 2 次起），写明最近一次错误并给出网关自查命令；
+头部「总管」标签平时显示正常、上次失败多久前，或额度用完 48/48。
 
 两台机器的地址、端口、B 机部署方式见 `docs/NETWORK.md`。
 
@@ -136,6 +178,63 @@ cargo build --release
 排序就是为了「一眼看出该调哪条」：空转的排最前，然后按成功率升序、次数降序、名字。
 调间隔之前先看这一列——成功率 0 的工作流把间隔调密只会更快烧掉账号。
 
+### 空转了就不发，别指望有人盯着面板
+
+看得见不等于会去修。调度器每轮先算一遍「最近连续失败」，
+同一账号 × 同一条工作流**最近连续 3 条都没成**，这条工作流本轮就不发：
+
+- 撤销的任务既不算失败、也不打断连续——暂停时排队被作废的那些从未下发，不能拿它们洗白；
+- 任何一条 `done` 立刻清零，下一轮照常发；
+- 每账号 × 每工作流每天最多落一条 `workflow.stalled` 事件，避免把事件表刷满；
+- `overview.stalled` 给 `[{account, workflow, streak, lastAt}]`，面板顶部黄色横幅 + 工作流表「已停发」；
+- **只跳过该工作流，账号本身照常**：monitor 卡住不影响 collect-all 继续跑，也不会把账号标 blocked。
+
+停的是「按原间隔继续发」，不是把功能关死。修好之后有两种恢复方式：
+等这条工作流下一次成功（任何来源都算），或者手工发一条同工作流的任务验证：
+
+```bash
+curl -X POST http://<服务器>:8421/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"seq1-monitor-9","requestKey":"seq1/manual/monitor-1","account":"seq1","kind":"observe","actions":[{"do":"observe_status"}]}'
+```
+
+id 必须是 `账号-工作流-纯数字时间槽`，否则会被算成任务类型（`observe`），归不到 `monitor` 头上。
+
+### 总管断了，面板直接说
+
+调度器不依赖模型，所以网关挂掉之后一切看着都还正常：固定工作流照跑、账号照常回执、收益还在涨，
+只是不会再有总管派的新任务。这种情况以前只在 `server.log` 里留一行 `总管运行失败`，没人会去看。
+
+现在总管每一轮的成败都记账：
+
+- 失败累加连续次数，把错误原文带上下文存进状态（例如「总管输出不是合法的 JSON：...」）；
+- 落 `planner.failed` 事件：头三次每轮一条，之后每 6 次一条（约一小时一条），
+  详情里始终带当前的 `streak`——连着挂几天也不会把 500 条的事件表刷满、把护栏事件挤出去；
+- 成功一次就清零，但**上一次的错误原因留着**：「上次报什么错」比「现在正常」有用；
+- **暂停中、今日额度用完导致的跳过不算失败**，否则每天花完额度都会假装网关挂了；
+- `/api/admin/overview` 多一个 `planner` 段：
+  `{ok, alert, consecutiveFailures, lastError, lastErrorAt, lastOkAt, budget:{day,used,limit,exhausted}}`；
+- 面板头部多一个「总管」标签（正常 / 上次失败 x 分前 / 连续 N 次失败 / 额度用完 48/48），
+  连败 ≥ 2 次时顶部出现橙色横幅，横幅里直接给自查命令：
+
+```bash
+curl -s -H "Authorization: Bearer $COR3_GATEWAY_TOKEN" http://127.0.0.1:4000/v1/models
+```
+
+一条命令就能分清是「网关进程没了」（连不上 4000）还是「上游全挂」（网关在、返回空列表或 502）。
+
+**为什么是 2 次不是 1 次**：一次失败很可能只是上游超时，网关会按 `num_retries: 1`
+换个 deployment 重试；连续两轮（默认间隔 10 分钟）还失败，就不是抖动。
+
+额度用完是另一回事：标签写「额度用完 48/48」，不挂横幅——那不是故障，是今天的钱花完了，
+明天自动恢复（跨天在 `overview` 里顺手清零，凌晨不会继续显示昨天的次数）。
+
+**顺带修掉一个一直存在的坑。** `Db::default()` 是 derive 出来的，拿不到 serde 的
+`default = "default_planner_limit"`，所以新装的第一份状态文件里 `plannerDailyLimit` 是 0，
+再被 `max(1)` 一比，等于「每天只调一次总管」——开盘一次就静默停到第二天，日志里只有一行
+「已达到上限 1」。现在 `Store::open` 会把 0 就地补成 48（老状态文件里写着 0 的同样修好），
+`fresh_store_gets_the_default_planner_budget` 守着这条。
+
 ### 收益主要来自扩展，不是我们下发的动作
 
 `auto-jobs` 只做一件事：连扩展后台，把 `autoFinishAllJobs` 这个 alarm 提前触发一次。
@@ -144,6 +243,35 @@ cargo build --release
 其中 2 个 `done`、2 个 `failed`；seq3 队列 5 个，2 done、3 failed。
 
 **失败的是需要主线进度的单**（File Decryption 一类），这是游戏内容瓶颈，不是系统问题。
+
+## 网关：换的是上游，不是模型
+
+`gateway/config.yaml` 里 `deepseek-v4-1-flash` 被登记了**两次**，两条的 `model_name` 逐字相同，
+只有 `api_base` / `api_key` 指向不同上游（`COR3_UPSTREAM_BASE` 与 `COR3_UPSTREAM_BASE_FALLBACK`）。
+LiteLLM 的 router 把它当成同一个模型的两个 deployment：平时按 `simple-shuffle` 分流；
+一条超时、5xx、429 时按 `num_retries: 1` 换个 deployment 重试一次；
+同一条连续失败到 `allowed_fails: 2` 就打发去冷却（`cooldown_time: 30` 秒），冷却期内只打另一条，到点放回来试探。
+
+关键在「不换模型」：服务器那边一个字段都不用改，`COR3_MODEL` 还是 `deepseek-v4-1-flash`，
+`/v1/models` 也只返回一个名字。所以限制口径不会被切成两套：
+
+| 维度 | 谁管 | 切上游之后 |
+|---|---|---|
+| 白名单 | `model_list` 里的 `model_name` | 还是那一个名字，不因为多一条上游多开一个口子 |
+| 预算 | `crates/server/src/planner.rs` 的每日次数闸（`COR3_PLANNER_DAILY_LIMIT`，默认 48） | 按「一次总管运行」计数，不按上游计数，切几次都不翻倍 |
+| 上下文 / 输出上限 | 两条 deployment 各自的 `model_info` | 两条必须写成一样（现在都是 16000 / 4096），否则同一个模型两套上限 |
+| 速率 | 每条上游自己的 `rpm`（主 120、备 60） | 各自算，不是合并 180；备用额度小是有意的，切换期间慢一点好过打爆上游 |
+
+两个坑，都是「多配一条」反而更容易踩到的：
+
+1. **给备用上游起新名字**（`deepseek-v4-1-flash-backup`）：那就不再是 fallback，而是第二个模型。
+   白名单要多开口子、上下文上限和预算口径分成两套，服务器还得改 `COR3_MODEL` 才用得上。
+   `crates/server/tests/gateway_config.rs` 会拦住这种写法。
+2. **以为网关层的 `max_budget` 能兜底**：它需要 PostgreSQL 才生效（见 `docs/GATEWAY.md` 的实测），
+   本机没接数据库，所以钱只由服务器侧的次数闸管。多一条上游既不会让预算变多，也不会变少。
+
+主上游挂掉时到底是不是它在切、怎么看、怎么切回来，`docs/GATEWAY.md` 里有一段可照做的演练
+（把主上游指到死端口，不碰真实上游也能验）。
 
 ## 两条硬规矩（不可改）
 
@@ -245,10 +373,17 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 空转现在只是面板上的一行红字，没人盯着就白搭。下轮让系统自己发现：
-调度器每轮看一眼 `workflows`，同一工作流连续 3 条失败就写一条 `workflow.stalled` 事件
-（同一工作流每天最多一条），面板顶部给黄色提示，并把这条工作流本轮跳过——
-成功率 0 的时候继续按原间隔发，只是换个方式烧账号。
+**下一轮打算：** `cargo test` 现在带 9 条告警（server 2、node 7），读日志时全是噪音，
+也容易掩盖新加的警告。下轮做一次清理：确实没人用的直接删，需要留着的写清理由
+（例如节点里为将来「按坐标点」留的 `click_xy`），目标是 `cargo test` 零 warning。
+
+- 2026-12-03 12:51 总管连败可见：失败累加连败数并存错误原文，`planner.failed` 事件头三次每轮一条、之后每小时一条（详情始终带 `streak`，不刷满事件表）；`/api/admin/overview` 新增 `planner` 段（连败数、最近错误、今日额度），面板头部「总管」标签 + 连败 2 次时的橙色横幅与 `curl /v1/models` 自查命令；暂停/额度用完的跳过不算失败；顺带修掉新装状态文件 `plannerDailyLimit=0` 导致「每天只调一次总管」的坑（78 项测试）
+
+- 2026-12-03 11:37 网关故障切换写清楚：README 新增「换的是上游，不是模型」（白名单/预算/上限/速率四个维度逐条说明切换后不变，附两个常见误配：给备用上游另起名字、以为网关层 `max_budget` 能兜底）；`docs/GATEWAY.md` 加同名双上游小节与「把主上游指到死端口」的六步演练（含全部上游都打死时的反证）；`router_settings` 补 `cooldown_time: 30`；新增 `crates/server/tests/gateway_config.rs` 七项（含全仓字面密钥扫描）（72 项测试）
+
+- 2026-12-03 10:35 换行符断根：新增 `.gitattributes`（`* text=auto eol=lf`，png/exe/key 标 `binary`），本仓库 `core.autocrlf` 改 `false`，53 个受控文件重新检出后全部 LF；新增 `crates/server/tests/line_endings.rs` 两项守卫（属性文件本身 + 全仓扫 CRLF）（65 项测试）
+
+- 2026-12-03 09:20 空转自动停发：调度器每轮先算「最近连续失败」，同一账号 × 工作流连续 3 条没成就本轮不发（撤销不计也不打断、成一次即清零），每天每工作流最多一条 `workflow.stalled` 事件；`/api/admin/overview` 新增 `stalled`，面板顶部黄色横幅 + 工作流表「已停发」，横幅写明哪个号几次、怎么恢复；只跳工作流不封账号（63 项测试）
 
 - 2026-12-03 07:35 工作流统计：`/api/admin/overview` 新增 `workflows`，按账号 × 工作流统计次数、成功率、平均耗时、最近结果；撤销不算分母，无 `started_at` 的不参与平均，跑过 3 次一次没成标「空转」并按问题优先级排序；面板新增「工作流」表（每账号一行，空转红字）（55 项测试）
 
@@ -256,6 +391,7 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 - 2026-12-03 04:47 暂停就真的停：调度器在全局暂停时不再派活，`set_paused(true)` 同步撤销队列里排着的任务（新状态 `cancelled`，不算失败、不进 G9）；节点掉线导致排队超 30 分钟的任务也作废，恢复后不补跑积压（48 项测试）
 - 2026-12-03 03:17 脚本参数接进两端：总管提示词写清 `args` 与 `${名字}`（不给参数就整步跳过、不许编单号），动作表补上 `args` 字段；节点把脚本执行情况写进回执（`playbooks` 明细 + `skippedSteps`），失败与护栏中断也带着，中途报错也能看出跑到第几步（44 项测试）
 - 2026-12-03 02:20 脚本参数 `${名字}`：整串占位保留类型、文字里按拼接、缺参整步跳过；`market-refresh` 补上“刷新 → 接单 → 完成”闭环（不给 `jobId` 就只刷新）；`observe_page` 诊断字段 `functions`/`storageKeys` 收进封闭表并修掉 `chrome.storage.sync` 的 Promise 误用（40 项测试）
+- 2026-12-03 13:25 修服务器反复退出： 让任何一处 panic 直接杀掉进程且不留日志；改 unwind、锁中毒容忍、加 panic hook，服务改用 :loop 包装启动
 - 2026-12-03 08:55 LiteLLM 装好并跑通（127.0.0.1:4000，白名单与鉴权已验证）；发现它的 `max_budget` 必须 PostgreSQL 才生效、明确拒绝 sqlite，改成服务器侧的应用层预算闸（每天 48 次调用，`COR3_PLANNER_DAILY_LIMIT` 可调）
 - 2026-12-03 08:05 页面判定改成看内容（找 `FREEL_` 编号）而不是看 URL——进游戏后地址栏可能还停在 cor3.gg；调度器改成重任务优先，修掉 monitor 每 10 分钟占账号导致 2h/6h 任务永远排不上的问题；新增 `docs/GATEWAY.md`
 - 2026-12-03 05:50 修服务器卡死：状态落盘移出锁、事件表 500 条、evidence 不再存 base64；CDP 连接与 RPC 加超时；release 改 thin LTO（fat LTO 一次编译 40 分钟）。B 机用 CuAgent 的 `/exec` 完成全自动部署，六个号同时在线（见 `docs/INCIDENT-DEADLOCK.md`）
@@ -269,6 +405,34 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `1397862`（总管连败可见）2026-12-03 13:07：还是 **401**，和 11:37 那次一模一样。
+  `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 回
+  `HTTP/1.1 401 Unauthorized`，随后 push 挂到超时（20 秒与 40 秒两次都在 401 之后就没了声音）。
+  `~/.git-credentials` 仍是 `Dec 3 00:45` 写入的 `x-access-token`，本机没有 `gh`，
+  匿名 `git ls-remote` 正常读。按规程未改 remote、未 force push、未动凭据文件。
+  **凭据没换之前不用再试**：401 是确定的，每次只会白等。本地比远端多 21 条。
+  换 PAT 或 `gh auth login` 之后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
+
+- `2809367`（网关故障切换写清楚）2026-12-03 11:37：又是 **401 Unauthorized**，不是链路问题。
+  `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 直接回
+  `HTTP/1.1 401 Unauthorized`（`www-authenticate: Basic realm="GitHub"`），
+  同一刻 `git ls-remote` 匿名读正常返回 `5663910`。`~/.git-credentials` 里 github 那条是
+  `x-access-token`（安装令牌，`Dec 3 00:45` 写入，已失效），本机无 `gh`。
+  按规程未改 remote、未 force push、未动凭据文件，3 次重试后停止。本地比远端多 19 条。
+  **下次先修凭据**（换一个有效 PAT 或装 `gh` 登录），否则重试只会再撞 401。
+
+- `f7cb0bd`（换行符统一）与 `b4090bf`（README）2026-12-03 10:35：四种表现混在一起，都不是我们这边能改的。
+  第一次 `git push` 无输出，`GIT_CURL_VERBOSE` 显示握手正常后直接 `HTTP/1.1 401 Unauthorized`——
+  `~/.git-credentials` 里 github 那条是 `x-access-token`（安装令牌，已过期），本机无 `gh`、环境变量里也没有可用令牌；
+  隔 10 秒重试两次，又变成 `Recv failure: Connection was reset`（schannel error 56）。fetch 是匿名读，所以一直正常。
+  按规程未改 remote、未 force push、未动凭据文件，重试已满 3 次即停。
+  凭据更新 + 网络恢复后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
+
+- `7f45392`（空转自动停发）2026-12-03 09:30：3 次 `git push` 全失败——两次
+  `Recv failure: Connection was reset`，第三次 `Failed to connect to github.com:443`（21 秒超时）；
+  同一刻 `git ls-remote` 也连不上，说明整条链路断了，不是凭据问题（此前一次 push 走通过，
+  远端已到 `5663910`）。未改 remote、未 force push。本地比远端多 13 条（含本轮之前合并的重复副本）。
+  网络恢复后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
 - `b607fa7`（工作流统计）2026-12-03 07:44：3 次 `git push` 各 100 秒无任何输出，超时杀掉；
   同一刻 `git ls-remote` 秒回 `3875424`（读没问题，是上传方向不通）。提交都在本地，含上一批。
   本地比远端多 8 条：`b607fa7`、`7079a77`、`26b00b3`、`1a1f39e`，以及上次合并时保留下来的
