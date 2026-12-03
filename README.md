@@ -606,6 +606,13 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `36aa3d6`（面板看日志 + 文件去颜色码）2026-12-04 05:20：3 次 `git push` 全是
+  `Recv failure: Connection was reset`（每两次之间等 10 秒），第 3 次之后同一刻
+  `git ls-remote origin main` 也变成 `Failed to connect to github.com:443 after 21058 ms`
+  ——这一轮是**整条链路不通**，不是凭据（全程没有 401）。按规程未改 remote、未 force push、
+  未动凭据文件，满 3 次即停。本地与远端没有分叉（远端仍停在 `afe5a8c`），
+  网络恢复后 `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
+
 - `5b8653b`（日志落文件）2026-12-03 20:45：3 次 `git push` 全部 60 秒零输出被超时杀掉（rc=124，
   一句提示都没有），同一刻 `git ls-remote origin main` 秒回 `afe5a8c`——读通写不通，
   **全程没有 401**，和前面几轮同一个病：这条链路对上传方向不通，不是凭据。
