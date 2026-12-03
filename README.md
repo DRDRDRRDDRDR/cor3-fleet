@@ -452,7 +452,11 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
   第 1 次 60 秒零输出被杀，第 2 次 `GIT_CURL_VERBOSE` 显示 `Trying 20.205.243.166:443` 后
   `Failed to connect ... after 21091 ms`，第 3 次又是 60 秒零输出；同一刻 `git ls-remote origin main`
   秒回 `afe5a8c`（读通写不通）。按规程未改 remote、未 force push、未动凭据。
-  本地比远端多 28 条，远端没有走到本地之外的提交（无分叉），网络恢复后 `git push origin main` 一次推上去即可。
+  **注意这次有分叉**：远端 `main` 已到 `afe5a8c`（另一条线的「修服务器反复退出」，直接建在 `5663910` 上，
+  与本地 `2c992e1` 同主题但内容不等价——`store.rs` 那条带了 467 行改动，本地这条只有 22 行）。
+  本地比远端多 29 条、远端多 1 条，网络恢复后不能直接 push，要先 `git fetch && git merge origin/main`
+  看冲突（`store.rs`、`README.md`、`docs/INCIDENT-DEADLOCK.md` 三处会撞），合并后重跑 `cargo test` 再推。
+  这条分叉是两条线并行改同一批文件造成的，和换行符无关（`.gitattributes` 已经挡住了那种）。
 
 - `ade6a77`（`--check` 校验脚本目录）2026-12-03 15:35：3 次 `git push` 全是
   `Recv failure: Connection was reset`，第三次 60 秒超时被杀；同一刻 `git ls-remote origin main`
