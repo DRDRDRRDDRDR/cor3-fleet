@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cor3_common::{
@@ -223,7 +223,7 @@ pub struct LedgerRow {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Db {
     pub next_event_seq: i64,
     pub next_ledger_seq: i64,
@@ -257,6 +257,51 @@ fn default_planner_limit() -> u32 {
     48
 }
 
+/// 状态文件解析失败时留下的痕迹。
+///
+/// `open` 遇到坏文件会退回空状态继续起服务，但**不能一声不响**：
+/// 六个账号、节点令牌、账本全在那一个 JSON 里，静默从零开始等于「账号凭空消失」，
+/// 而且下一轮落盘就会把坏文件覆盖掉——原始证据也没了。
+struct StartupDamage {
+    error: String,
+    bytes: usize,
+    /// 备份文件的路径；连备份都失败时为 None（那时只能靠日志和事件报）。
+    backup: Option<String>,
+}
+
+/// 把读不出来的状态文件挪到 `<原名>.bad-<时间>`，返回备份路径。
+///
+/// 用改名而不是复制：挪走之后下次启动读不到该文件，走正常的「首次启动」分支，
+/// 不会每次都拿同一份坏文件再报一遍、把备份目录堆满。
+/// 改名失败（跨设备、文件被占用）时退回复制；复制成功再尝试删除原件，
+/// 删不掉就留着，宁可下次再报一次也不丢内容。
+fn backup_bad_state(path: &Path, now: i64) -> Option<PathBuf> {
+    use chrono::TimeZone;
+    let stamp = chrono::Local
+        .timestamp_opt(now, 0)
+        .single()
+        .map(|t| t.format("%Y%m%dT%H%M%S").to_string())
+        .unwrap_or_else(|| now.to_string());
+    let base = format!("{}.bad-{}", path.display(), stamp);
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{base}-{n}"));
+        n += 1;
+        if n > 100 {
+            return None;
+        }
+    }
+    if fs::rename(path, &candidate).is_ok() {
+        return Some(candidate);
+    }
+    if fs::copy(path, &candidate).is_err() {
+        return None;
+    }
+    let _ = fs::remove_file(path);
+    Some(candidate)
+}
+
 pub struct Store {
     inner: Mutex<Db>,
     /// 待落盘的内容。每次写入只覆盖这一个槽，天然合并高频写。
@@ -266,9 +311,23 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let mut damage: Option<StartupDamage> = None;
         let mut db = if path.exists() {
             let raw = fs::read_to_string(&path)?;
-            serde_json::from_str::<Db>(&raw).unwrap_or_default()
+            match serde_json::from_str::<Db>(&raw) {
+                Ok(db) => db,
+                Err(e) => {
+                    // 以前这里是 `unwrap_or_default()`：写坏一份 state.json
+                    // 就等于账号、令牌、账本一起蒸发，而且没人知道为什么。
+                    let backup = backup_bad_state(&path, chrono::Utc::now().timestamp());
+                    damage = Some(StartupDamage {
+                        error: e.to_string(),
+                        bytes: raw.len(),
+                        backup: backup.map(|p| p.display().to_string()),
+                    });
+                    Db::default()
+                }
+            }
         } else {
             Db::default()
         };
@@ -300,10 +359,35 @@ impl Store {
                 }
             });
         }
-        Ok(Self {
+        let store = Self {
             inner: Mutex::new(db),
             pending,
-        })
+        };
+        if let Some(d) = damage {
+            // 日志和事件都要留：看日志的人在现场，看面板的人不在。
+            tracing::error!(
+                state = %path.display(),
+                error = %d.error,
+                bytes = d.bytes,
+                backup = d.backup.as_deref().unwrap_or("<备份失败>"),
+                "状态文件读不出来，本次以空状态启动——账号与节点令牌需要重新注册"
+            );
+            store.push_event(
+                "server",
+                "state.recovered",
+                None,
+                None,
+                json!({
+                    "file": path.display().to_string(),
+                    "error": d.error,
+                    "bytes": d.bytes,
+                    "backup": d.backup,
+                    "emptyStart": true,
+                }),
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        Ok(store)
     }
 
     /// 改状态。序列化在锁内（必须），写盘交给后台线程（不能在锁内做）。
@@ -1998,6 +2082,118 @@ mod tests {
         std::fs::write(&p, r#"{"plannerDailyLimit":0,"paused":false}"#).unwrap();
         let s2 = Store::open(&p).unwrap();
         assert_eq!(s2.planner_budget().2, 48, "0 是历史遗留，不是「一天一次」");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // ---- 状态文件损坏 ----
+
+    /// 同一目录下某个状态文件的全部 `.bad-*` 备份。
+    fn state_backups(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let prefix = format!("{}.bad-", path.file_name().unwrap().to_string_lossy());
+        let mut found: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with(&prefix))
+                    .unwrap_or(false)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn state_recovered(s: &Store) -> Vec<Value> {
+        s.with(|db| {
+            db.events
+                .iter()
+                .filter(|e| e.kind == "state.recovered")
+                .map(|e| e.details.clone())
+                .collect()
+        })
+    }
+
+    /// 坏掉的状态文件要先备份、再空启动，不能像以前那样 `unwrap_or_default()` 一抹了之。
+    ///
+    /// 空启动本身是对的（总比起不来强），但必须留证据：原件挪到 `<原名>.bad-<时间>`、
+    /// 日志打一行 error、事件表落一条 `state.recovered`、面板上看得见。
+    /// 否则「六个号全没了」在现场只会表现为「节点全掉线、令牌全失效」，
+    /// 而下一轮落盘还会把坏文件覆盖掉，连原始证据都没了。
+    #[test]
+    fn corrupt_state_is_backed_up_and_reported() {
+        let p = std::env::temp_dir().join("cor3-test-corrupt-state.json");
+        let _ = std::fs::remove_file(&p);
+        for old in state_backups(&p) {
+            let _ = std::fs::remove_file(old);
+        }
+        let original = "{\"accounts\": { 这不是 JSON";
+        std::fs::write(&p, original).unwrap();
+
+        let s = Store::open(&p).unwrap();
+        assert!(!p.exists(), "坏文件要挪走，否则每次启动都拿它再报一遍");
+
+        let backups = state_backups(&p);
+        assert_eq!(backups.len(), 1, "备份应当只有一份：{backups:?}");
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            original,
+            "备份必须原样保留，排查全靠它"
+        );
+
+        let events = state_recovered(&s);
+        assert_eq!(events.len(), 1, "空启动必须留下一条 state.recovered");
+        assert_eq!(events[0]["file"], p.display().to_string());
+        assert_eq!(events[0]["emptyStart"], Value::Bool(true));
+        assert!(
+            events[0]["backup"]
+                .as_str()
+                .unwrap()
+                .contains("cor3-test-corrupt-state.json.bad-"),
+            "事件里要写清备份在哪：{}",
+            events[0]["backup"]
+        );
+        assert!(
+            events[0]["error"].as_str().unwrap().len() > 5,
+            "错误原因不能是空的，否则等于没说"
+        );
+        assert_eq!(s.with(|db| db.accounts.len()), 0);
+
+        for f in state_backups(&p) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// 好文件不能被误伤：不备份、不落事件、数据照读。
+    ///
+    /// 这条是上一条的反证——只按「有没有报错」判，容易写成「凡是打开都备份一份」。
+    /// 顺便守住「字段不全不等于坏了」：`Db` 加了 `#[serde(default)]`，
+    /// 老版本写下的、少了新字段的状态文件照样能读；
+    /// 否则每加一个字段，升级一次就等于把账号和令牌全清一次。
+    #[test]
+    fn healthy_state_reopens_quietly() {
+        let p = std::env::temp_dir().join("cor3-test-healthy-state.json");
+        let _ = std::fs::remove_file(&p);
+        for old in state_backups(&p) {
+            let _ = std::fs::remove_file(old);
+        }
+        std::fs::write(
+            &p,
+            r#"{"plannerDailyLimit":5,"paused":false,
+                "accounts":{"seq1":{"alias":"seq1","nodeId":"node-a","envId":"env-seq1","mode":"automation"}}}"#,
+        )
+        .unwrap();
+
+        let s = Store::open(&p).unwrap();
+        assert!(p.exists(), "好文件必须留在原地");
+        assert!(state_backups(&p).is_empty(), "不该凭空多出备份");
+        assert!(
+            state_recovered(&s).is_empty(),
+            "正常启动不该报 state.recovered"
+        );
+        assert_eq!(s.with(|db| db.accounts.len()), 1, "账号要读回来");
+        assert_eq!(s.planner_budget().2, 5, "文件里写的额度照用，别套默认值");
+
         let _ = std::fs::remove_file(&p);
     }
 
