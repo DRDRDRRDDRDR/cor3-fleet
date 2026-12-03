@@ -265,8 +265,91 @@ fn default_planner_limit() -> u32 {
 struct StartupDamage {
     error: String,
     bytes: usize,
-    /// 备份文件的路径；连备份都失败时为 None（那时只能靠日志和事件报）。
+    /// 坏文件被挪走的路径；连备份都失败时为 None（那时只能靠日志和事件报）。
     backup: Option<String>,
+    /// 上一次「读得动」的状态留在这里，是**唯一能手工回退的那份**。
+    rollback: Option<RollbackCopy>,
+}
+
+/// 上一份读得动的状态：路径、写入时间、字节数。
+struct RollbackCopy {
+    file: String,
+    at: i64,
+    bytes: u64,
+}
+
+/// `cor3-state.json` → `cor3-state.prev.json`。
+///
+/// 不叫 `state.json.prev` 是因为要还能被同一个 `*.json` 工具打开；
+/// 也不放进子目录，回退时一条 `cp` 就够，断网断电现场没人想翻文档。
+fn prev_state_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state.json".into());
+    let stem = match name.strip_suffix(".json").or_else(|| name.strip_suffix(".JSON")) {
+        Some(s) => s.to_string(),
+        None => name.clone(),
+    };
+    let file = format!("{stem}.prev.json");
+    // 用状态文件自己的路径写法拼（`C:/x/st.json` 就出 `C:/x/st.prev.json`），
+    // 免得日志里一半正斜杠一半反斜杠、复制粘贴回去还得先改。
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => PathBuf::from(format!("{}/{}", dir.display(), file)),
+        None => PathBuf::from(file),
+    }
+}
+
+/// 把一份**已经解析成功**的状态原件复制成 `*.prev.json`，返回写入时间。
+///
+/// 只在解析成功之后调用——这是全部价值所在：`.prev.json` 永远是一份读得动的文件，
+/// 而 `.bad-*` 只是坏文件的证据。写失败返回 None，不拦启动。
+fn save_rollback_copy(raw: &str, path: &Path) -> Option<RollbackCopy> {
+    let target = prev_state_path(path);
+    let tmp = target.with_extension("json.tmp");
+    if let Some(dir) = target.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    fs::write(&tmp, raw.as_bytes()).ok()?;
+    fs::rename(&tmp, &target).ok()?;
+    let at = fs::metadata(&target)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    Some(RollbackCopy {
+        file: target.display().to_string(),
+        at,
+        bytes: raw.len() as u64,
+    })
+}
+
+/// 读一下已有的 `*.prev.json`（上次启动留下的），给损坏事件补充「能退回哪里」。
+fn describe_rollback(path: &Path) -> Option<RollbackCopy> {
+    let target = prev_state_path(path);
+    let meta = fs::metadata(&target).ok()?;
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some(RollbackCopy {
+        file: target.display().to_string(),
+        at,
+        bytes: meta.len(),
+    })
+}
+
+/// 时间戳 → 本地时间字符串，日志和事件里给人看。
+fn format_local(ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| ts.to_string())
 }
 
 /// 把读不出来的状态文件挪到 `<原名>.bad-<时间>`，返回备份路径。
@@ -315,7 +398,12 @@ impl Store {
         let mut db = if path.exists() {
             let raw = fs::read_to_string(&path)?;
             match serde_json::from_str::<Db>(&raw) {
-                Ok(db) => db,
+                Ok(db) => {
+                    // 读得动就先留一份「上一份好状态」：`.bad-*` 只是坏文件的证据，
+                    // 真出事时人需要的是一个能退回去的文件，而不是一份同样解析不了的归档。
+                    save_rollback_copy(&raw, &path);
+                    db
+                }
                 Err(e) => {
                     // 以前这里是 `unwrap_or_default()`：写坏一份 state.json
                     // 就等于账号、令牌、账本一起蒸发，而且没人知道为什么。
@@ -324,6 +412,7 @@ impl Store {
                         error: e.to_string(),
                         bytes: raw.len(),
                         backup: backup.map(|p| p.display().to_string()),
+                        rollback: describe_rollback(&path),
                     });
                     Db::default()
                 }
@@ -365,12 +454,29 @@ impl Store {
         };
         if let Some(d) = damage {
             // 日志和事件都要留：看日志的人在现场，看面板的人不在。
+            let rollback_at = d
+                .rollback
+                .as_ref()
+                .map(|r| format_local(r.at))
+                .unwrap_or_else(|| "<无>".into());
+            let rollback_line = match &d.rollback {
+                Some(r) => format!(
+                    "\n可回退的上一次好状态：{}（{}，{} 字节）——把它复制回 {} 再启动即可",
+                    r.file,
+                    rollback_at,
+                    r.bytes,
+                    path.display()
+                ),
+                None => "\n没有 .prev.json 可回退，只能以空状态继续（账号与令牌要重新注册）".into(),
+            };
             tracing::error!(
                 state = %path.display(),
                 error = %d.error,
                 bytes = d.bytes,
                 backup = d.backup.as_deref().unwrap_or("<备份失败>"),
-                "状态文件读不出来，本次以空状态启动——账号与节点令牌需要重新注册"
+                rollback = d.rollback.as_ref().map(|r| r.file.as_str()).unwrap_or(""),
+                rollback_at = %rollback_at,
+                "状态文件读不出来，本次以空状态启动{rollback_line}"
             );
             store.push_event(
                 "server",
@@ -383,6 +489,14 @@ impl Store {
                     "bytes": d.bytes,
                     "backup": d.backup,
                     "emptyStart": true,
+                    "rollback": d.rollback.as_ref().map(|r| json!({
+                        "file": r.file,
+                        "at": r.at,
+                        "atLocal": format_local(r.at),
+                        "bytes": r.bytes,
+                        // 手工回退只有两步，写在事件里就不必再去翻文档
+                        "howTo": format!("cp {} {} 后重启服务器", r.file, path.display()),
+                    })),
                 }),
                 chrono::Utc::now().timestamp(),
             );
@@ -2194,6 +2308,141 @@ mod tests {
         assert_eq!(s.with(|db| db.accounts.len()), 1, "账号要读回来");
         assert_eq!(s.planner_budget().2, 5, "文件里写的额度照用，别套默认值");
 
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// `cor3-state.json` → `cor3-state.prev.json`，同目录、还能被同一个工具打开。
+    #[test]
+    fn rollback_copy_sits_next_to_the_state_file() {
+        let dir = std::env::temp_dir().join("cor3-test-prev-naming");
+        assert_eq!(
+            prev_state_path(&dir.join("cor3-state.json")),
+            dir.join("cor3-state.prev.json")
+        );
+        assert_eq!(
+            prev_state_path(&dir.join("state.JSON")),
+            dir.join("state.prev.json"),
+            "扩展名大小写不该变出第二个名字"
+        );
+        assert_eq!(
+            prev_state_path(&dir.join("noext")),
+            dir.join("noext.prev.json")
+        );
+    }
+
+    fn prev_of(path: &std::path::Path) -> std::path::PathBuf {
+        prev_state_path(path)
+    }
+
+    /// 每次读得动都留一份 `.prev.json`：`.bad-*` 是证据，这个才是退路。
+    #[test]
+    fn healthy_state_keeps_a_rollback_copy() {
+        let p = std::env::temp_dir().join("cor3-test-prev-good.json");
+        let prev = prev_of(&p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&prev);
+
+        let first = r#"{"plannerDailyLimit":7,"accounts":{"seq1":{"alias":"seq1","nodeId":"node-a","envId":"env-seq1","mode":"automation"}}}"#;
+        std::fs::write(&p, first).unwrap();
+        {
+            let _s = Store::open(&p).unwrap();
+        }
+        assert!(prev.exists(), "读得动就要留一份可回退的副本");
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            first,
+            "副本必须逐字一致，回退才有意义"
+        );
+
+        // 第二次启动覆盖上一份：留着最早那版等于留着一份过期的账号表
+        let second = r#"{"plannerDailyLimit":9,"accounts":{}}"#;
+        std::fs::write(&p, second).unwrap();
+        {
+            let _s = Store::open(&p).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            second,
+            "每次成功启动覆盖上一份，只留最近一次读得动的"
+        );
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&prev);
+    }
+
+    /// 坏文件现场要能直接看出「退回哪个文件、什么时候的、怎么退」。
+    ///
+    /// 光有 `.bad-*` 不够：那份本身解析不了，一坏还是从零开始。
+    #[test]
+    fn corrupt_state_points_at_the_rollback_copy() {
+        let p = std::env::temp_dir().join("cor3-test-prev-corrupt.json");
+        let prev = prev_of(&p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&prev);
+        for old in state_backups(&p) {
+            let _ = std::fs::remove_file(old);
+        }
+
+        let good = r#"{"plannerDailyLimit":6,"accounts":{"seq1":{"alias":"seq1","nodeId":"node-a","envId":"env-seq1","mode":"automation"}}}"#;
+        std::fs::write(&p, good).unwrap();
+        {
+            let _s = Store::open(&p).unwrap();
+        }
+        std::fs::write(&p, "{\"accounts\": { 半个文件").unwrap();
+
+        let s = Store::open(&p).unwrap();
+        assert!(!p.exists(), "坏文件照旧挪走");
+        let events = state_recovered(&s);
+        assert_eq!(events.len(), 1);
+        let r = &events[0]["rollback"];
+        assert_eq!(
+            r["file"], prev.display().to_string(),
+            "事件里必须点名可回退的那份在哪"
+        );
+        assert!(
+            r["at"].as_i64().unwrap_or(0) > 0,
+            "要说清那份是什么时候的：{r}"
+        );
+        assert!(r["atLocal"].as_str().unwrap().contains('-'), "给人看的是本地时间");
+        assert!(r["bytes"].as_u64().unwrap() > 0);
+        assert!(
+            r["howTo"].as_str().unwrap().contains("重启"),
+            "退回去之后还得重启，这一步最容易漏：{r}"
+        );
+
+        // 真按它说的回退一遍，账号得回来
+        std::fs::copy(&prev, &p).unwrap();
+        let back = Store::open(&p).unwrap();
+        assert!(
+            back.with(|db| db.accounts.contains_key("seq1")),
+            "回退之后账号必须还在，否则这条提示等于骗人"
+        );
+        assert!(
+            state_recovered(&back).is_empty(),
+            "退回到好文件后不该再报损坏"
+        );
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&prev);
+        for f in state_backups(&p) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// 首次启动没有状态文件，也就没有「上一份」——别凭空造一个空副本。
+    #[test]
+    fn first_start_makes_no_rollback_copy() {
+        let p = std::env::temp_dir().join("cor3-test-prev-first.json");
+        let prev = prev_of(&p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&prev);
+
+        let s = Store::open(&p).unwrap();
+        assert!(state_recovered(&s).is_empty());
+        assert!(
+            !prev.exists(),
+            "没读过任何状态，说「可回退」就是假的，回退等于清空"
+        );
         let _ = std::fs::remove_file(&p);
     }
 

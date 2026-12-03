@@ -154,7 +154,43 @@ curl -X POST http://<服务器>:8421/api/admin/tasks \
 | 冻结某个号 | `POST /api/admin/accounts` 带 `"frozen":true` |
 | 改护栏阈值 | `PUT /api/admin/policies`，提交完整策略，版本号自动加一 |
 
-## 6. 出问题先看哪里
+## 6. 状态文件坏了怎么回退
+
+服务器每次**读得动**状态文件时，都会在同一目录留一份 `<原名>.prev.json`（内容是上一次读得动的那份，逐字复制）。
+所以目录里会有三类文件：
+
+| 文件 | 是什么 | 能不能用 |
+|---|---|---|
+| `cor3-state.json` | 当前状态 | 正常时唯一要留的 |
+| `cor3-state.prev.json` | 上一次读得动的那份 | **能直接退回去** |
+| `cor3-state.json.bad-<时间>` | 读不出来的坏文件原件 | 证据，解析不了 |
+
+坏掉之后 `server.log` 里会有一行 error，直接点名退路：
+
+```
+状态文件读不出来，本次以空状态启动
+可回退的上一次好状态：/data/cor3-state.prev.json（2026-12-03 19:16:43，119 字节）——把它复制回 /data/cor3-state.json 再启动即可
+```
+
+面板事件表里那条 `state.recovered` 的 `details.rollback` 也有同样的内容（`file` / `at` / `atLocal` / `bytes` / `howTo`）。
+
+回退三步（先停服务器，别让后台线程把空状态落盘覆盖）：
+
+```bash
+# 1. 停服务器（Ctrl+C 或 systemctl stop cor3-server）
+# 2. 退回上一份好状态（坏的 .bad-* 留着，别删）
+cp /data/cor3-state.prev.json /data/cor3-state.json
+# 3. 重启服务器
+./target/release/cor3-server
+```
+
+回来后核对：面板「账号」里六个号都在、`events` 里没有新的 `state.recovered`。
+**回退丢的是「上次启动到现在」这段**（账本与事件少了这一截），账号与节点令牌都在。
+
+没有 `.prev.json`（首次启动就没读过状态、或状态文件一直不存在）时日志会写「没有 .prev.json 可回退」，
+那就只能空启动，节点会自己拿注册码重换令牌、账号按注册信息重建，账本从这一刻重新记。
+
+## 7. 出问题先看哪里
 
 | 现象 | 先看 |
 |---|---|
