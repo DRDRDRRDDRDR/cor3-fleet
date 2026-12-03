@@ -23,7 +23,7 @@ docs/        交接文档：复盘与游戏知识
 |---|---|
 | 动作表与任务校验 | 完成，31 项测试（含 2 项端到端） |
 | 护栏 G1–G9 | 完成，每条一个测试 |
-| 网关 | 用 LiteLLM，`gateway/config.yaml` 里配白名单、预算、速率、上下文上限 |
+| 网关 | 用 LiteLLM，`gateway/config.yaml` 里配白名单、预算、速率、上下文上限；同一 `model_name` 两条上游 = 自动故障切换（换上游不换模型，见下） |
 | 服务器：注册、长连接、心跳、任务领取、回执、账本、事件、暂停、G9 自动 blocked | 完成 |
 | 总管：组装输入、调模型、校验输出、入队 | 完成 |
 | 节点：指纹浏览器接口、CDP、执行器 | 完成 |
@@ -45,7 +45,13 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-65 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 23、总管解析 4、脚本校验 1、调度器 5、面板 2、行尾守卫 2、端到端 2。
+72 项：动作与消息 6、脚本参数 4、护栏 10、节点执行器 5、回执暂存 1、存储 23、总管解析 4、脚本校验 1、调度器 5、面板 2、网关配置 7、行尾守卫 2、端到端 2。
+
+其中 `gateway_config.rs` 七项守着「同名两条上游 = 换上游不换模型」：两条 deployment 的
+`api_base` / `api_key` 必须指向不同上游且都是 `os.environ/...` 引用、两条上限必须写一样、
+`num_retries` / `allowed_fails` / `cooldown_time` 必须生效、不许给备用上游另起名字、
+README 与 `docs/GATEWAY.md` 必须写清预算口径，另有一项扫全仓文本文件抓字面密钥
+（`sk-` 长串、GitHub 令牌），它还自带一个反证用例，确保扫描器不是永远返回空。
 
 其中 `line_endings` 两项守换行符：`gitattributes_pins_lf_and_marks_binaries` 检查 `.gitattributes` 里还写着
 `* text=auto eol=lf`、图片与 exe 被标成 `binary`；`tracked_text_files_use_lf` 会扫一遍全仓文本文件，
@@ -196,6 +202,35 @@ id 必须是 `账号-工作流-纯数字时间槽`，否则会被算成任务类
 
 **失败的是需要主线进度的单**（File Decryption 一类），这是游戏内容瓶颈，不是系统问题。
 
+## 网关：换的是上游，不是模型
+
+`gateway/config.yaml` 里 `deepseek-v4-1-flash` 被登记了**两次**，两条的 `model_name` 逐字相同，
+只有 `api_base` / `api_key` 指向不同上游（`COR3_UPSTREAM_BASE` 与 `COR3_UPSTREAM_BASE_FALLBACK`）。
+LiteLLM 的 router 把它当成同一个模型的两个 deployment：平时按 `simple-shuffle` 分流；
+一条超时、5xx、429 时按 `num_retries: 1` 换个 deployment 重试一次；
+同一条连续失败到 `allowed_fails: 2` 就打发去冷却（`cooldown_time: 30` 秒），冷却期内只打另一条，到点放回来试探。
+
+关键在「不换模型」：服务器那边一个字段都不用改，`COR3_MODEL` 还是 `deepseek-v4-1-flash`，
+`/v1/models` 也只返回一个名字。所以限制口径不会被切成两套：
+
+| 维度 | 谁管 | 切上游之后 |
+|---|---|---|
+| 白名单 | `model_list` 里的 `model_name` | 还是那一个名字，不因为多一条上游多开一个口子 |
+| 预算 | `crates/server/src/planner.rs` 的每日次数闸（`COR3_PLANNER_DAILY_LIMIT`，默认 48） | 按「一次总管运行」计数，不按上游计数，切几次都不翻倍 |
+| 上下文 / 输出上限 | 两条 deployment 各自的 `model_info` | 两条必须写成一样（现在都是 16000 / 4096），否则同一个模型两套上限 |
+| 速率 | 每条上游自己的 `rpm`（主 120、备 60） | 各自算，不是合并 180；备用额度小是有意的，切换期间慢一点好过打爆上游 |
+
+两个坑，都是「多配一条」反而更容易踩到的：
+
+1. **给备用上游起新名字**（`deepseek-v4-1-flash-backup`）：那就不再是 fallback，而是第二个模型。
+   白名单要多开口子、上下文上限和预算口径分成两套，服务器还得改 `COR3_MODEL` 才用得上。
+   `crates/server/tests/gateway_config.rs` 会拦住这种写法。
+2. **以为网关层的 `max_budget` 能兜底**：它需要 PostgreSQL 才生效（见 `docs/GATEWAY.md` 的实测），
+   本机没接数据库，所以钱只由服务器侧的次数闸管。多一条上游既不会让预算变多，也不会变少。
+
+主上游挂掉时到底是不是它在切、怎么看、怎么切回来，`docs/GATEWAY.md` 里有一段可照做的演练
+（把主上游指到死端口，不碰真实上游也能验）。
+
 ## 两条硬规矩（不可改）
 
 1. **绝不刷新、绝不导航、绝不自己打开环境。** 登录态保存在指纹浏览器的 profile 里，刷新或重开会让页面重新走授权，可能直接掉号。
@@ -296,10 +331,12 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 网关「同名两条上游 = 自动故障切换」这件事在 `gateway/config.yaml` 里只有两行注释，
-README 没写清切换时**预算、白名单、速率仍然按 `model_name` 生效**（换的是上游，不是模型），
-新人容易以为多配一条就能绕开限制。下轮把这层写进 README 与 `docs/GATEWAY.md`，
-并补一段「主上游挂掉时的实际表现」验证步骤（停掉主上游 → 看响应与日志 → 恢复）。
+**下一轮打算：** 网关挂了现在只有 `server.log` 里一行 `总管运行失败`，面板上看不出来——
+调度器的固定工作流照跑，人根本不知道模型那一侧已经断了。下轮把总管的连续失败做成可见的：
+写 `planner.failed` 事件（每轮一条、连续失败计数）、`/api/admin/overview` 多一个 `planner` 段，
+面板顶部横幅提示「总管连续 N 次失败，网关可能挂了」并给出 `curl /v1/models` 的自查命令。
+
+- 2026-12-03 11:37 网关故障切换写清楚：README 新增「换的是上游，不是模型」（白名单/预算/上限/速率四个维度逐条说明切换后不变，附两个常见误配：给备用上游另起名字、以为网关层 `max_budget` 能兜底）；`docs/GATEWAY.md` 加同名双上游小节与「把主上游指到死端口」的六步演练（含全部上游都打死时的反证）；`router_settings` 补 `cooldown_time: 30`；新增 `crates/server/tests/gateway_config.rs` 七项（含全仓字面密钥扫描）（72 项测试）
 
 - 2026-12-03 10:35 换行符断根：新增 `.gitattributes`（`* text=auto eol=lf`，png/exe/key 标 `binary`），本仓库 `core.autocrlf` 改 `false`，53 个受控文件重新检出后全部 LF；新增 `crates/server/tests/line_endings.rs` 两项守卫（属性文件本身 + 全仓扫 CRLF）（65 项测试）
 
