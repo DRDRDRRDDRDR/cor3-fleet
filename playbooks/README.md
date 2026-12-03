@@ -30,6 +30,20 @@
 
 某个名字对不上，改对应 JSON 里的 `fn` 即可，不用改代码。函数名不存在时，`helper_call` 会在页面里报错，任务按 `unknown` 结束，不会被当成成功。
 
+## 改完怎么确认没写坏
+
+```bash
+cor3-node --check node.json     # 不开浏览器，只把 playbookDir 里的脚本过一遍
+cargo test playbooks            # 仓库里这两条：脚本库解析 + 目录扫描
+```
+
+`--check` 会打「脚本目录 N 个脚本通过」；有问题的逐条点名，例如
+`[fail] 脚本 danger.json  第 0 步：终端命令被禁止：restore`。节点执行器跑脚本前用的是同一个校验函数，
+所以自检绿了、跑起来也不会因为脚本本身被拦。
+
+文件名必须落在 `playbookDir` 里、扩展名必须是 `.json`——执行器拼的是 `<名字>.json`，
+放成 `.yaml` 只会被服务器列进名字清单、节点读不到（`--check` 会对这种文件报 `[warn]`）。
+
 ## 写脚本的规矩
 
 1. 只允许动作表里的动作（见 `schemas/action.schema.json`）。

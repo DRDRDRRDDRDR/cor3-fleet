@@ -84,6 +84,14 @@ cp configs/node.example.json node.json
 ./target/release/cor3-node --check node.json
 ```
 
+自检除了配置、密钥、目录、端口、令牌，还会把 `playbookDir` 里的脚本按动作表逐个过一遍。
+少拷了 `playbooks/`、脚本名对不上、脚本里混进 `restore`，都会在这里就标 `[fail]`：
+
+```
+[ok]   脚本目录                         6 个脚本通过
+[fail] 脚本 danger.json                第 0 步：终端命令被禁止：restore
+```
+
 全部 `[ok]` 后正式启动：
 
 ```bash

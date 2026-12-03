@@ -80,13 +80,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use cor3_common::Action;
+    use cor3_common::GuardPolicy;
     use std::path::Path;
 
-    /// 脚本库里的每个脚本都必须能被解析成动作序列，且不能含清档命令。
+    /// 脚本库里的每个脚本都必须能被解析成动作序列，且不能踩动作红线。
+    ///
+    /// 校验用的是 `cor3_common::validate_playbook`——和 `cor3-node --check` 同一个函数，
+    /// 服务器这边红了就等于新机器上自检也会红。
     #[test]
     fn playbooks_parse_and_are_safe() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let policy = GuardPolicy::default();
         let mut checked = 0;
         for entry in std::fs::read_dir(&dir).expect("playbooks 目录不存在") {
             let p = entry.unwrap().path();
@@ -94,18 +98,8 @@ mod tests {
                 continue;
             }
             let raw = std::fs::read_to_string(&p).unwrap();
-            let actions: Vec<Action> = serde_json::from_str(&raw)
-                .unwrap_or_else(|e| panic!("{} 解析失败：{e}", p.display()));
-            assert!(!actions.is_empty(), "{} 是空脚本", p.display());
-            for a in &actions {
-                if let Action::TerminalCmd { cmd } = a {
-                    assert!(
-                        !cmd.trim().eq_ignore_ascii_case("restore"),
-                        "{} 里出现了 restore",
-                        p.display()
-                    );
-                }
-            }
+            cor3_common::validate_playbook(&raw, &policy)
+                .unwrap_or_else(|e| panic!("{} 不合规：{e}", p.display()));
             checked += 1;
         }
         assert!(checked >= 5, "至少应当有 5 个脚本，实际 {checked}");

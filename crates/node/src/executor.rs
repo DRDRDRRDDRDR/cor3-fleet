@@ -583,7 +583,9 @@ impl Executor {
                 let path = self.playbook_dir.join(format!("{name}.json"));
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
-                let steps: Vec<Action> = serde_json::from_str(&raw)?;
+                // 和 --check 同一套规则：动作红线、空脚本、脚本套脚本，在执行第一步之前就拒
+                let steps = cor3_common::validate_playbook(&raw, &cor3_common::GuardPolicy::default())
+                    .map_err(|e| anyhow!("脚本 {name} 不合规：{e}"))?;
                 // 先占一个位置，边跑边填：中途出错时这条统计也不丢，
                 // 回执里能看出卡在哪个脚本、已经跑了几步。
                 let slot = books.len();

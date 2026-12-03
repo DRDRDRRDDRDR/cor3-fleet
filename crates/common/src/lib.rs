@@ -565,6 +565,27 @@ pub fn approx_tokens(text: &str) -> usize {
     cjk + other / 4 + 1
 }
 
+/// 单个动作是否踩到策略红线（G1 终端黑名单、应用白名单、扩展工作流封闭清单、等待上限）。
+///
+/// 任务与脚本共用这一份：以前只有任务校验，脚本里的 `restore` 要靠节点执行到那一步才被
+/// 护栏拦下——部署时少拷一个文件之类的错，能一路跑到任务跑起来才发现。
+pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String> {
+    match action {
+        Action::TerminalCmd { cmd } if policy.denied_terminal(cmd).is_some() => {
+            return Err(format!("终端命令被禁止：{cmd}"));
+        }
+        Action::AppOpen { app } | Action::AppClose { app } if !policy.app_allowed(app) => {
+            return Err(format!("应用不在允许列表：{app}"));
+        }
+        Action::ExtTrigger { kind } if !Action::EXT_TRIGGERS.contains(&kind.as_str()) => {
+            return Err(format!("未知的扩展工作流：{kind}"));
+        }
+        Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// 校验任务的动作与账号模式是否合法。服务器入队前和节点执行前都会调用。
 pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) -> Result<(), String> {
     if task.actions.is_empty() {
@@ -578,24 +599,49 @@ pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) ->
         ));
     }
     for a in &task.actions {
-        match a {
-            Action::TerminalCmd { cmd } if policy.denied_terminal(cmd).is_some() => {
-                return Err(format!("终端命令被禁止：{cmd}"));
-            }
-            Action::AppOpen { app } | Action::AppClose { app } if !policy.app_allowed(app) => {
-                return Err(format!("应用不在允许列表：{app}"));
-            }
-            Action::ExtTrigger { kind } if !Action::EXT_TRIGGERS.contains(&kind.as_str()) => {
-                return Err(format!("未知的扩展工作流：{kind}"));
-            }
-            Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
-            _ => {}
-        }
+        check_action(a, policy)?;
         if account_frozen && !a.is_observation() {
             return Err(format!("账号已冻结，不允许动作 {}", a.name()));
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 脚本
+// ---------------------------------------------------------------------------
+
+/// 解析一份脚本正文（`playbooks/<名字>.json` 的全部内容），顺便按动作表校验。
+///
+/// 纯字符串处理：目录怎么遍历、报错怎么打由调用方决定，服务器测试与节点自检因此共用同一套规则。
+///
+/// 拒绝的四种情况，都是「不拦就会跑起来才发现」的：
+/// - 解析失败 / 空脚本 —— 部署时少拷、拷坏，只会在跑任务时变成「脚本一步都没跑」；
+/// - 踩到动作红线（`restore`、不在白名单的应用、未知扩展工作流、等待超 60 秒）；
+/// - 脚本里再套脚本：执行器没有递归深度上限，脚本 A 调 A 会一直转，只能等任务超时回收；
+/// - 步骤多到离谱（> 60）：护栏按任务算的上限是 60 个动作，脚本展开后直接超标。
+pub fn validate_playbook(raw: &str, policy: &GuardPolicy) -> Result<Vec<Action>, String> {
+    let steps: Vec<Action> =
+        serde_json::from_str(raw).map_err(|e| format!("解析失败：{e}"))?;
+    if steps.is_empty() {
+        return Err("脚本里一步都没有".into());
+    }
+    if steps.len() > policy.max_actions_per_task as usize {
+        return Err(format!(
+            "{} 步，超过单任务动作上限 {}",
+            steps.len(),
+            policy.max_actions_per_task
+        ));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        if let Action::Playbook { name: inner, .. } = step {
+            return Err(format!(
+                "第 {i} 步又调用脚本 {inner}：脚本不许套脚本（执行器没有递归上限）"
+            ));
+        }
+        check_action(step, policy).map_err(|e| format!("第 {i} 步：{e}"))?;
+    }
+    Ok(steps)
 }
 
 #[cfg(test)]
@@ -738,5 +784,66 @@ mod tests {
             text: "价格 ${100".into(),
         };
         assert_eq!(fill_args(&b, &Value::Null).unwrap(), Some(b));
+    }
+
+    // --- 脚本校验 ---------------------------------------------------------
+
+    fn policy() -> GuardPolicy {
+        GuardPolicy::default()
+    }
+
+    #[test]
+    fn playbook_accepts_real_shaped_script() {
+        let raw = r#"[
+            {"do":"observe_status"},
+            {"do":"ext_trigger","kind":"refresh_markets"},
+            {"do":"wait","ms":20000},
+            {"do":"helper_call","fn":"__cor3AutoJobTake","args":["${jobId}"]}
+        ]"#;
+        let steps = validate_playbook(raw, &policy()).expect("合法脚本不该被拒");
+        assert_eq!(steps.len(), 4);
+        // 解析出来的就是执行器要跑的东西，参数占位原样留着等调用方填
+        match &steps[3] {
+            Action::HelperCall { args, .. } => assert_eq!(args, &serde_json::json!(["${jobId}"])),
+            other => panic!("动作变了：{other:?}"),
+        }
+    }
+
+    /// 脚本里写 `restore` 必须在部署/自检时就报出来，而不是等节点跑到那一步。
+    #[test]
+    fn playbook_rejects_red_line_actions() {
+        let cases = [
+            (r#"[{"do":"terminal_cmd","cmd":"restore"}]"#, "终端命令被禁止"),
+            (r#"[{"do":"app_open","app":"客服中心"}]"#, "应用不在允许列表"),
+            (r#"[{"do":"ext_trigger","kind":"auto_everything"}]"#, "未知的扩展工作流"),
+            (r#"[{"do":"wait","ms":90000}]"#, "等待时间超过"),
+        ];
+        for (raw, want) in cases {
+            let err = validate_playbook(raw, &policy()).unwrap_err();
+            assert!(err.contains(want), "{raw} 的错误信息不对：{err}");
+        }
+    }
+
+    #[test]
+    fn playbook_rejects_empty_broken_and_nested() {
+        assert!(validate_playbook("[]", &policy()).unwrap_err().contains("一步都没有"));
+        assert!(validate_playbook("不是 JSON", &policy())
+            .unwrap_err()
+            .contains("解析失败"));
+        // 名字写错也会落到「解析失败」，这是封闭动作表的正常代价
+        assert!(validate_playbook(r#"[{"do":"click_stuff"}]"#, &policy()).is_err());
+
+        let nested = r#"[{"do":"playbook","name":"daily-ops"}]"#;
+        let err = validate_playbook(nested, &policy()).unwrap_err();
+        assert!(err.contains("脚本不许套脚本"), "实际：{err}");
+    }
+
+    /// 超长脚本也拒：护栏按任务算的上限是 60 个动作，脚本展开后不能偷偷超标。
+    #[test]
+    fn playbook_rejects_too_many_steps() {
+        let one = r#"{"do":"observe_status"}"#;
+        let raw = format!("[{}]", vec![one; 61].join(","));
+        let err = validate_playbook(&raw, &policy()).unwrap_err();
+        assert!(err.contains("超过单任务动作上限"), "实际：{err}");
     }
 }

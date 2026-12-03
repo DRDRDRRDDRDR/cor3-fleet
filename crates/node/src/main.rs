@@ -7,6 +7,7 @@ mod cdp;
 mod executor;
 mod guard;
 mod link;
+mod playbooks;
 mod spool;
 
 use std::path::Path;
@@ -240,6 +241,25 @@ fn self_check(fc: &FileConfig, executor: &Executor) -> Result<()> {
     let evidence_ok = std::fs::create_dir_all(&fc.evidence_dir).is_ok();
     line("证据目录可写", evidence_ok, fc.evidence_dir.clone());
     ok &= evidence_ok;
+
+    // 脚本目录：少拷 playbooks/ 或名字对不上，只会在跑任务时静默「跳过 N 步」，
+    // 所以自检就按动作表把每个脚本过一遍，坏的逐个点名。
+    let books = playbooks::scan(
+        std::path::Path::new(&fc.playbook_dir),
+        &cor3_common::GuardPolicy::default(),
+    );
+    line(
+        "脚本目录",
+        books.ok(),
+        format!("{} 个脚本通过{}", books.names.len(), books.detail()),
+    );
+    ok &= books.ok();
+    for (file, why) in &books.broken {
+        line(&format!("脚本 {file}"), false, why.clone());
+    }
+    for file in &books.ignored {
+        println!("[warn] 脚本 {file} 节点读不了（执行器只认 .json，服务器却会把它算进名字清单）");
+    }
 
     let health = tcp_reachable(&fc.server);
     line("服务器端口可达", health, fc.server.clone());
