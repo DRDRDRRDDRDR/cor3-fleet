@@ -333,3 +333,63 @@ fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> R
         anyhow::bail!("自检未通过，先修上面标 [fail] 的项");
     }
 }
+
+#[cfg(test)]
+mod example_config {
+    use super::*;
+
+    fn example() -> &'static str {
+        include_str!("../../../configs/node.example.json")
+    }
+
+    /// 仓库里的示例配置必须能被当前版本解析。
+    /// 加了一个必填字段却忘了改示例，新人 `cp` 之后第一句就是「配置文件格式不对」，
+    /// 而他手上没有任何办法看出是示例过期而不是自己填错。
+    #[test]
+    fn example_config_still_parses() {
+        let fc: FileConfig = serde_json::from_str(example()).expect("示例配置解析失败");
+
+        assert_eq!(fc.node_id, "node-a");
+        assert!(fc.server.starts_with("http://"), "示例服务器地址要是 http 开头");
+        assert_eq!(fc.accounts.len(), 3, "示例应当演示「一台机器多个账号」");
+        assert_eq!(
+            fc.accounts.iter().map(|a| a.alias.as_str()).collect::<Vec<_>>(),
+            ["seq1", "seq2", "seq3"]
+        );
+        assert!(fc.accounts.iter().all(|a| !a.env_id.is_empty()));
+        assert!(!fc.bitbrowser_key_file.is_empty());
+        assert!(!fc.extension_dir.is_empty());
+    }
+
+    /// 红线：示例配置不许默认允许打开环境。
+    /// `cp` 一份示例就等于拿到一份「绝不擅自开环境」的配置，这是刻意的默认值。
+    #[test]
+    fn example_config_never_allows_opening_environments() {
+        let fc: FileConfig = serde_json::from_str(example()).expect("示例配置解析失败");
+        assert!(!fc.allow_open, "示例配置不许默认 allowOpen: true");
+        assert!(
+            !example().contains("allowOpen"),
+            "示例里干脆别写 allowOpen——免得有人复制时顺手改成 true 就提交了"
+        );
+    }
+
+    /// 缺字段按默认值补齐：老配置不该因为加了新字段就起不来
+    /// （和状态文件那条同一个道理，只是这里没有「读不出来」这回事）。
+    #[test]
+    fn minimal_config_falls_back_to_defaults() {
+        let fc: FileConfig = serde_json::from_str(
+            r#"{"nodeId":"n1","server":"http://127.0.0.1:8421","bitbrowserKeyFile":"./b.key"}"#,
+        )
+        .expect("最小配置应当能解析");
+
+        assert_eq!(fc.token_file, "./node-token.txt");
+        assert_eq!(fc.bitbrowser_url, "http://127.0.0.1:54345");
+        assert_eq!(fc.playbook_dir, "./playbooks");
+        assert_eq!(fc.spool_dir, "./spool");
+        assert_eq!(fc.evidence_dir, "./evidence");
+        assert_eq!(fc.log_dir, None);
+        assert!(!fc.allow_open);
+        assert!(fc.accounts.is_empty());
+    }
+}
+

@@ -44,6 +44,7 @@ docs/        交接文档：复盘与游戏知识
 | 状态文件损坏 | 完成：每次读得动就留一份 `<原名>.prev.json`（可回退）；读不出来时把原件挪成 `<原名>.bad-<时间>`、打 error 日志、落 `state.recovered` 事件（带错误原文、备份路径、可回退的那份与其时间），再以空状态启动；字段不全（老版本写的）按默认值补齐，不算损坏 |
 | 日志落文件 | 完成：stdout 之外再写 `logs/server-YYYYMMDD.log`（节点是 `node-YYYYMMDD.log`），每天一个、跨天自动换、留 7 天；`COR3_LOG_DIR=off` 可关；写不进去只影响文件那一份、不拦启动；`--check` 报「日志目录可写」 |
 | 面板看日志 | 完成：`GET /api/admin/log`（管理员令牌）返回当天 `server-YYYYMMDD.log` 末 N 行，面板底部可折叠；文件名由服务器拼、`date` 只认 8 位数字，路径穿越没有入口；大文件只读末尾 256 KiB；`COR3_LOG_DIR=off` 时明说「只能看 stdout」；另有 `GET /api/admin/logs` 列出 `logs/` 里现成有哪几天（日期+大小、倒序、不读内容），面板日期改成下拉、今天有就默认今天否则选有日志的最新一天，可勾「只看 WARN/ERROR」（前端过滤，不重新请求） |
+| 部署演练 | 完成：README 按「网关 → 服务器 → 节点」排好顺序并给三段各自的「起完必须看到」；三个密钥（master_key / 管理员令牌 / 注册码）的参数对照表写在同一处，附「串了的表现」；`docs/DEPLOY.md` 补服务器 17 个环境变量的默认值与说明、21 项核对清单、Windows 生成令牌写法；演练默认 `COR3_SCHEDULER=off`（否则账号一上线就派卖货） |
 
 ## 测试
 
@@ -51,7 +52,7 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-126 项：动作与消息 6、脚本参数 4、脚本校验 5、护栏 10、节点执行器 5、脚本目录扫描 4、回执暂存 1、存储 34、总管解析 4、脚本库 3、调度器 5、面板 5、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、端到端 2。
+135 项：动作与消息 6、脚本参数 4、脚本校验 5、护栏 10、节点执行器 5、脚本目录扫描 4、回执暂存 1、节点配置示例 3、存储 34、总管解析 4、脚本库 3、调度器 5、面板 5、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、部署演练 6、端到端 2。
 
 `cargo test` 现在零告警。清理时顺手关掉了两条「看着像留着、其实是后门」的死代码：
 `BitBrowser::close`（唯一能关掉指纹浏览器环境的入口，没人调用，留着就等哪天有人顺手用）与
@@ -104,6 +105,19 @@ README 与 `docs/GATEWAY.md` 必须写清预算口径，另有一项扫全仓文
 
 `playbooks_parse_and_are_safe` 会把 `playbooks/*.json` 全部按动作表解析一遍，脚本写错动作名或塞进 `restore` 都过不了测试。
 它调的是 `cor3_common::validate_playbook`——和 `cor3-node --check` 同一个函数，所以「测试绿了」等于「新机器自检也会绿」。
+
+其中 `deploy_drill` 六项守「文档别自己走丢」：文档里出现的每个 `COR3_*` 都必须真的有人读
+（代码里的 `env_or` / `env::var`，或网关的 `.env.example`），反过来代码读的每个也必须写进
+`docs/DEPLOY.md`——这条一加就抓到 `COR3_SCHEDULER_INTERVAL_SECS` 一直没进文档；
+另外守三段顺序（网关 → 服务器 → 节点）、参数对照表的三列、以及**演练期间必须关调度器**
+（少这一句，新人第一遍演练就在六个真号上跑了卖货与收远征）。扫描器自带一条反证，
+确保它不是永远返回空。这些只读文件，不起服务器、不碰浏览器。
+
+其中 `example_config_*` 三项守 `configs/node.example.json`：它必须能被当前版本解析
+（加了必填字段却忘了改示例，新人 `cp` 之后第一句就是「配置文件格式不对」）、
+**不许默认 `allowOpen`**（`cp` 一份示例就该是一份「不擅自开环境」的配置）、
+缺字段按默认值补齐（老配置不该因为加了新字段就起不来）。
+
 
 其中 `playbook_*` 四项守着脚本校验的边界：合法脚本照解析、参数占位原样留着等调用方填；
 `restore` / 不在白名单的应用 / 未知扩展工作流 / 等待超 60 秒逐条拒绝；
@@ -160,7 +174,7 @@ cargo build --release
 # target/release/cor3-node(.exe)
 ```
 
-部署演练见 `docs/DEPLOY.md`（网关、服务器、节点三段，含验证命令）。
+部署演练见上文「部署演练：从零到六个号」，细节与 21 项核对清单在 `docs/DEPLOY.md`（网关、服务器、节点三段，含验证命令）。
 
 ## 面板
 
@@ -443,9 +457,58 @@ LiteLLM 的 router 把它当成同一个模型的两个 deployment：平时按 `
    - 代码里没有任何 `Page.navigate` / `Page.reload`；CDP 只 attach 到已存在的页面 target，不新建标签
 2. **一个环境里有多个标签时，优先 `os.cor3.gg` 游戏页。** 指纹浏览器的控制台标签和 `cor3.gg` 启动页都在同一个调试端口上，选错就会截到白屏。
 
-## 运行
+## 部署演练：从零到六个号
 
-### 1. 服务器
+三段有先后：**网关 → 服务器 → 节点**。顺序反了不是起不来，而是「起来了但一直重试」，
+日志里全是连接失败，看着像代码坏了（`docs/DEPLOY.md` 第 7 节按现象反查）。
+
+| 顺序 | 起什么 | 在哪 | 起完必须看到 | 它给下一段什么 |
+|---|---|---|---|---|
+| 1 | 网关（LiteLLM） | 服务器 | `curl /v1/models` 只回一个模型名 | master_key 给服务器 |
+| 2 | 服务器 | 同上一台 | `/healthz` 回 `ok`，面板能开 | 注册码给节点，管理员令牌给人 |
+| 3 | 节点 | 每台跑指纹浏览器的机器 | `--check` 全 `[ok]`，面板「节点」在线 | 账号行自动出现 |
+
+演练全程只发**只读动作**（`observe_status` / `observe_shot`）：不点任何按钮、不接单、不卖东西，
+在真号上走一遍也不会改动游戏里的任何东西。但这要靠下面那条 `COR3_SCHEDULER=off`——
+调度器不等演练结束，账号一上线它就按表派活（先派的是 6 小时一次的 `valuable-seller` 与 2 小时一次
+的 `collect-all`，实测注册后几秒内就进了队列）。**全绿之后再打开它**，否则「演练」两个字是假的。
+
+### 参数只在这几处传
+
+三个「密钥」长得很像，用途完全不同，串了就是「明明填了却一直 401 / 一直注册失败」：
+
+| 参数 | 谁生成 | 写在哪 | 谁用 |
+|---|---|---|---|
+| 上游地址与密钥 | 模型供应商 | `gateway/.env` 的 `COR3_UPSTREAM_*` | 网关（`config.yaml` 里 `os.environ/...` 引用） |
+| 网关 master_key | 自己定 | `gateway/.env` 的 `COR3_GATEWAY_MASTER_KEY` | 网关鉴权；**同一个值**还要填进服务器的 `COR3_GATEWAY_TOKEN` |
+| 管理员令牌 | 自己生成，≥ 8 位 | 服务器的 `COR3_ADMIN_TOKEN` | 面板登录、所有 `/api/admin/*` 的 curl |
+| 注册码 | 自己生成 | 服务器的 `COR3_REGISTER_CODE` + 节点的 `registerCode` | 节点首次启动换节点令牌 |
+| 指纹浏览器 API Key | 指纹浏览器里复制 | 一个单行文件，路径填节点的 `bitbrowserKeyFile` | 节点连本机浏览器 |
+
+- master_key 是**网关 ↔ 服务器**之间的，管理员令牌是**人 ↔ 服务器**之间的，
+  注册码是**节点 ↔ 服务器**之间的；
+- 注册码只在首次注册用一次，之后靠 `tokenFile` 里的令牌；
+- 换掉注册码不会踢掉已注册的节点（令牌还在），但新节点注册会失败。
+
+### 1. 网关
+
+```bash
+cd gateway
+cp .env.example .env        # 编辑：COR3_UPSTREAM_BASE / COR3_UPSTREAM_KEY / COR3_GATEWAY_MASTER_KEY
+docker compose up -d
+```
+
+起完必须看到这一条——只回白名单里的模型名，说明鉴权与 `model_list` 都通了：
+
+```bash
+curl -s http://127.0.0.1:4000/v1/models \
+  -H "Authorization: Bearer $COR3_GATEWAY_MASTER_KEY"
+```
+
+反过来，**不带** `Authorization` 应当被拒（401）。两条都验过，才能确定「通」是因为 key 对，
+而不是因为这个端口谁都能进。
+
+### 2. 服务器
 
 ```bash
 export COR3_LISTEN=0.0.0.0:8421
@@ -456,26 +519,49 @@ export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
 export COR3_GATEWAY_TOKEN=<与 LiteLLM 的 master_key 相同>
 export COR3_MODEL=deepseek-v4-1-flash
 export COR3_LOG_DIR=./logs
+export COR3_SCHEDULER=off          # 演练期间关掉；链路验完再改成 on 重启
 export COR3_PLANNER=on
 export COR3_PLANNER_INTERVAL_SECS=600
 ./cor3-server
 ```
 
-浏览器打开 `http://<服务器>:8421/`，填入管理员令牌，就是只读面板。
+**`COR3_SCHEDULER=off` 不是可选项。** 调度器不看「演练」两个字：账号一上线它就按表派活，
+第一批里就有卖值钱物品与收远征。关掉它，只留总管（总管没账号数据时也派不出东西），
+这样第 5 节那条手动只读任务就是你唯一发出去的动作。等 `docs/DEPLOY.md` 第 8 节的核对清单全过，再改成 `on`。
 
-网关先起来：见 `gateway/README.md`，`docker compose up -d`，配置全在 `gateway/config.yaml`。
-
-### 2. 节点
+生成两个串（本机没有 `openssl` 时用后两种）：
 
 ```bash
+openssl rand -hex 16                                   # Linux / macOS / Git Bash
+python -c "import secrets;print(secrets.token_hex(16))" # 有 Python 就行
+# PowerShell：$b=New-Object byte[] 16;[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b);-join($b|%{$_.ToString('x2')})
+```
+
+起完必须看到这两条：
+
+```bash
+curl -s http://127.0.0.1:8421/healthz        # 输出 ok
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  http://127.0.0.1:8421/api/admin/overview   # 200；去掉令牌应当 401
+```
+
+浏览器打开 `http://<服务器>:8421/`，填管理员令牌，就是只读面板。令牌短于 8 位时服务器照常启动，
+只在日志里 warn 一句「管理接口将无法通过鉴权」——所以**别靠启动成功判断令牌对不对**，用上面那条 200。
+
+### 3. 节点
+
+```bash
+cp configs/node.example.json node.json
+./cor3-node --check node.json     # 先自检，不开浏览器
 ./cor3-node node.json
 ```
 
-`node.json` 见 `configs/node.example.json`。第一次启动会用注册码换节点令牌，写进 `tokenFile`。
+`node.json` 的字段含义见 `docs/DEPLOY.md` 第 3 节。第一次启动会用注册码换节点令牌，写进 `tokenFile`。
 
 节点只做出站连接，不需要公网 IP，不需要开放端口。
 
-### 3. 账号会自动出现
+### 4. 账号会自动出现
 
 节点第一次注册时会把本机的「账号别名 → 环境 ID」一起报上去，服务器自动建账号行，默认 `automation`，不需要手工登记。
 
@@ -488,7 +574,7 @@ curl -X POST http://<服务器>:8421/api/admin/accounts \
   -d '{"alias":"seq1","nodeId":"node-a","envId":"<环境ID>","mode":"automation","frozen":false}'
 ```
 
-### 4. 手动下发一个任务（调试用）
+### 5. 手动下发一个任务（调试用）
 
 ```bash
 curl -X POST http://<服务器>:8421/api/admin/tasks \
@@ -497,11 +583,29 @@ curl -X POST http://<服务器>:8421/api/admin/tasks \
   -d '{"id":"t1","requestKey":"seq1/manual/1","account":"seq1","kind":"observe","actions":[{"do":"observe_status"}]}'
 ```
 
-### 5. 触发一次总管
+### 6. 触发一次总管
 
 ```bash
 curl -X POST http://<服务器>:8421/api/planner/run -H "Authorization: Bearer $COR3_ADMIN_TOKEN"
 ```
+
+### 7. 三个「照做也起不来」的坑
+
+按顺序起完了却还是不通，先看这三条——都不是配置写错，而是漏了一步：
+
+1. **`--check` 之前没放指纹浏览器 key 文件。** 节点启动时先读 `bitbrowserKeyFile`，读不到就直接
+   `读不到指纹浏览器密钥 <路径>` 退出，**自检的 `[fail]` 一行都还没打**。这不是配置错，是缺文件：
+   把 key 写进那个文件（单行、别带引号）再跑 `--check`。
+2. **`playbooks/` 没跟着节点拷。** 服务器那份只用来把名字列给总管看，节点跑的是本机那份。
+   少了不会报错，只会在回执里显示「跳过 N 步」，看着像参数没给对。两边对一下数：
+   `ls playbooks/*.json | wc -l`，应当等于 `--check` 报的「N 个脚本通过」。
+3. **把 master_key 填进了 `COR3_ADMIN_TOKEN`。** 两者都是「一长串」，混了之后网关照样通，
+   但面板和 `curl /api/admin/*` 一律 401，且日志里没有任何错误——它只是不认识这个令牌。
+   判据：`/healthz` 不校验令牌（永远 `ok`），`/api/admin/overview` 才验；后者 401 就是令牌本身错了。
+
+节点连上之后一直刷「环境不可用」「扩展开关维持失败 403」也不算启动失败：前者是那个环境没在
+指纹浏览器里打开（程序故意不代开），后者是 key 不是 Local API Token。两种都在
+`docs/DEPLOY.md` 第 3 节末尾与第 7 节的排查表里写了怎么处理。
 
 ## 护栏
 
@@ -536,10 +640,25 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 收快递式地长了一条接口链路，但**部署演练还没照着做过一遍**——`docs/DEPLOY.md` 里
-网关/服务器/节点三段是分头写的，缺一个「从零到六个号上线」的连贯走查（含每段做完怎么验证、
-哪一步最容易错）。下轮补一个「新人照做能起来」的演练清单，并把三段之间要传的参数
-（注册码、管理员令牌、网关 master_key）明确成一张对照表，免得对不上。
+**下一轮打算：** 回执里的 `skippedSteps` 与 `playbooks[].skipped` 现在只有单条任务看得见，
+而它不是「少跑了一步」这么轻——跳过就是参数没对上（`${单号}` 没填），跑完看着成功、实际什么也没做。
+下轮把它聚合进 `/api/admin/overview`：每条脚本跑了多少次、跳过多少步、最近哪几个任务在跳，
+面板的脚本表按「跳过比例」排序。这样「总管派了但没真跑」不用翻任务详情，一眼就有。
+
+- 2026-12-04 07:40 部署演练：README 的「运行」改成按顺序走的「部署演练：从零到六个号」——
+  网关 → 服务器 → 节点，每段末尾一条「起完必须看到」（网关要验「不带 key 401」，
+  服务器要验「`/healthz` 是 ok 但 `/api/admin/overview` 去掉令牌 401」），
+  另加三个密钥（master_key / 管理员令牌 / 注册码「谁生成 → 写在哪 → 谁用 → 串了的表现」）的对照表
+  与三条「照做也起不来」的坑。
+  **冒烟才发现的一件真事**：`COR3_SCHEDULER` 默认 `on`，账号一注册调度器 30 秒内就派活
+  （先派 6 小时的卖值钱物品与 2 小时的收远征）——所谓「只读演练」在自己搭的环境里根本不成立，
+  于是演练默认改成 `COR3_SCHEDULER=off`，核对清单第 21 项才是「打开调度器」。
+  `docs/DEPLOY.md` 补服务器 17 个环境变量的默认值（顺手发现 `COR3_SCHEDULER_INTERVAL_SECS`
+  从来没进过文档）、Windows 生成令牌写法、节点自检的真实输出（含「环境不可用」「扩展开关 403」
+  这两种一看就像崩了的 WARN 怎么处理）、21 项核对清单。
+  新增 `deploy_drill` 六项守卫：文档里的 `COR3_*` 必须真有人读、代码读的必须进文档、三段顺序、
+  参数表三列、演练必须关调度器；`example_config_*` 三项守示例配置可解析且不默认 `allowOpen`。
+  （135 项测试，零 warning）
 
 - 2026-12-04 06:20 日志清单与下拉：新增 `GET /api/admin/logs`（管理员令牌）列出 `logs/` 里现成的
   `server-YYYYMMDD.log`——倒序、只给日期与字节数、**不读内容**，`node-*.log` / `*.txt` / 子目录一个不算；

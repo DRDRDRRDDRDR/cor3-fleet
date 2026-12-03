@@ -2,6 +2,9 @@
 
 照着做一遍，三台东西就能连起来：网关、服务器、节点。全部命令都在仓库根目录执行。
 
+**顺序不能换：网关 → 服务器 → 节点。** 反了也能「启动成功」，但会一直重试，日志里全是连接失败。
+每一段末尾都有一条「起完必须看到」，看不到就别进入下一段——后一段的失败十有八九是前一段没通。
+
 ## 0. 准备
 
 | 东西 | 在哪 | 说明 |
@@ -18,6 +21,37 @@ cargo build --release
 # 产物：target/release/cor3-server、target/release/cor3-node
 ```
 
+### 0.1 参数在三段之间怎么传
+
+三个「密钥」都是长串，用途完全不同，串了的表现是「明明填了却一直 401 / 一直注册失败」：
+
+| 参数 | 谁生成 | 写在哪 | 谁用 | 串了的表现 |
+|---|---|---|---|---|
+| `COR3_UPSTREAM_BASE` / `COR3_UPSTREAM_KEY` | 模型供应商 | `gateway/.env` | 网关 | `/v1/models` 通，但一调就 401/502 |
+| `COR3_GATEWAY_MASTER_KEY` | 自己定 | `gateway/.env`；**同一个值**另填服务器的 `COR3_GATEWAY_TOKEN` | 网关鉴权、总管调网关 | 面板正常，总管一直 `planner.failed` |
+| `COR3_ADMIN_TOKEN` | 自己生成，≥ 8 位 | 服务器环境变量 | 面板登录、`/api/admin/*` | `/healthz` 仍 `ok`，`/api/admin/overview` 401 |
+| `COR3_REGISTER_CODE` | 自己生成 | 服务器环境变量 + 节点 `registerCode` | 节点首次注册 | 节点日志「注册失败」并 5 秒重试 |
+| 指纹浏览器 API Key | 指纹浏览器里复制 | 一个单行文件，路径填 `bitbrowserKeyFile` | 节点连本机浏览器 | 节点启动前就退，自检一行都不打 |
+
+记忆法：master_key 是**网关 ↔ 服务器**之间，管理员令牌是**人 ↔ 服务器**之间，
+注册码是**节点 ↔ 服务器**之间。
+
+生成令牌（`openssl` 在纯 Windows 上没有）：
+
+```bash
+openssl rand -hex 16                                    # Linux / macOS / Git Bash
+python -c "import secrets;print(secrets.token_hex(16))"  # 有 Python 即可
+```
+
+```powershell
+# PowerShell：32 位十六进制
+$b = New-Object byte[] 16
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+-join ($b | ForEach-Object { $_.ToString('x2') })
+```
+
+生成完立刻记在同一个地方（下一步、节点注册和面板登录都会用到），别指望回头再找。
+
 ## 1. 起网关
 
 ```bash
@@ -27,14 +61,19 @@ cp .env.example .env
 docker compose up -d
 ```
 
-验证：
+验证（两条都要过）：
 
 ```bash
 curl -s http://127.0.0.1:4000/v1/models \
   -H "Authorization: Bearer $COR3_GATEWAY_MASTER_KEY"
+# 只应看到 deepseek-v4-1-flash 与 glm-5-3
+
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4000/v1/models
+# 应当 401：说明鉴权真的开着，上面那条通是因为 key 对，不是因为谁都能进
 ```
 
-应当只看到 `deepseek-v4-1-flash` 与 `glm-5-3`。想换模型只改 `config.yaml` 的 `model_list`，服务器不用动。
+起不来先看 `docker logs cor3-gateway --tail 50`：`.env` 缺变量时它是启动即退，
+不留「端口没开」以外的线索。想换模型只改 `config.yaml` 的 `model_list`，服务器不用动。
 
 ## 2. 起服务器程序
 
@@ -49,18 +88,52 @@ export COR3_LOG_DIR=./logs            # 日志落文件；`off` 则只写 stdout
 export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
 export COR3_GATEWAY_TOKEN=$COR3_GATEWAY_MASTER_KEY   # 与网关 master_key 相同
 export COR3_MODEL=deepseek-v4-1-flash
+export COR3_SCHEDULER=off             # 演练期间必关，见下
 export COR3_PLANNER=on
 export COR3_PLANNER_INTERVAL_SECS=600
 ./target/release/cor3-server
 ```
 
+**第一次上线一定先关调度器。** 它不看「演练」两个字：节点一注册、账号一出现，
+调度器下一轮（默认 30 秒）就按表派活——最先派的是 6 小时一次的卖值钱物品与 2 小时一次的收远征。
+演练期间只想要一条手动只读任务，所以用 `COR3_SCHEDULER=off` 起；
+核对清单全过之后再改成 `on`（或去掉这一行）重启。
+
+全部变量（`COR3_` 开头的都是这台程序的，节点只认 `COR3_LOG_DIR`；「默认」一列是代码里的缺省值）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `COR3_LISTEN` | `127.0.0.1:8421` | 监听地址。要让别的机器上的节点连进来，必须改 `0.0.0.0:8421` |
+| `COR3_STATE` | `./cor3-state.json` | 状态文件。同目录会自动出现 `.prev.json`（退路）与 `.bad-*`（坏文件证据） |
+| `COR3_ADMIN_TOKEN` | 空 | 管理接口与面板的令牌。**短于 8 位只 warn 不拦启动**，所以别用能否启动判断它对不对 |
+| `COR3_REGISTER_CODE` | 空 | 节点注册码。为空时任何节点都注册不上 |
+| `COR3_MODEL` | `deepseek-v4-1-flash` | 总管用的模型名，必须是网关 `model_list` 里的名字 |
+| `COR3_GATEWAY_URL` | `http://127.0.0.1:4000/v1` | 网关地址，以 `/v1` 结尾 |
+| `COR3_GATEWAY_TOKEN` | 空 | 网关 master_key。为空则不带鉴权头发请求，网关会 401 |
+| `COR3_PLAYBOOKS` | `./playbooks` | 脚本库。只用来把名字列给总管看，节点跑的是本机那份 |
+| `COR3_EVIDENCE_DIR` | `./evidence` | 截图落盘目录，面板点开看大图走 `/api/evidence` |
+| `COR3_LOG_DIR` | `./logs` | 日志目录；`off`/`none`/`0`/`false` 关掉落文件（只写 stdout），空串当没设 |
+| `COR3_PLANNER` | `on` | `off` 关掉总管（调度器照常跑，只是不再有模型派的新任务） |
+| `COR3_PLANNER_INTERVAL_SECS` | `600` | 总管多久跑一轮 |
+| `COR3_PLANNER_DAILY_LIMIT` | `48` | 每天最多调几次模型。**这是真正管钱的闸**，网关的 `max_budget` 需要 PostgreSQL 才生效 |
+| `COR3_SCHEDULER` | `on` | `off` 关掉固定工作流的调度器 |
+| `COR3_SCHEDULER_INTERVAL_SECS` | `30` | 调度器扫描间隔。改它不会改各工作流的触发间隔（那在 `scheduler.rs` 的 `default_jobs()`） |
+| `COR3_KEEP_DAYS` | `14` | 任务与账本保留天数（今日账本一条不删） |
+| `COR3_KEEP_TASKS` | `3000` | 已结束任务最多留多少条，超了从最旧的补删 |
+
 验证：
 
 ```bash
-curl -s http://127.0.0.1:8421/healthz          # 应当输出 ok
+curl -s http://127.0.0.1:8421/healthz        # 输出 ok（这条不验令牌）
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" \
+  http://127.0.0.1:8421/api/admin/overview   # 200；去掉令牌应当 401
 ```
 
 浏览器打开 `http://<服务器>:8421/`，填管理员令牌，就是面板。
+
+再确认一眼网关这条腿：面板头部「总管」标签显示正常（不是连续失败），
+或 `curl -X POST .../api/planner/run` 之后 `events` 里出现 `planner.run` 且 `rejected` 为空。
 
 ## 3. 起节点（每台机器一次）
 
@@ -74,16 +147,45 @@ cp configs/node.example.json node.json
 |---|---|
 | `nodeId` | 本机名字，例如 `node-a` |
 | `server` | 服务器地址，同机时用 `http://127.0.0.1:8421` |
-| `registerCode` | 第 2 步生成的注册码 |
-| `bitbrowserKeyFile` | 存指纹浏览器 API Key 的文件路径（文件里只放那一串 key） |
+| `registerCode` | 第 2 段生成的注册码 |
+| `bitbrowserKeyFile` | 存**比特浏览器设置里的 Local API Token** 的文件路径（文件里只放那一串，单行） |
 | `extensionDir` | cor3-helper 扩展目录的绝对路径 |
 | `accounts` | 本机负责的账号与环境 ID，例如 `[{"alias":"seq1","envId":"..."}]` |
+
+**先把 key 文件放好再自检**：节点启动时读配置之后、进自检之前就去读 `bitbrowserKeyFile`，
+文件不在会直接 `读不到指纹浏览器密钥 <路径>` 退出，`[fail]` 一行都打不出来——
+看着像配置错，其实只是缺文件。
+
+```bash
+echo '<那一串 key>' > ./bitbrowser.key     # 单行、不带引号、不带空格
+```
 
 先自检，不碰浏览器：
 
 ```bash
 ./target/release/cor3-node --check node.json
 ```
+
+起完必须看到（这是真实输出，未注册的新机器令牌那行是 `[info]`，不算失败）：
+
+```
+[ok]   配置文件                         3 个账号
+[ok]   节点编号                         node-a
+[ok]   服务器地址                       http://127.0.0.1:8421
+[ok]   指纹浏览器密钥                   ./bitbrowser.key
+[ok]   回执目录可写                     ./spool
+[ok]   待补发回执                       0 条（>0 且不下降说明服务器没回 ack）
+[ok]   证据目录可写                     ./evidence
+[ok]   日志目录可写                     ./logs（每天一个文件，留 7 天）
+[ok]   脚本目录                         6 个脚本通过
+[ok]   服务器端口可达                   http://127.0.0.1:8421
+[info] 节点令牌                         ./node-token.txt（首次启动时换取）
+
+自检通过。
+```
+
+「待补发回执」一项永远是 `[ok]`，它是计数器不是检查项：数字一直涨说明回执传不上去，
+断线补发卡住了；数字慢慢降到 0 才算正常。
 
 自检除了配置、密钥、目录、端口、令牌，还会把 `playbookDir` 里的脚本按动作表逐个过一遍。
 少拷了 `playbooks/`、脚本名对不上、脚本里混进 `restore`，都会在这里就标 `[fail]`：
@@ -110,7 +212,29 @@ ls playbooks/*.json | wc -l          # Linux / macOS
 ./target/release/cor3-node node.json
 ```
 
-注册成功后令牌写进 `tokenFile`，下次启动直接复用。
+起完必须看到日志里这两行（`logs/node-YYYYMMDD.log` 与 stdout 同一份）：
+
+```
+注册成功，令牌已保存
+已连接服务器 node=node-a server=http://127.0.0.1:8421
+```
+
+注册成功后令牌写进 `tokenFile`，下次启动直接复用。换注册码不会踢掉已注册的节点，
+但新节点会注册不上——「一台能连、新加一台连不上」时先对这两个码。
+
+**连上之后的两种 WARN 不是失败**，但都要处理，否则任务发下去也跑不了：
+
+```
+WARN 环境不可用 account=seq1 env=e1 error=环境 e1 当前没有打开。程序不会自行打开…
+WARN 扩展开关维持失败 account=seq1 error=指纹浏览器返回 403 Forbidden：header.x-api-key 验证失败…
+```
+
+- 第一条 = 那个环境在指纹浏览器里**没打开**。程序故意不代开（重开会重载页面、可能丢授权），
+  人先在指纹浏览器里把它启动起来，保留游戏页，下一轮心跳自己就恢复；
+- 第二条 = `bitbrowserKeyFile` 里那串不是比特浏览器的 **Local API Token**（或者软件里没开启 Local API），
+  跟「环境没开」是两回事，key 不对时即使环境开着也照样 403。
+
+这两条都是每分钟重复一次的心跳日志，不是崩溃；节点进程会一直挂着等环境就绪。
 
 装成 Windows 服务（管理员 PowerShell）：
 
@@ -229,3 +353,44 @@ cp /data/cor3-state.prev.json /data/cor3-state.json
 | 任务 `unknown` | 执行到一半出错，**不会自动重试**，需要人看截图后手动处理 |
 | 扩展开关不生效 | 节点日志里「扩展开关已维持」是否出现；`alarms` 是否为 0 |
 | 总管不派任务 | `events` 里 `planner.run` 的 `rejected` 字段写了原因 |
+| `/api/admin/*` 一律 401 但 `/healthz` 是 `ok` | 令牌本身错了（很可能是 master_key 填进了 `COR3_ADMIN_TOKEN`） |
+| 节点日志「注册失败」每 5 秒一行 | 注册码与服务端不一致，或 `COR3_LISTEN` 还是默认的 `127.0.0.1`（别的机器连不进来） |
+| 节点日志「环境不可用」 | 那个环境没在指纹浏览器里打开；程序不代开，人去开 |
+| 节点日志「扩展开关维持失败 403」 | `bitbrowserKeyFile` 不是 Local API Token，或软件里没开 Local API |
+
+## 8. 全程核对清单
+
+从空机器到六个号上线，按这个顺序打勾；哪一项打不上勾，就是那一项还没做完，
+不要跳到下一项去猜（猜出来的现象往往指向错误的方向）。
+
+| # | 做什么 | 打勾的标准 |
+|---|---|---|
+| 1 | `cargo build --release` | `target/release/` 下有 `cor3-server` 与 `cor3-node` |
+| 2 | 网关 `.env` 三件套填好 | `COR3_UPSTREAM_BASE` / `COR3_UPSTREAM_KEY` / `COR3_GATEWAY_MASTER_KEY` 都不是示例值 |
+| 3 | `docker compose up -d` | `docker ps` 里 `cor3-gateway` 是 `Up` |
+| 4 | `/v1/models` 带 key | 只回 `deepseek-v4-1-flash` 与 `glm-5-3` |
+| 5 | `/v1/models` 不带 key | 401 |
+| 6 | 生成管理员令牌与注册码 | 两个串都记下来了（≥ 8 位） |
+| 7 | 服务器变量填好（含 `COR3_SCHEDULER=off`）并启动 | 进程不退出 |
+| 8 | `/healthz` | `ok` |
+| 9 | `/api/admin/overview` 带令牌 | 200；去掉令牌 401 |
+| 10 | 面板能登录 | 三张表都在（账号/工作流/任务与事件） |
+| 11 | 手动 `POST /api/planner/run` | `events` 有 `planner.run`，`rejected` 为空 |
+| 12 | 节点 key 文件就位 | `--check` 的「指纹浏览器密钥」是 `[ok]` |
+| 13 | `playbooks/` 拷到节点 | 两边 `ls playbooks/*.json \| wc -l` 相同，且等于自检报的数 |
+| 14 | `cor3-node --check` | 全 `[ok]`，末行「自检通过。」 |
+| 15 | 启动节点 | 日志出现「注册成功，令牌已保存」「已连接服务器」 |
+| 16 | 面板「节点」 | 本机在线 |
+| 17 | 面板「账号」 | 上报的账号自动出现，模式 `automation` |
+| 18 | 发一个只读任务（第 4 节） | 任务变 `done`，账号余额有数，`data/evidence/<日期>/` 出现截图 |
+| 19 | 护栏反证（第 4 节） | 带 `restore` 的任务在 API 层被拒，节点收不到 |
+| 20 | 六个号都上报 | 账号表六行都在线，没有 `blocked`/`disabled` |
+| 21 | 打开调度器（去掉 `COR3_SCHEDULER=off` 重启） | 下一轮出现 `valuable-seller` / `collect-all` 等任务；同一账号同时只有一个在跑 |
+
+第 18、19 两项就是「链路真的通了」的证据：一个证明**动作能落到浏览器上并带回结果**，
+一个证明**红线在服务器这一层就拦住了**。两者都过，才谈得上交给调度器自己跑。
+
+第 20、21 项之前调度器一直是关的——这是有意的：六行账号一出现，调度器 30 秒内就会派活，
+先派的是卖货与收远征。演练阶段手上只有只读任务，才不会出现「我只是想验一下链路，
+结果它自己把东西卖了」。
+
