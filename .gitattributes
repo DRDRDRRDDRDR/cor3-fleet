@@ -1,0 +1,27 @@
+# 换行符统一：仓库里存 LF，检出到工作区也是 LF。
+# 以前这里是 `core.autocrlf=true`，同一份改动在不同机器上按 CRLF 落库，
+# 于是远端反复出现「同内容两条历史」，每次都要靠 -X ours 合一次。
+# 这一行是那件事的根因修复：属性优先级高于 core.autocrlf，谁检出都是 LF。
+* text=auto eol=lf
+
+# 脚本也走 LF：PowerShell 与 cmd 都能吃 LF，不用为了 Windows 单独留 CRLF。
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.cmd text eol=lf
+*.bat text eol=lf
+
+# 二进制：一律不做换行转换，也不要尝试合并。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.gz binary
+*.7z binary
+*.pdf binary
+*.key binary
+*.p12 binary
