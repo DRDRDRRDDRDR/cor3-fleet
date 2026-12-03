@@ -13,6 +13,17 @@ fn env_or(key: &str, default: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 任何 panic 都留痕。之前用 abort，进程直接消失，日志里一个字都没有。
+    std::panic::set_hook(Box::new(|info| {
+        let line = format!("{} {info}\n", chrono::Utc::now());
+        eprint!("PANIC {line}");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("data/panic.log")
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    }));
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -68,7 +79,16 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 match cor3_server::planner::run_once(&st2).await {
                     Ok(v) => tracing::info!(result = %v, "总管运行结束"),
-                    Err(e) => tracing::warn!(error = %e, "总管运行失败"),
+                    Err(e) => {
+                        // 连败次数与面板横幅同一口径，日志里也带上，免得两头对不上
+                        let h = st2.store.planner_health();
+                        tracing::warn!(
+                            error = %e,
+                            streak = h.consecutive_failures,
+                            alert = h.alert(),
+                            "总管运行失败"
+                        );
+                    }
                 }
             }
         });

@@ -24,6 +24,9 @@ align-items:center;gap:12px}
 #banner button{background:var(--bad);border-color:var(--bad);color:#0d1117;font-weight:600}
 #notice{display:none;padding:9px 18px;background:#3a2c0c;color:#f0d68a;border-bottom:1px solid #d2992255;font-size:12px}
 #notice b{color:#ffd76e}
+#planner{display:none;padding:9px 18px;background:#3b1d10;color:#f2b58c;border-bottom:1px solid #db6d2855;font-size:12px}
+#planner b{color:#ffc48a}
+#planner code{font-family:ui-monospace,Consolas,monospace;background:#0007;padding:1px 5px;border-radius:4px;color:#ffd7b0}
 main{padding:16px 18px;display:grid;gap:16px;max-width:1400px}
 section{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel)}
 h2{font-size:12px;margin:0;padding:9px 14px;background:#1a2029;color:var(--dim);font-weight:600;
@@ -46,6 +49,7 @@ tr:hover td{background:#1a2029}
 <header>
   <h1>COR3 舰队</h1>
   <span id="p_pause" class="pill">—</span>
+  <span id="p_planner" class="pill">总管 —</span>
   <span id="p_nodes" class="pill">节点 —</span>
   <input id="token" type="password" placeholder="管理员令牌" size="22">
   <button onclick="saveToken()">保存</button>
@@ -55,6 +59,7 @@ tr:hover td{background:#1a2029}
 </header>
 <div id="banner"><span id="bannerText"></span><span class="spacer"></span>
   <button onclick="resume()">填写理由并恢复</button></div>
+<div id="planner"></div>
 <div id="notice"></div>
 <main>
   <section><h2>概览</h2><div class="sum" id="sum"></div></section>
@@ -91,6 +96,34 @@ async function load(){
     ? ('全局暂停' + (crit ? '：' + crit.details.rule + ' — ' + crit.details.detail : '')) : '';
   $('p_pause').className = 'pill ' + (data.paused ? 'off' : 'on');
   $('p_pause').textContent = data.paused ? '已暂停' : '运行中';
+
+  // 总管：模型那一侧断了的时候调度器的固定工作流照跑，面板上一切「正常」——
+  // 所以连败要单独说出来，并给一条能当场验证网关的命令。
+  const pl = data.planner || {};
+  const budget = pl.budget || {};
+  const streak = pl.consecutiveFailures || 0;
+  if (pl.alert) {
+    $('p_planner').className = 'pill off';
+    $('p_planner').textContent = '总管 ' + streak + ' 次失败';
+    $('planner').innerHTML = '<b>总管连续 ' + streak + ' 次失败</b>（最近 ' + ago(pl.lastErrorAt) +
+      '）：' + esc(pl.lastError || '没有留下错误信息') +
+      ' —— 网关可能挂了；固定工作流还在跑，但不会有新任务。自查：' +
+      '<code>curl -s -H "Authorization: Bearer $COR3_GATEWAY_TOKEN" http://127.0.0.1:4000/v1/models</code>' +
+      (budget.exhausted ? ' · 今日额度已用完（' + (budget.used||0) + '/' + (budget.limit||0) + '），明天才恢复' : '');
+    $('planner').style.display = 'block';
+  } else {
+    $('planner').style.display = 'none';
+    if (budget.exhausted) {
+      $('p_planner').className = 'pill';
+      $('p_planner').textContent = '总管 额度用完 ' + (budget.used||0) + '/' + (budget.limit||0);
+    } else if (streak > 0) {
+      $('p_planner').className = 'pill';
+      $('p_planner').textContent = '总管 上次失败 ' + ago(pl.lastErrorAt);
+    } else {
+      $('p_planner').className = 'pill on';
+      $('p_planner').textContent = '总管 正常';
+    }
+  }
 
   // 空转告警：调度器已经停发这些工作流，这里说清是哪条、哪个号、连续几次。
   const stalled = data.stalled || [];
@@ -213,6 +246,21 @@ mod tests {
     #[test]
     fn page_shows_stall_notice() {
         for needle in ["id=\"notice\"", "data.stalled", "空转告警", "已停发"] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+    }
+
+    /// 总管断了的时候调度器照跑，面板一切「正常」——所以这条横幅必须存在。
+    #[test]
+    fn page_shows_planner_failure_banner() {
+        for needle in [
+            "id=\"planner\"",
+            "data.planner",
+            "consecutiveFailures",
+            "总管连续",
+            "/v1/models",
+            "$COR3_GATEWAY_TOKEN",
+        ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
     }

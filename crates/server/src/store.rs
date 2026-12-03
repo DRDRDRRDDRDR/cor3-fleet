@@ -19,6 +19,17 @@ use serde_json::{json, Value};
 /// 事件表上限。超了从最旧的整段丢掉，序号继续涨。
 const EVENT_KEEP: usize = 500;
 
+/// 总管连续失败到这个次数就够上横幅了。
+///
+/// 一次失败可能只是上游超时——网关自己会换个 deployment 重试一次，
+/// 连续两轮（默认间隔 10 分钟）还是失败，就不是抖动，是模型那一侧真断了。
+pub const PLANNER_ALERT_STREAK: i64 = 2;
+
+/// 连败头三次每轮记一条事件，之后每 6 次一条（约一小时一条）。
+/// 否则连续挂三天就是 400 多条 `planner.failed`，把护栏事件挤出 500 条的事件表。
+const PLANNER_EVENT_VERBOSE: i64 = 3;
+const PLANNER_EVENT_EVERY: i64 = 6;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeRow {
@@ -143,6 +154,45 @@ impl PruneReport {
     }
 }
 
+/// 总管健康度：面板横幅与 `/api/admin/overview` 的 `planner` 段都用它。
+///
+/// 只描述「模型那一侧是否正常」，不影响调度器——固定工作流照跑。
+#[derive(Debug, Clone, Default)]
+pub struct PlannerHealth {
+    pub consecutive_failures: i64,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+    pub last_ok_at: Option<i64>,
+    pub budget_day: String,
+    pub budget_used: u32,
+    pub budget_limit: u32,
+    pub budget_exhausted: bool,
+}
+
+impl PlannerHealth {
+    /// 该不该挂横幅。一次失败不算：网关自己会换上游重试，抖动不该叫人。
+    pub fn alert(&self) -> bool {
+        self.consecutive_failures >= PLANNER_ALERT_STREAK
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.consecutive_failures == 0,
+            "alert": self.alert(),
+            "consecutiveFailures": self.consecutive_failures,
+            "lastError": self.last_error,
+            "lastErrorAt": self.last_error_at,
+            "lastOkAt": self.last_ok_at,
+            "budget": {
+                "day": self.budget_day,
+                "used": self.budget_used,
+                "limit": self.budget_limit,
+                "exhausted": self.budget_exhausted,
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRow {
@@ -193,6 +243,15 @@ pub struct Db {
     pub planner_calls: u32,
     #[serde(default = "default_planner_limit")]
     pub planner_daily_limit: u32,
+    /// 总管连续失败次数。成功一次清零；只用来给人看，不参与任何调度决策。
+    #[serde(default)]
+    pub planner_fail_streak: i64,
+    #[serde(default)]
+    pub planner_last_error: Option<String>,
+    #[serde(default)]
+    pub planner_last_error_at: Option<i64>,
+    #[serde(default)]
+    pub planner_last_ok_at: Option<i64>,
 }
 
 fn default_planner_limit() -> u32 {
@@ -209,12 +268,18 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let db = if path.exists() {
+        let mut db = if path.exists() {
             let raw = fs::read_to_string(&path)?;
             serde_json::from_str::<Db>(&raw).unwrap_or_default()
         } else {
             Db::default()
         };
+        // `Db::default()` 走的是 derive，拿不到 serde 的 `default = "..."`，
+        // 新装的第一份状态里这个字段是 0，算额度时被 `max(1)` 变成「每天只调一次总管」。
+        // 老状态文件里也可能是 0，这里一并修好。
+        if db.planner_daily_limit == 0 {
+            db.planner_daily_limit = default_planner_limit();
+        }
         let pending = Arc::new(Mutex::new(None::<Vec<u8>>));
         {
             let slot = pending.clone();
@@ -250,7 +315,7 @@ impl Store {
     /// 六个节点的心跳一重叠，整个服务器就卡死。
     pub fn with<R>(&self, f: impl FnOnce(&mut Db) -> R) -> R {
         let (r, json) = {
-            let mut db = self.inner.lock().unwrap();
+            let mut db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let r = f(&mut db);
             let json = serde_json::to_vec(&*db).ok();
             (r, json)
@@ -359,6 +424,8 @@ impl Store {
     }
 
     pub fn note_planner_call(&self) {
+        // 先走一遍跨天检查：不然零点后第一次调用会把昨天的计数带到今天
+        let _ = self.planner_budget();
         self.with(|db| {
             db.planner_calls = db.planner_calls.saturating_add(1);
         });
@@ -368,6 +435,52 @@ impl Store {
         self.with(|db| {
             db.planner_daily_limit = limit.max(1);
         });
+    }
+
+    /// 总管这一轮失败了：累加连续失败、记下原因，按节流规则落一条 `planner.failed`。
+    ///
+    /// 返回累计的连续失败次数。这不是护栏事件，不暂停任何东西——
+    /// 调度器的固定工作流照跑，只是让人知道模型那一侧已经断了。
+    pub fn note_planner_failure(&self, now: i64, error: &str) -> i64 {
+        self.with(|db| {
+            db.planner_fail_streak = db.planner_fail_streak.saturating_add(1);
+            db.planner_last_error = Some(error.chars().take(300).collect());
+            db.planner_last_error_at = Some(now);
+            let streak = db.planner_fail_streak;
+            if streak <= PLANNER_EVENT_VERBOSE || streak % PLANNER_EVENT_EVERY == 0 {
+                let detail = json!({
+                    "streak": streak,
+                    "error": db.planner_last_error,
+                    "throttled": streak > PLANNER_EVENT_VERBOSE,
+                });
+                self.push_event_at(db, now, "planner", "planner.failed", None, None, detail);
+            }
+            streak
+        })
+    }
+
+    /// 总管成功跑完一轮：连败清零，记下最后一次成功的时间。
+    /// 上一次的失败原因留着——「上次报什么错」比「现在正常」更有用。
+    pub fn note_planner_success(&self, now: i64) {
+        self.with(|db| {
+            db.planner_fail_streak = 0;
+            db.planner_last_ok_at = Some(now);
+        });
+    }
+
+    /// 总管的健康度：连败次数、最近一次错误、今天还剩多少额度。
+    pub fn planner_health(&self) -> PlannerHealth {
+        let (day, used, limit) = self.planner_budget();
+        self.with(|db| PlannerHealth {
+            consecutive_failures: db.planner_fail_streak,
+            last_error: db.planner_last_error.clone(),
+            last_error_at: db.planner_last_error_at,
+            last_ok_at: db.planner_last_ok_at,
+            budget_day: day,
+            budget_used: used,
+            budget_limit: limit,
+            budget_exhausted: used >= limit,
+        })
     }
 
     /// 回收卡住的任务：节点重启或断线后，running 任务没人回执，
@@ -1021,12 +1134,34 @@ impl Store {
                 "seq": e.seq, "at": e.at, "source": e.source, "kind": e.kind,
                 "taskId": e.task_id, "account": e.account_alias, "details": e.details,
             })).collect();
+            // 总管健康度。这里不能调 planner_health()：那会再拿一次锁。
+            // 跨天顺手清零，免得凌晨面板还显示昨天的调用次数。
+            let today_key = chrono::Local::now().format("%Y-%m-%d").to_string();
+            if db.planner_day != today_key {
+                db.planner_day = today_key;
+                db.planner_calls = 0;
+            }
+            let planner = json!({
+                "ok": db.planner_fail_streak == 0,
+                "alert": db.planner_fail_streak >= PLANNER_ALERT_STREAK,
+                "consecutiveFailures": db.planner_fail_streak,
+                "lastError": db.planner_last_error,
+                "lastErrorAt": db.planner_last_error_at,
+                "lastOkAt": db.planner_last_ok_at,
+                "budget": {
+                    "day": db.planner_day,
+                    "used": db.planner_calls,
+                    "limit": db.planner_daily_limit.max(1),
+                    "exhausted": db.planner_calls >= db.planner_daily_limit.max(1),
+                },
+            });
             json!({
                 "paused": db.paused,
                 "policyVersion": db.policy.version,
                 "nodes": nodes,
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
+                "planner": planner,
                 "stalled": stalled_locked(db, STALL_STREAK)
                     .iter()
                     .map(Stalled::to_json)
@@ -1839,6 +1974,117 @@ mod tests {
         assert!(
             s.report_stall_once("seq1", "monitor", 3, now + 90_000),
             "第二天可以再报"
+        );
+    }
+
+    // ---- 总管健康度 ----
+
+    /// 新装的第一份状态必须拿到默认额度（48），不能是 0。
+    ///
+    /// `Db::default()` 是 derive 出来的，绕过了 serde 的 `default = "default_planner_limit"`，
+    /// 于是 0 被 `max(1)` 变成「每天只调一次」——总管看起来在工作，其实开盘一次就停了。
+    #[test]
+    fn fresh_store_gets_the_default_planner_budget() {
+        let s = tmp_store("planner-budget-fresh");
+        let (_, used, limit) = s.planner_budget();
+        assert_eq!(used, 0);
+        assert_eq!(limit, 48, "新装的状态文件也要有完整额度");
+
+        // 老状态文件里写着 0 的，打开时就地修好
+        let p = std::env::temp_dir().join("cor3-test-planner-budget-zero.json");
+        std::fs::write(&p, r#"{"plannerDailyLimit":0,"paused":false}"#).unwrap();
+        let s2 = Store::open(&p).unwrap();
+        assert_eq!(s2.planner_budget().2, 48, "0 是历史遗留，不是「一天一次」");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn planner_failed_events(s: &Store) -> Vec<Value> {
+        s.with(|db| {
+            db.events
+                .iter()
+                .filter(|e| e.kind == "planner.failed")
+                .map(|e| e.details.clone())
+                .collect()
+        })
+    }
+
+    /// 一次失败算抖动（网关会换上游重试），连着两轮才挂横幅。
+    #[test]
+    fn planner_alert_needs_two_failures_in_a_row() {
+        let s = tmp_store("planner-streak");
+        let now = 1_700_000_000;
+        assert_eq!(s.note_planner_failure(now, "connect refused"), 1);
+        assert!(!s.planner_health().alert(), "一次失败先当抖动，别叫人起床");
+
+        assert_eq!(s.note_planner_failure(now + 600, "connect refused"), 2);
+        let h = s.planner_health();
+        assert!(h.alert(), "连着两轮还失败，网关大概真挂了");
+        assert_eq!(h.consecutive_failures, 2);
+        assert_eq!(h.last_error.as_deref(), Some("connect refused"));
+        assert_eq!(h.last_error_at, Some(now + 600));
+    }
+
+    #[test]
+    fn planner_success_resets_streak_but_keeps_last_error() {
+        let s = tmp_store("planner-reset");
+        s.note_planner_failure(1_000, "timeout");
+        s.note_planner_failure(1_600, "timeout");
+        s.note_planner_success(2_200);
+
+        let h = s.planner_health();
+        assert_eq!(h.consecutive_failures, 0, "成功一次就清零");
+        assert!(!h.alert());
+        assert_eq!(h.last_ok_at, Some(2_200));
+        assert_eq!(
+            h.last_error.as_deref(),
+            Some("timeout"),
+            "上次报什么错要留着，比「现在正常」有用"
+        );
+    }
+
+    /// 连败三天不能把 500 条的事件表刷满，否则护栏事件会被挤出去。
+    #[test]
+    fn planner_failure_events_are_throttled_after_three() {
+        let s = tmp_store("planner-throttle");
+        for i in 0..9 {
+            s.note_planner_failure(1_000 + i * 600, "gateway down");
+        }
+        let details = planner_failed_events(&s);
+        let streaks: Vec<i64> = details
+            .iter()
+            .map(|d| d["streak"].as_i64().unwrap())
+            .collect();
+        assert_eq!(streaks, vec![1, 2, 3, 6], "头三次每轮一条，之后每小时一条");
+        assert_eq!(details.last().unwrap()["throttled"], true);
+        assert_eq!(
+            s.planner_health().consecutive_failures,
+            9,
+            "事件少了，计数不能丢"
+        );
+    }
+
+    #[test]
+    fn overview_reports_planner_health_and_budget() {
+        let s = tmp_store("planner-overview");
+        s.set_planner_limit(2);
+        s.note_planner_call();
+        s.note_planner_failure(1_000, "502 bad gateway");
+
+        let ov = s.overview();
+        assert_eq!(ov["planner"]["consecutiveFailures"], 1);
+        assert_eq!(ov["planner"]["alert"], false);
+        assert_eq!(ov["planner"]["lastError"], "502 bad gateway");
+        assert_eq!(ov["planner"]["budget"]["used"], 1);
+        assert_eq!(ov["planner"]["budget"]["limit"], 2);
+        assert_eq!(ov["planner"]["budget"]["exhausted"], false);
+
+        s.note_planner_call();
+        s.note_planner_failure(1_600, "502 bad gateway");
+        let ov = s.overview();
+        assert_eq!(ov["planner"]["alert"], true);
+        assert_eq!(
+            ov["planner"]["budget"]["exhausted"], true,
+            "额度用完了也要看得见，别让人以为总管在跑"
         );
     }
 }

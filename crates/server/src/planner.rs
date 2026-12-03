@@ -72,6 +72,28 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
         }));
     }
 
+    // 跳过（暂停 / 额度用完）不是失败，不能把连败计数搅乱：
+    // 只在这条 `attempt` 真的调了模型、又真的失败时才记账。
+    match attempt(st).await {
+        Ok(out) => {
+            st.store.note_planner_success(chrono::Utc::now().timestamp());
+            Ok(out)
+        }
+        Err(e) => {
+            // 用 `{:#}` 把上下文链带上：面板上看到的应该和 server.log 里一样，
+            // 「总管输出不是合法的 JSON：...」比一句 anyhow 的顶层错误有用得多。
+            let streak = st
+                .store
+                .note_planner_failure(chrono::Utc::now().timestamp(), &format!("{e:#}"));
+            if streak >= crate::store::PLANNER_ALERT_STREAK {
+                tracing::warn!(streak, "总管连续失败，网关可能已经断了");
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     let snapshot = st.store.snapshot_for_planner();
     let playbooks = st.playbook_names();
     let user = format!(

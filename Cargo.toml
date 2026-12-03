@@ -34,5 +34,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 opt-level = "s"
 lto = "thin"
 codegen-units = 16
-panic = "abort"
+# 用 unwind 而不是 abort：tokio 的每个连接是独立 task，
+# panic 只应结束那个 task，不该让整个服务器消失。
+panic = "unwind"
 strip = true
