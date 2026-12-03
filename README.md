@@ -404,6 +404,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `1397862`（总管连败可见）2026-12-03 13:07：还是 **401**，和 11:37 那次一模一样。
+  `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 回
+  `HTTP/1.1 401 Unauthorized`，随后 push 挂到超时（20 秒与 40 秒两次都在 401 之后就没了声音）。
+  `~/.git-credentials` 仍是 `Dec 3 00:45` 写入的 `x-access-token`，本机没有 `gh`，
+  匿名 `git ls-remote` 正常读。按规程未改 remote、未 force push、未动凭据文件。
+  **凭据没换之前不用再试**：401 是确定的，每次只会白等。本地比远端多 21 条。
+  换 PAT 或 `gh auth login` 之后 `git push origin main` 一次推上去即可，本地已合并好、无需 rebase。
+
 - `2809367`（网关故障切换写清楚）2026-12-03 11:37：又是 **401 Unauthorized**，不是链路问题。
   `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 直接回
   `HTTP/1.1 401 Unauthorized`（`www-authenticate: Basic realm="GitHub"`），
