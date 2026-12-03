@@ -435,6 +435,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `ade6a77`（`--check` 校验脚本目录）2026-12-03 15:35：3 次 `git push` 全是
+  `Recv failure: Connection was reset`，第三次 60 秒超时被杀；同一刻 `git ls-remote origin main`
+  也是同样的 reset——这次是**整条链路不通**，不是凭据（没有出现 401）。按规程未改 remote、未 force push。
+  本地比远端多 26 条，包含之前攒着的 24 条。网络恢复后 `git push origin main` 一次推上去即可，
+  本地与远端没有分叉（远端从未走到本地之外的提交），不需要 rebase。
+  若这次恢复后出现 **401**，那就是凭据又过期了（`~/.git-credentials` 里 github 那条仍是
+  `Dec 3 00:45` 的 `x-access-token`），需要换一个有效 PAT 或 `gh auth login`。
+
 - `6059e5c`（清零告警）2026-12-03 14:22：还是 **401**，第四次了，原因没变。
   `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 回
   `HTTP/1.1 401 Unauthorized`，随后 push 挂住（45 秒超时杀掉）；同一刻
