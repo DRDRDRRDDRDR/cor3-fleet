@@ -13,7 +13,7 @@
 //! 把整个进程拖垮（那时 stdout 还有一份）。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,6 +21,12 @@ use chrono::{Local, NaiveDate};
 
 /// 默认保留 7 天。
 pub const DEFAULT_KEEP_DAYS: usize = 7;
+
+/// 读尾巴时最多读这么多字节。
+///
+/// 一天跑满也就几 MB，但真出循环刷日志时可能是几百 MB——
+/// 面板上点一下「看日志」不该把内存和 CPU 一起拖下水，所以只读最后 256 KiB。
+pub const MAX_TAIL_BYTES: u64 = 256 * 1024;
 
 /// 写日志的落脚点。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +124,125 @@ pub fn probe_writable(dir: &Path) -> bool {
     ok
 }
 
+/// 一段日志尾巴。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tail {
+    /// 文件名（不含目录），面板上显示这个就够。
+    pub file: String,
+    pub lines: Vec<String>,
+    /// 前面还有内容没给：要么超过 `max_lines`，要么文件大到只读了尾段。
+    pub truncated: bool,
+}
+
+/// 读 `{dir}/{prefix}-YYYYMMDD.log` 的最后 `max_lines` 行。
+///
+/// **文件名由这里自己拼**，调用方只能给日期——这样「读哪一个文件」不是用户输入，
+/// 目录穿越从一开始就不存在（`../` 拼不进 `server-20261203.log` 这个名字里）。
+///
+/// 文件不存在返回 `NotFound`：今天的日志还没写过，或者 `COR3_LOG_DIR=off`。
+pub fn tail(dir: &Path, prefix: &str, date: NaiveDate, max_lines: usize) -> io::Result<Tail> {
+    let name = file_name(prefix, date);
+    let path = dir.join(&name);
+    let mut file = File::open(&path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let cut = len > MAX_TAIL_BYTES;
+    if cut {
+        file.seek(SeekFrom::Start(len - MAX_TAIL_BYTES))?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    // 日志是 UTF-8，但断电时最后一行可能只写了半个汉字——lossy 比报错有用
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if cut {
+        // 从中间切进去的第一个「行」是残的，扔掉
+        if let Some(pos) = text.find('\n') {
+            text.drain(..=pos);
+        } else {
+            text.clear();
+        }
+    }
+    // 过滤是这一轮才加到写入端的，7 天内的老文件里还留着颜色码；
+    // 读的时候也去一遍，免得看面板的人以为日志坏了。
+    let plain = AnsiFilter::default().feed(text.as_bytes());
+    let text = String::from_utf8_lossy(&plain).into_owned();
+    let all: Vec<&str> = text.lines().collect();
+    let over_lines = all.len() > max_lines;
+    let start = all.len().saturating_sub(max_lines);
+    Ok(Tail {
+        file: name,
+        lines: all[start..].iter().map(|s| s.to_string()).collect(),
+        truncated: cut || over_lines,
+    })
+}
+
 type Clock = Box<dyn Fn() -> NaiveDate + Send + Sync>;
+
+/// 只去掉 SGR 颜色转义（`ESC [ … 终止字节`）的过滤器。
+///
+/// stdout 是给人盯着的终端，颜色有用；文件是给 `tail` / `grep` / 面板看的，
+/// `\x1b[2m` 在那里只是噪音——面板上会显示成一串看着像日志坏了的字符。
+///
+/// 转义序列可能被拆在两次 `write` 里（一次事件一般一口气写完，但不保证），
+/// 所以状态跨写入保留。只认 `ESC [` 这一种：别的字节原样放行，
+/// 日志里真出现别的东西也不会被吞掉。
+#[derive(Default)]
+pub struct AnsiFilter {
+    state: AnsiState,
+    /// 已经咽下去、还没判定完的那几个字节（转义不像转义时要原样吐回来）
+    held: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum AnsiState {
+    #[default]
+    Text,
+    SawEsc,
+    InCsi,
+}
+
+impl AnsiFilter {
+    pub fn feed(&mut self, buf: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(buf.len());
+        for &b in buf {
+            match self.state {
+                AnsiState::Text => {
+                    if b == 0x1b {
+                        self.state = AnsiState::SawEsc;
+                        self.held.clear();
+                        self.held.push(b);
+                    } else {
+                        out.push(b);
+                    }
+                }
+                AnsiState::SawEsc => {
+                    self.held.push(b);
+                    if b == b'[' {
+                        self.state = AnsiState::InCsi;
+                    } else {
+                        // 不是 CSI：把 ESC 与这个字节原样还回去
+                        out.extend_from_slice(&self.held);
+                        self.held.clear();
+                        self.state = AnsiState::Text;
+                    }
+                }
+                AnsiState::InCsi => {
+                    self.held.push(b);
+                    if (0x40..=0x7e).contains(&b) {
+                        // 终止字节：整条丢掉（颜色、光标移动都在这一类里）
+                        self.held.clear();
+                        self.state = AnsiState::Text;
+                    } else if self.held.len() > 32 {
+                        // 长得不像转义了，别再咽下去，原样吐出来
+                        out.extend_from_slice(&self.held);
+                        self.held.clear();
+                        self.state = AnsiState::Text;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 /// 每天一个文件的 writer：stdout 照旧，同时写文件。
 ///
@@ -136,6 +260,8 @@ pub struct DailyLog {
 struct State {
     /// 当前打开的文件与它属于哪一天。日期一变就换文件。
     open: Option<(NaiveDate, File)>,
+    /// 文件那一份不带颜色：`ESC` 序列可能跨写入，状态得留着
+    ansi: AnsiFilter,
 }
 
 impl DailyLog {
@@ -171,6 +297,12 @@ impl DailyLog {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // stdout 那一份原样带颜色（终端看得舒服），文件这一份去掉：
+        // `tail` / `grep` / 面板都不需要 `\x1b[2m`，面板上那还会显示成乱码。
+        let plain = st.ansi.feed(buf);
+        if plain.is_empty() {
+            return;
+        }
         let rotated = match &st.open {
             Some((day, _)) => *day != today,
             None => true,
@@ -190,7 +322,7 @@ impl DailyLog {
             prune(&self.dir, &self.prefix, today, self.keep_days);
         }
         if let Some((_, file)) = st.open.as_mut() {
-            let _ = file.write_all(buf);
+            let _ = file.write_all(&plain);
             let _ = file.flush();
         }
     }
@@ -404,5 +536,146 @@ mod tests {
         log.write_to_file(b"no file for this\n");
         assert!(file.is_file());
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn tail_gives_the_last_lines_in_order() {
+        let dir = tmp("tail");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("server-20261203.log"),
+            b"one\ntwo\nthree\nfour\nfive\n",
+        )
+        .unwrap();
+        let t = tail(&dir, "server", day("2026-12-03"), 2).unwrap();
+        assert_eq!(t.file, "server-20261203.log");
+        assert_eq!(t.lines, vec!["four", "five"]);
+        assert!(t.truncated, "截掉前面的行要说出来");
+
+        // 要得比文件还多：全给，不标截断
+        let t = tail(&dir, "server", day("2026-12-03"), 50).unwrap();
+        assert_eq!(t.lines.len(), 5);
+        assert_eq!(t.lines[0], "one");
+        assert!(!t.truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_of_missing_file_is_not_found() {
+        let dir = tmp("tail-missing");
+        let err = tail(&dir, "server", day("2026-12-03"), 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// 文件很大时只读尾段，且**第一行必须是完整的一行**——
+    /// 从字节中间切进去会得到半个时间戳，看着像日志坏了。
+    #[test]
+    fn tail_of_a_huge_file_keeps_whole_lines() {
+        let dir = tmp("tail-huge");
+        fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        let mut n = 0;
+        while (body.len() as u64) < MAX_TAIL_BYTES * 2 {
+            body.push_str(&format!("{n:06} 报文 END\n"));
+            n += 1;
+        }
+        fs::write(dir.join("server-20261203.log"), &body).unwrap();
+        let t = tail(&dir, "server", day("2026-12-03"), 100_000).unwrap();
+        assert!(t.truncated, "大文件只读了尾段");
+        for line in &t.lines {
+            assert!(
+                line.len() == "000000 报文 END".len() && line.ends_with("END"),
+                "切出了半行：{line:?}"
+            );
+        }
+        assert_eq!(t.lines.last().unwrap(), format!("{:06} 报文 END", n - 1).as_str());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 「读哪一个文件」不是用户输入：名字由 `file_name` 拼，日期再怪也出不了目录。
+    #[test]
+    fn tail_cannot_leave_the_log_dir() {
+        let dir = tmp("tail-escape");
+        fs::create_dir_all(&dir).unwrap();
+        // 日期来自解析成功的 NaiveDate，构造不出 ../ 这种值；
+        // 这里直接确认拼出来的路径永远落在 dir 下。
+        for d in ["2026-12-03", "1999-01-01", "2999-12-31"] {
+            let p = dir.join(file_name("server", day(d)));
+            assert!(p.starts_with(&dir));
+            assert_eq!(p.parent().unwrap(), dir);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ansi_filter_drops_color_and_keeps_text() {
+        let mut f = AnsiFilter::default();
+        let out = f.feed("\x1b[2m2026-12-03T21:09:47Z\x1b[0m \x1b[32m INFO\x1b[0m 服务器已启动\n".as_bytes());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "2026-12-03T21:09:47Z  INFO 服务器已启动\n"
+        );
+    }
+
+    /// tracing 一次事件一般一口气写完，但不保证：序列被切开也得照样去掉，
+    /// 而且不许把第二段当正文留下（那会变成 `2m2026-…` 这种半截）。
+    #[test]
+    fn ansi_filter_survives_a_sequence_split_across_writes() {
+        let mut f = AnsiFilter::default();
+        let a = f.feed(b"pre\x1b[");
+        assert_eq!(String::from_utf8(a).unwrap(), "pre");
+        let b = f.feed(b"2m");
+        assert!(b.is_empty(), "还没到正文，不该吐任何字节");
+        let c = f.feed(b"post");
+        assert_eq!(String::from_utf8(c).unwrap(), "post");
+    }
+
+    /// 只去掉 CSI：别的字节（含中文、单独的 ESC、不是 `ESC [` 的转义）一个都不能吞。
+    #[test]
+    fn ansi_filter_leaves_everything_else_alone() {
+        let mut f = AnsiFilter::default();
+        // ESC 后面不是 `[`：原样还回来
+        let out = f.feed(b"a\x1bXb");
+        assert_eq!(out, b"a\x1bXb");
+        // 中文按字节走，不能被切坏
+        let mut f = AnsiFilter::default();
+        let out = f.feed("日志正常\n".as_bytes());
+        assert_eq!(String::from_utf8(out).unwrap(), "日志正常\n");
+        // 长得不像转义的长串不吞：到这里应当已经原样吐回来了
+        let mut f = AnsiFilter::default();
+        let long = b"\x1b[1234567890123456789012345678901234567890";
+        let out = f.feed(long);
+        assert!(!out.is_empty(), "超长的假转义要原样吐出来，不能凭空消失");
+    }
+
+    /// 端到端：真的走一遍 writer，文件里不许有 `\x1b`。
+    #[test]
+    fn file_copy_has_no_color_codes() {
+        let dir = tmp("ansi-file");
+        let log = DailyLog::new(&dir, "server").with_clock(|| day("2026-12-03"));
+        log.write_to_file(b"\x1b[2m2026-12-03T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \xe5\xa5\xbd\n");
+        let body = fs::read(dir.join("server-20261203.log")).unwrap();
+        assert!(
+            !body.contains(&0x1b),
+            "文件里不该有 ESC：{:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(String::from_utf8_lossy(&body), "2026-12-03T10:00:00Z  INFO 好\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 老文件（过滤上到写入端之前写的）里还有颜色码：读尾巴时也要去掉。
+    #[test]
+    fn tail_strips_color_from_old_files() {
+        let dir = tmp("tail-ansi");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("server-20261203.log"),
+            b"\x1b[2mone\x1b[0m\n\x1b[31mtwo\x1b[0m\n",
+        )
+        .unwrap();
+        let t = tail(&dir, "server", day("2026-12-03"), 10).unwrap();
+        assert_eq!(t.lines, vec!["one", "two"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

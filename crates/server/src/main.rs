@@ -33,7 +33,13 @@ async fn main() -> Result<()> {
     // 日志两处各一份：stdout（systemd / 服务包装器收）与
     // `{COR3_LOG_DIR}/server-YYYYMMDD.log`（默认 ./logs，每天一个，留 7 天）。
     // 以前只有 stdout，服务一装上就什么都没有了，事后只能靠人回忆。
-    match cor3_log::target(std::env::var("COR3_LOG_DIR").ok().as_deref(), "./logs") {
+    // 面板上的「看日志」要知道去哪个目录读；关掉落文件时是 None。
+    let log_target = cor3_log::target(std::env::var("COR3_LOG_DIR").ok().as_deref(), "./logs");
+    let log_dir = match &log_target {
+        LogTarget::Dir(d) => Some(d.clone()),
+        LogTarget::Off => None,
+    };
+    match log_target {
         LogTarget::Dir(dir) => {
             let log = DailyLog::new(&dir, "server");
             let path = log.path_for_today();
@@ -87,6 +93,7 @@ async fn main() -> Result<()> {
         planner_model.clone(),
         playbook_dir,
         evidence_dir,
+        log_dir,
     );
 
     if env_or("COR3_PLANNER", "on") == "on" {

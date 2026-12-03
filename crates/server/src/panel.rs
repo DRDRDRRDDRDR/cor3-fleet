@@ -45,6 +45,16 @@ tr:hover td{background:#1a2029}
 .sum b{display:block;font-size:18px;color:var(--text);font-weight:600}
 #lightbox{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;z-index:20}
 #lightbox img{max-width:92vw;max-height:92vh;border:1px solid #30363d}
+details summary{cursor:pointer;padding:9px 14px;background:#1a2029;color:var(--dim);font-weight:600;
+letter-spacing:.06em;text-transform:uppercase;font-size:12px;list-style:none}
+details summary::-webkit-details-marker{display:none}
+details summary::before{content:"▸ ";color:#8b949e}
+details[open] summary::before{content:"▾ "}
+.logbar{display:flex;gap:8px;align-items:center;padding:9px 14px;border-top:1px solid var(--line);flex-wrap:wrap}
+.logbar input{width:70px}
+#logbox{margin:0;padding:12px 14px;max-height:420px;overflow:auto;background:#0b0f14;border-top:1px solid var(--line);
+font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.45;color:#c8d2dc;white-space:pre-wrap;
+word-break:break-all}
 </style></head><body>
 <header>
   <h1>COR3 舰队</h1>
@@ -68,6 +78,20 @@ tr:hover td{background:#1a2029}
   <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
   <section><h2>任务</h2><table id="tasks"></table></section>
   <section><h2>事件与护栏</h2><table id="events"></table></section>
+  <section>
+    <details id="logsec">
+      <summary>服务器日志</summary>
+      <div class="logbar">
+        <span style="color:#8b949e">最后</span>
+        <input id="loglines" type="number" min="1" max="2000" value="200">
+        <span style="color:#8b949e">行</span>
+        <input id="logdate" placeholder="YYYYMMDD（留空=今天）" size="20">
+        <button class="mini" onclick="loadLog()">读取</button>
+        <span id="logmeta" class="mono" style="color:#8b949e"></span>
+      </div>
+      <pre id="logbox">展开这个块会读当天 server-YYYYMMDD.log 的末尾若干行（需要正确的管理员令牌）。</pre>
+    </details>
+  </section>
 </main>
 <div id="lightbox" onclick="this.style.display='none'"><img id="lightimg"></div>
 <script>
@@ -234,6 +258,32 @@ async function resume(){
     body: JSON.stringify({ op:'resume', reason }) });
   load();
 }
+
+// 看日志：出问题时人已经在面板上了，不该为了看一眼日志再去 ssh 上机器。
+// 只按「行数 + 日期」取，文件名由服务器拼，所以这里连路径都没有。
+async function loadLog(){
+  const want = Math.min(2000, Math.max(1, parseInt($('loglines').value, 10) || 200));
+  const day = ($('logdate').value || '').trim();
+  const url = '/api/admin/log?lines=' + want + (day ? '&date=' + encodeURIComponent(day) : '');
+  let r;
+  try { r = await fetch(url, { headers: { Authorization: 'Bearer ' + token() } }); }
+  catch(e){ $('logmeta').textContent = '网络错误'; return; }
+  if(!r.ok){
+    let msg = '读取失败 ' + r.status;
+    try { msg = (await r.json()).error || msg; } catch(e){}
+    $('logmeta').textContent = '';
+    $('logbox').textContent = msg;
+    return;
+  }
+  const d = await r.json();
+  $('logmeta').textContent = d.file + ' · ' + d.count + ' 行' + (d.truncated ? '（只显示末尾）' : '');
+  $('logbox').textContent = (d.lines || []).join('\n') || '（这一天没有日志行）';
+  $('logbox').scrollTop = $('logbox').scrollHeight;
+}
+const logsec = $('logsec');
+logsec.addEventListener('toggle', function(){ if (logsec.open) loadLog(); });
+$('loglines').addEventListener('keydown', function(e){ if (e.key === 'Enter') loadLog(); });
+$('logdate').addEventListener('keydown', function(e){ if (e.key === 'Enter') loadLog(); });
 load(); setInterval(load, 10000);
 </script></body></html>
 "##;
@@ -263,6 +313,27 @@ mod tests {
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
+    }
+
+    /// 日志块要能看、能换行数、能指定日期；地址里不许出现路径。
+    #[test]
+    fn page_has_log_viewer() {
+        for needle in [
+            "id=\"logsec\"",
+            "id=\"logbox\"",
+            "id=\"loglines\"",
+            "id=\"logdate\"",
+            "/api/admin/log",
+            "loadLog",
+            "'&date='",
+            "只显示末尾",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        assert!(
+            !PAGE.contains("/api/admin/log?path="),
+            "日志接口只认行数与日期，不该有 path 参数"
+        );
     }
 
     /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。

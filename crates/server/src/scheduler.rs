@@ -250,6 +250,7 @@ mod tests {
             "test-model",
             dir.clone(),
             dir,
+            None,
         )
     }
 

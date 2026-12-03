@@ -48,6 +48,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/register", post(register))
         .route("/api/node/ws", get(ws_upgrade))
         .route("/api/admin/overview", get(overview))
+        .route("/api/admin/log", get(log_tail))
         .route("/api/evidence", get(evidence_file))
         .route("/api/admin/accounts", post(upsert_account))
         .route("/api/admin/tasks", post(create_task))
@@ -332,6 +333,93 @@ async fn overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     Json(st.store.overview()).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// 日志尾巴
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct LogQuery {
+    /// `YYYYMMDD`，不给就是今天。
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+/// 只认 8 位数字的日期。
+///
+/// 不做「宽松解析」是有意的：日志文件名是拿这个值拼出来的，
+/// 允许 `2026-12-03`、`../x`、`20261203\n` 这类东西进来，就等于把文件名交给调用方。
+fn parse_compact_date(s: &str) -> Option<chrono::NaiveDate> {
+    let s = s.trim();
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok()
+}
+
+/// 当天（或指定某天）服务器日志的最后若干行。
+///
+/// 以前只能 ssh 上去 `tail -f`，而人发现异常的时候一般已经在面板上了。
+/// 这里只认 `server-YYYYMMDD.log` 这一种名字——**文件名是服务器拼的，不是查询参数**，
+/// 所以 `../` 一类的东西根本没有入口。
+async fn log_tail(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let Some(dir) = st.log_dir.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"日志落文件已关闭（COR3_LOG_DIR=off），只能看 stdout"})),
+        )
+            .into_response();
+    };
+    let today = chrono::Local::now().date_naive();
+    let date = match q.date.as_deref() {
+        None => today,
+        Some(s) => match parse_compact_date(s) {
+            Some(d) => d,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"date 只认 YYYYMMDD，例如 20261203"})),
+                )
+                    .into_response()
+            }
+        },
+    };
+    // 面板一次最多读 2000 行：再多也没人在浏览器里翻
+    let lines = q.lines.unwrap_or(200).clamp(1, 2000);
+    match cor3_log::tail(dir, "server", date, lines) {
+        Ok(t) => Json(json!({
+            "ok": true,
+            "file": t.file,
+            "date": date.format("%Y-%m-%d").to_string(),
+            "lines": t.lines,
+            "count": t.lines.len(),
+            "truncated": t.truncated,
+        }))
+        .into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("{} 还没有日志（{}）", date.format("%Y-%m-%d"), e),
+                "file": cor3_log::file_name("server", date),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("读日志失败：{e}")})),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountReq {
@@ -511,3 +599,36 @@ async fn panel_handler() -> Html<String> {
 // 让编译器知道 TaskState 被用于解析回执
 #[allow(dead_code)]
 fn _assert_state(_: TaskState) {}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_compact_date;
+
+    /// 日期是日志文件名的一部分，所以只认「8 位数字」这一种写法。
+    /// 宽松解析（`2026-12-03`、`../`）等于把文件名交给查询参数。
+    #[test]
+    fn compact_date_accepts_only_eight_digits() {
+        assert_eq!(
+            parse_compact_date("20261203").map(|d| d.to_string()),
+            Some("2026-12-03".to_string())
+        );
+        assert_eq!(
+            parse_compact_date(" 20261203 ").map(|d| d.to_string()),
+            Some("2026-12-03".to_string()),
+            "两边空格不算错，手抄的时候容易带"
+        );
+        for bad in [
+            "2026-12-03",
+            "2026123",
+            "202612033",
+            "2026120a",
+            "20261332",
+            "../etc/passwd",
+            "../../server-20261203",
+            "server-20261203.log",
+            "",
+        ] {
+            assert!(parse_compact_date(bad).is_none(), "{bad:?} 不该被接受");
+        }
+    }
+}

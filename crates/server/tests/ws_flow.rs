@@ -25,6 +25,7 @@ async fn start_server() -> String {
         "deepseek-v4-1-flash",
         "./playbooks",
         dir.join("evidence"),
+        Some(dir.join("logs")),
     );
     let app = build_router(Arc::clone(&st));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

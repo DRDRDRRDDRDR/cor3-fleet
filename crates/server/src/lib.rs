@@ -24,6 +24,8 @@ pub struct AppState {
     pub planner_model: String,
     pub playbook_dir: PathBuf,
     pub evidence_dir: PathBuf,
+    /// 服务器日志目录；`COR3_LOG_DIR=off` 时是 `None`，`/api/admin/log` 直接说「已关闭」。
+    pub log_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -35,6 +37,7 @@ impl AppState {
         planner_model: impl Into<String>,
         playbook_dir: impl Into<PathBuf>,
         evidence_dir: impl Into<PathBuf>,
+        log_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -44,6 +47,7 @@ impl AppState {
             planner_model: planner_model.into(),
             playbook_dir: playbook_dir.into(),
             evidence_dir: evidence_dir.into(),
+            log_dir,
         })
     }
 
