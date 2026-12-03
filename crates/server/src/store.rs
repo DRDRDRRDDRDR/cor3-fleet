@@ -185,6 +185,18 @@ pub struct Db {
     pub ledger: Vec<LedgerRow>,
     pub policy: GuardPolicy,
     pub paused: bool,
+    /// 总管当日调用次数。LiteLLM 的 max_budget 需要 PostgreSQL 才生效，
+    /// 这里做一个应用层兜底，防止模型调用失控。
+    #[serde(default)]
+    pub planner_day: String,
+    #[serde(default)]
+    pub planner_calls: u32,
+    #[serde(default = "default_planner_limit")]
+    pub planner_daily_limit: u32,
+}
+
+fn default_planner_limit() -> u32 {
+    48
 }
 
 pub struct Store {
@@ -332,6 +344,30 @@ impl Store {
             v.sort_by(|a, b| a.alias.cmp(&b.alias));
             v
         })
+    }
+
+    /// 总管今日的调用情况：(日期, 已调用次数, 上限)。跨天自动清零。
+    pub fn planner_budget(&self) -> (String, u32, u32) {
+        self.with(|db| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            if db.planner_day != today {
+                db.planner_day = today.clone();
+                db.planner_calls = 0;
+            }
+            (db.planner_day.clone(), db.planner_calls, db.planner_daily_limit.max(1))
+        })
+    }
+
+    pub fn note_planner_call(&self) {
+        self.with(|db| {
+            db.planner_calls = db.planner_calls.saturating_add(1);
+        });
+    }
+
+    pub fn set_planner_limit(&self, limit: u32) {
+        self.with(|db| {
+            db.planner_daily_limit = limit.max(1);
+        });
     }
 
     /// 回收卡住的任务：节点重启或断线后，running 任务没人回执，
