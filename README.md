@@ -632,6 +632,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `858fe0e`（日志清单 + 日期下拉）2026-12-04 06:25：3 次 `git push` 全失败——
+  第 1 次 `Recv failure: Connection was reset`；第 2 次 60 秒零输出被 `timeout` 杀掉；
+  第 3 次又是 `Recv failure: Connection was reset`。这轮连**读方向也残缺**：同一刻
+  `git ls-remote origin main` 报 `fatal: expected flush after ref listing`（数据只收到一半），
+  所以是整条链路不稳，**全程没有 401**。按规程未改 remote、未 force push、未动凭据文件，
+  重试满 3 次即停。本地与远端没有分叉（远端仍停在 `afe5a8c`），网络恢复后
+  `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
+
 - `36aa3d6`（面板看日志 + 文件去颜色码）2026-12-04 05:20：3 次 `git push` 全是
   `Recv failure: Connection was reset`（每两次之间等 10 秒），第 3 次之后同一刻
   `git ls-remote origin main` 也变成 `Failed to connect to github.com:443 after 21058 ms`
