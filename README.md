@@ -751,6 +751,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `820e05b`（部署演练 + 参数对照表）2026-12-04 07:52：3 次 `git push` 全失败——
+  第 1、2 次都是 90 秒零输出被 `timeout` 杀掉（rc=124，一句提示都没有），
+  第 3 次 `Recv failure: Connection was reset`；同一刻 `git ls-remote origin main` 也是同样的
+  `Connection was reset`，所以是**整条链路不通**，不是凭据（全程没有 401）。
+  按规程未改 remote、未 force push、未动凭据文件，满 3 次即停。
+  本地与远端没有分叉（远端仍停在 `afe5a8c`），网络恢复后 `git push origin main` 一次推上去即可，
+  不需要 merge、不需要 rebase。
+
 - `858fe0e`（日志清单 + 日期下拉）2026-12-04 06:25：3 次 `git push` 全失败——
   第 1 次 `Recv failure: Connection was reset`；第 2 次 60 秒零输出被 `timeout` 杀掉；
   第 3 次又是 `Recv failure: Connection was reset`。这轮连**读方向也残缺**：同一刻
