@@ -420,6 +420,15 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `6059e5c`（清零告警）2026-12-03 14:22：还是 **401**，第四次了，原因没变。
+  `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 回
+  `HTTP/1.1 401 Unauthorized`，随后 push 挂住（45 秒超时杀掉）；同一刻
+  `git ls-remote origin main` 匿名读正常返回 `afe5a8c` —— 读通写不通，卡在凭据。
+  `~/.git-credentials` 里 github 那条仍是 `Dec 3 00:45` 写的 `x-access-token`（已失效），
+  本机没有 `gh`。按规程未改 remote、未 force push、未动凭据文件。本地比远端多 24 条。
+  **换掉这条凭据（有效 PAT 或 `gh auth login`）之后 `git push origin main` 一次推上去即可**，
+  本地与远端没有分叉、无需 rebase；在那之前重试只会再撞 401。
+
 - `1397862`（总管连败可见）2026-12-03 13:07：还是 **401**，和 11:37 那次一模一样。
   `GIT_CURL_VERBOSE=1` 显示 `GET .../info/refs?service=git-receive-pack` 回
   `HTTP/1.1 401 Unauthorized`，随后 push 挂到超时（20 秒与 40 秒两次都在 401 之后就没了声音）。
