@@ -49,6 +49,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/ws", get(ws_upgrade))
         .route("/api/admin/overview", get(overview))
         .route("/api/admin/log", get(log_tail))
+        .route("/api/admin/logs", get(log_list))
         .route("/api/evidence", get(evidence_file))
         .route("/api/admin/accounts", post(upsert_account))
         .route("/api/admin/tasks", post(create_task))
@@ -418,6 +419,45 @@ async fn log_tail(
         )
             .into_response(),
     }
+}
+
+/// 日志目录里现成有哪几天。
+///
+/// 「能看日志」之后的新问题是**不知道有哪几天**：昨天出的那次事，
+/// 人得先猜对 `YYYYMMDD` 才能读到，猜错就是一个 404。
+/// 这里只列名字与大小，不读内容——它只是个目录清单，不是第二条读日志的路。
+async fn log_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !admin_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let Some(dir) = st.log_dir.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"日志落文件已关闭（COR3_LOG_DIR=off），只能看 stdout"})),
+        )
+            .into_response();
+    };
+    let today = chrono::Local::now().date_naive();
+    let files: Vec<Value> = cor3_log::list(dir, "server")
+        .into_iter()
+        .map(|f| {
+            json!({
+                "date": f.date.format("%Y-%m-%d").to_string(),
+                // 面板拿这个值原样填给 /api/admin/log?date=
+                "compact": f.date.format("%Y%m%d").to_string(),
+                "name": f.name,
+                "bytes": f.bytes,
+                "today": f.date == today,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "today": today.format("%Y%m%d").to_string(),
+        "count": files.len(),
+        "files": files,
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]

@@ -122,6 +122,55 @@ async fn log_tail_returns_the_end_of_todays_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_list_shows_which_days_exist_newest_first() {
+    let srv = start(None).await;
+    write_today(&srv, "today\n");
+    let today = chrono::Local::now().date_naive();
+    for back in 1..=2 {
+        let d = today - chrono::Duration::days(back);
+        std::fs::write(srv.log_dir.join(cor3_log::file_name("server", d)), b"old\n").unwrap();
+    }
+    // 目录里的其它东西一个都不该出现在清单里
+    std::fs::write(srv.log_dir.join("node-20200101.log"), b"n").unwrap();
+    std::fs::write(srv.log_dir.join("notes.txt"), b"t").unwrap();
+    let http = reqwest::Client::new();
+
+    let r = http
+        .get(format!("{}/api/admin/logs", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "没有令牌不能列日志");
+
+    let v: Value = http
+        .get(format!("{}/api/admin/logs", srv.base))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["today"], today.format("%Y%m%d").to_string());
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "只有 server-YYYYMMDD.log 算，node-/txt 不算");
+    assert_eq!(files[0]["today"], true);
+    // 倒序：今天 → 昨天 → 前天
+    let days: Vec<&str> = files.iter().map(|f| f["compact"].as_str().unwrap()).collect();
+    let want: Vec<String> = (0..3)
+        .map(|back| (today - chrono::Duration::days(back)).format("%Y%m%d").to_string())
+        .collect();
+    assert_eq!(days, want.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    // compact 就是 /api/admin/log?date= 能吃的那种 8 位数字，面板原样填过去
+    assert_eq!(files[1]["date"], (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string());
+    assert!(files[1]["name"].as_str().unwrap().ends_with(".log"));
+    assert!(files[1]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(files[2]["today"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_tail_rejects_anything_that_is_not_a_date() {
     let srv = start(None).await;
     write_today(&srv, "x\n");
@@ -193,4 +242,15 @@ async fn log_tail_says_so_when_file_logging_is_off() {
         v["error"].as_str().unwrap().contains("COR3_LOG_DIR=off"),
         "要指出是日志落文件被关了"
     );
+
+    // 列清单那一条也要说同一句话：不能一个说「关了」一个报 500
+    let r = reqwest::Client::new()
+        .get(format!("http://{addr}/api/admin/logs"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["error"].as_str().unwrap().contains("COR3_LOG_DIR=off"));
 }

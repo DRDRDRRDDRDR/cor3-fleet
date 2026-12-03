@@ -112,6 +112,48 @@ pub fn prune(dir: &Path, prefix: &str, today: NaiveDate, keep_days: usize) -> us
     removed
 }
 
+/// 目录里现成的一份日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFile {
+    pub date: NaiveDate,
+    /// 文件名（不含目录）。面板显示这个，也省得它自己拼。
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// 列出 `{dir}` 下现成的 `{prefix}-YYYYMMDD.log`，**按日期倒序**（最新的在最前）。
+///
+/// 只看名字、不读内容：查昨天那次事故时，面板要先知道「有哪几天」，
+/// 而不是让人手抄 `YYYYMMDD` 再猜一个。
+///
+/// 目录不存在、条目读不了都当空列表——列不出来不是错误，页面上「一天都没有」是正常状态。
+/// 目录里别的东西（`node-*.log`、`notes.txt`、子目录）一个都不算。
+pub fn list(dir: &Path, prefix: &str) -> Vec<LogFile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(date) = date_of(prefix, name) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        out.push(LogFile {
+            date,
+            name: name.to_string(),
+            bytes: meta.len(),
+        });
+    }
+    // 日期相同不可能（文件名里带着日期），顺序只为「最新的一天在最上面」
+    out.sort_by(|a, b| b.date.cmp(&a.date));
+    out
+}
+
 /// 目录能不能写：建目录 + 落一个探针文件再删掉。
 /// `--check` 用它，别等真出事那天才发现日志目录是只读的。
 pub fn probe_writable(dir: &Path) -> bool {
@@ -405,6 +447,41 @@ mod tests {
         assert!(is_expired(p, "server-20261207.log", today, 0));
         // 不是我们的文件永远不过期
         assert!(!is_expired(p, "node-20200101.log", today, 7));
+    }
+
+    /// 列目录：只认自己那一种名字，最新的排最前，带大小；别的东西一个都不算。
+    #[test]
+    fn list_returns_only_our_files_newest_first() {
+        let dir = tmp("list");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("server-20261201.log"), b"aaa").unwrap();
+        fs::write(dir.join("server-20261203.log"), b"bbbbb").unwrap();
+        fs::write(dir.join("server-20261202.log"), b"bb").unwrap();
+        fs::write(dir.join("node-20261203.log"), b"n").unwrap();
+        fs::write(dir.join("server-notes.txt"), b"t").unwrap();
+        fs::write(dir.join("server-2026120a.log"), b"x").unwrap();
+        fs::create_dir_all(dir.join("server-20261204.log")).unwrap(); // 同名目录不算文件
+
+        let files = list(&dir, "server");
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "server-20261203.log",
+                "server-20261202.log",
+                "server-20261201.log"
+            ],
+            "倒序、只认 server-YYYYMMDD.log"
+        );
+        assert_eq!(files[0].date, day("2026-12-03"));
+        assert_eq!(files[0].bytes, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 目录不存在不该是错误：面板上「一天都没有」是正常状态。
+    #[test]
+    fn list_of_a_missing_dir_is_empty() {
+        assert!(list(Path::new("no-such-dir-cor3"), "server").is_empty());
     }
 
     #[test]

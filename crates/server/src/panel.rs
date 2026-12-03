@@ -52,6 +52,8 @@ details summary::before{content:"▸ ";color:#8b949e}
 details[open] summary::before{content:"▾ "}
 .logbar{display:flex;gap:8px;align-items:center;padding:9px 14px;border-top:1px solid var(--line);flex-wrap:wrap}
 .logbar input{width:70px}
+.logbar select{font:inherit;background:#0d1117;color:#c8d2dc;border:1px solid #30363d;border-radius:4px;padding:3px 6px}
+#logonly{width:auto}
 #logbox{margin:0;padding:12px 14px;max-height:420px;overflow:auto;background:#0b0f14;border-top:1px solid var(--line);
 font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.45;color:#c8d2dc;white-space:pre-wrap;
 word-break:break-all}
@@ -85,7 +87,8 @@ word-break:break-all}
         <span style="color:#8b949e">最后</span>
         <input id="loglines" type="number" min="1" max="2000" value="200">
         <span style="color:#8b949e">行</span>
-        <input id="logdate" placeholder="YYYYMMDD（留空=今天）" size="20">
+        <select id="logdate"></select>
+        <label style="color:#8b949e"><input id="logonly" type="checkbox" style="width:auto"> 只看 WARN/ERROR</label>
         <button class="mini" onclick="loadLog()">读取</button>
         <span id="logmeta" class="mono" style="color:#8b949e"></span>
       </div>
@@ -260,7 +263,49 @@ async function resume(){
 }
 
 // 看日志：出问题时人已经在面板上了，不该为了看一眼日志再去 ssh 上机器。
-// 只按「行数 + 日期」取，文件名由服务器拼，所以这里连路径都没有。
+// 日期从目录里现成的文件来（GET /api/admin/logs），不用人抄 YYYYMMDD；
+// 文件名仍由服务器拼，这里连路径都没有。
+let logRaw = [];
+function compactToday(){
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return '' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
+}
+function dashes(v){ return v.slice(0,4) + '-' + v.slice(4,6) + '-' + v.slice(6); }
+function kb(n){ return n < 1024 ? n + ' B' : (n < 1048576 ? (n/1024).toFixed(1) + ' KB' : (n/1048576).toFixed(1) + ' MB'); }
+
+// 下拉里的每一天都是磁盘上真有的文件；今天还没写过也列一个，选中会明说「还没写」。
+async function loadLogDays(){
+  const sel = $('logdate'), keep = sel.value;
+  let d;
+  try {
+    const r = await fetch('/api/admin/logs', { headers: { Authorization: 'Bearer ' + token() } });
+    d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('失败 ' + r.status));
+  }
+  catch(e){ $('logmeta').textContent = '日志目录读不到：' + e.message; return; }
+  const files = d.files || [], today = d.today || compactToday(), have = {};
+  files.forEach(f => { have[f.compact] = f; });
+  const days = files.map(f => f.compact);
+  if(days.indexOf(today) < 0) days.push(today);
+  days.sort().reverse();
+  sel.innerHTML = '';
+  days.forEach(v => {
+    const o = document.createElement('option');
+    o.value = v;
+    const f = have[v];
+    o.textContent = dashes(v) + (f ? '（' + kb(f.bytes) + '）' : ' · 还没写');
+    sel.appendChild(o);
+  });
+  // 今天有就选今天，否则选「有日志的最新一天」；用户手选过且那天还在就留着
+  sel.value = days.indexOf(keep) >= 0 ? keep : (have[today] ? today : (files[0] ? files[0].compact : today));
+}
+
+function renderLog(){
+  const only = $('logonly').checked;
+  const lines = only ? logRaw.filter(l => l.indexOf('WARN') >= 0 || l.indexOf('ERROR') >= 0) : logRaw;
+  $('logbox').textContent = lines.join('\n') || (only ? '（没有 WARN / ERROR 行）' : '（这一天没有日志行）');
+}
+
 async function loadLog(){
   const want = Math.min(2000, Math.max(1, parseInt($('loglines').value, 10) || 200));
   const day = ($('logdate').value || '').trim();
@@ -271,19 +316,23 @@ async function loadLog(){
   if(!r.ok){
     let msg = '读取失败 ' + r.status;
     try { msg = (await r.json()).error || msg; } catch(e){}
+    logRaw = [];
     $('logmeta').textContent = '';
     $('logbox').textContent = msg;
     return;
   }
   const d = await r.json();
+  logRaw = d.lines || [];
   $('logmeta').textContent = d.file + ' · ' + d.count + ' 行' + (d.truncated ? '（只显示末尾）' : '');
-  $('logbox').textContent = (d.lines || []).join('\n') || '（这一天没有日志行）';
+  renderLog();
   $('logbox').scrollTop = $('logbox').scrollHeight;
 }
+async function openLog(){ await loadLogDays(); await loadLog(); }
 const logsec = $('logsec');
-logsec.addEventListener('toggle', function(){ if (logsec.open) loadLog(); });
+logsec.addEventListener('toggle', function(){ if (logsec.open) openLog(); });
 $('loglines').addEventListener('keydown', function(e){ if (e.key === 'Enter') loadLog(); });
-$('logdate').addEventListener('keydown', function(e){ if (e.key === 'Enter') loadLog(); });
+$('logdate').addEventListener('change', loadLog);
+$('logonly').addEventListener('change', renderLog);
 load(); setInterval(load, 10000);
 </script></body></html>
 "##;
@@ -315,7 +364,7 @@ mod tests {
         }
     }
 
-    /// 日志块要能看、能换行数、能指定日期；地址里不许出现路径。
+    /// 日志块要能看、能换行数、能挑日期；地址里不许出现路径。
     #[test]
     fn page_has_log_viewer() {
         for needle in [
@@ -323,16 +372,39 @@ mod tests {
             "id=\"logbox\"",
             "id=\"loglines\"",
             "id=\"logdate\"",
+            "id=\"logonly\"",
             "/api/admin/log",
+            "/api/admin/logs",
             "loadLog",
+            "loadLogDays",
+            "renderLog",
             "'&date='",
             "只显示末尾",
+            "只看 WARN/ERROR",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
         assert!(
             !PAGE.contains("/api/admin/log?path="),
             "日志接口只认行数与日期，不该有 path 参数"
+        );
+    }
+
+    /// 日期是下拉，不是输入框：查昨天的事不该要求人先猜对文件名。
+    /// 默认「今天有就今天，否则有日志的最新一天」——这条规则写在脚本里，别被人删掉。
+    #[test]
+    fn page_picks_the_latest_log_day_by_default() {
+        for needle in [
+            "<select id=\"logdate\">",
+            "days.sort().reverse()",
+            "have[today] ? today : (files[0] ? files[0].compact : today)",
+            "还没写",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        assert!(
+            !PAGE.contains("type=\"text\" id=\"logdate\"") && !PAGE.contains("placeholder=\"YYYYMMDD"),
+            "日期不该再是手输的输入框"
         );
     }
 
