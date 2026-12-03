@@ -448,6 +448,12 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `08504dc`（脚本名口径对齐）2026-12-03 16:52：3 次 `git push` 仍不通，但这次**没有 401**——
+  第 1 次 60 秒零输出被杀，第 2 次 `GIT_CURL_VERBOSE` 显示 `Trying 20.205.243.166:443` 后
+  `Failed to connect ... after 21091 ms`，第 3 次又是 60 秒零输出；同一刻 `git ls-remote origin main`
+  秒回 `afe5a8c`（读通写不通）。按规程未改 remote、未 force push、未动凭据。
+  本地比远端多 28 条，远端没有走到本地之外的提交（无分叉），网络恢复后 `git push origin main` 一次推上去即可。
+
 - `ade6a77`（`--check` 校验脚本目录）2026-12-03 15:35：3 次 `git push` 全是
   `Recv failure: Connection was reset`，第三次 60 秒超时被杀；同一刻 `git ls-remote origin main`
   也是同样的 reset——这次是**整条链路不通**，不是凭据（没有出现 401）。按规程未改 remote、未 force push。
