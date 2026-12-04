@@ -1220,6 +1220,49 @@ impl Store {
         })
     }
 
+    // ---- 脚本跳过告警 ----
+
+    /// 当前连着几轮都没真跑的脚本。
+    pub fn skipping_books(&self) -> Vec<SkippingBook> {
+        self.with(|db| skipping_locked(db))
+    }
+
+    /// 给一个连续在跳的脚本落 `playbook.skipping` 事件，同一脚本每天至多一条。
+    ///
+    /// 去重口径照 `report_stall_once`：回查事件表，不另存状态。
+    /// 返回 true 表示这次真的写了。
+    pub fn report_skipping_once(&self, book: &SkippingBook, now: i64) -> bool {
+        self.with(|db| {
+            let day_start = today_start(now);
+            let already = db.events.iter().any(|e| {
+                e.kind == "playbook.skipping"
+                    && e.details.get("playbook").and_then(Value::as_str) == Some(book.name.as_str())
+                    && e.at >= day_start
+            });
+            if already {
+                return false;
+            }
+            self.push_event_at(
+                db,
+                now,
+                "scheduler",
+                "playbook.skipping",
+                None,
+                None,
+                json!({
+                    "playbook": book.name,
+                    "streak": book.streak,
+                    "skippedSteps": book.skipped,
+                    "ranSteps": book.ran,
+                    "skipRate": book.skip_rate(),
+                    "lastTask": book.last_task,
+                    "accounts": book.accounts,
+                }),
+            );
+            true
+        })
+    }
+
     pub fn policy(&self) -> GuardPolicy {
         self.with(|db| db.policy.clone())
     }
@@ -1673,10 +1716,16 @@ fn playbook_rollup(db: &Db, now: i64) -> Value {
     });
 
     let books: Vec<Value> = rows.iter().map(|(name, acc)| acc.to_json(name)).collect();
+    // 「连着几轮都在跳」与上面的累计是两回事：累计高可能只是跑得多，
+    // 连续三轮才说明总管一直没把参数给对。这里一并给出去，面板直接点名。
+    let flagged: Vec<Value> = skipping_locked(db).iter().map(SkippingBook::to_json).collect();
     json!({
         "todaySkipped": today_skipped,
         "totalSkipped": total_skipped,
         "skipping": books.iter().filter(|b| b["skipping"] == json!(true)).count(),
+        "flaggedCount": flagged.len(),
+        "flagged": flagged,
+        "streak": SKIP_STREAK,
         "books": books,
     })
 }
@@ -1747,6 +1796,153 @@ fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
             .cmp(&a.streak)
             .then_with(|| a.account.cmp(&b.account))
             .then_with(|| a.workflow.cmp(&b.workflow))
+    });
+    out
+}
+
+/// 同一个脚本连着几条任务都在跳，才算「一直没给对参数」。
+///
+/// 两条不够：一份脚本本来就可能有一两个可选步骤（比如不给 `jobId` 就只刷新），
+/// 连着两条跳过是常态。三条连着都在跳，就不是设计，是总管一直没把 `${参数}` 填上。
+pub const SKIP_STREAK: i64 = 3;
+
+/// 一个连续在跳的脚本。只用于告警与面板提示，不改任务状态——
+/// 「跳过」本身不是失败（任务确实 `done` 了），它是「派了但没真跑」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippingBook {
+    pub name: String,
+    /// 最近连续几条任务都在跳（或一步没跑）。
+    pub streak: i64,
+    /// 这几条任务一共跳了几步。
+    pub skipped: i64,
+    /// 这几条任务真走了几步（用来算比例）。
+    pub ran: i64,
+    pub last_task: String,
+    pub last_at: i64,
+    pub accounts: Vec<String>,
+}
+
+impl SkippingBook {
+    /// 跳过比例。一步都没走（连跑都没跑起来）时没有比例可言。
+    fn skip_rate(&self) -> Option<i64> {
+        match self.ran + self.skipped {
+            0 => None,
+            n => Some((self.skipped * 100 + n / 2) / n),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "streak": self.streak,
+            "skippedSteps": self.skipped,
+            "ranSteps": self.ran,
+            "skipRate": self.skip_rate(),
+            // 0 走 0 跳：不是「跳过 0%」，是脚本加载完一步都没走就失败了
+            "noSteps": self.ran + self.skipped == 0,
+            "lastTask": self.last_task,
+            "lastAt": self.last_at,
+            "accounts": self.accounts,
+        })
+    }
+}
+
+/// 一条任务里跑过某个脚本的痕迹。同一个脚本在一份任务里被调两次就合并成一条，
+/// 免得「一条任务里跳两次」被算成「连着两条任务在跳」。
+struct BookRun {
+    at: i64,
+    task_id: String,
+    account: String,
+    ran: i64,
+    skipped: i64,
+}
+
+impl BookRun {
+    /// 这一轮算不算「没真跑」：跳了步，或者一步都没走。
+    fn bad(&self) -> bool {
+        self.skipped > 0 || self.ran + self.skipped == 0
+    }
+}
+
+/// 算出所有「连着几轮都在跳」的脚本。
+///
+/// 口径与 `playbook_rollup` 共用同一份数据（已结束任务的 `result.playbooks`），
+/// 连的是**脚本**而不是账号 × 工作流：同一份脚本在不同号上跳，根子是同一个参数没给对。
+/// 一条「干净跑完」（有步走过、一步没跳）就把连续清零。
+fn skipping_locked(db: &Db) -> Vec<SkippingBook> {
+    let mut tasks: Vec<&TaskRow> = db
+        .tasks
+        .values()
+        .filter(|t| !t.is_open() && t.result.get("playbooks").and_then(Value::as_array).is_some())
+        .collect();
+    // 按结束时间排（同刻按 id 兜底），否则同一份脚本的「连续」是随机的
+    tasks.sort_by_key(|t| (t.ended_at(), t.created_at, t.task.id.clone()));
+
+    let mut per: HashMap<String, Vec<BookRun>> = HashMap::new();
+    for t in tasks {
+        let at = t.ended_at();
+        // 先按脚本名合并这一条任务里的多次调用，再记成「一轮」
+        let mut agg: HashMap<&str, (i64, i64)> = HashMap::new();
+        if let Some(books) = t.result.get("playbooks").and_then(Value::as_array) {
+            for b in books {
+                let Some(name) = b.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let e = agg.entry(name).or_insert((0, 0));
+                e.0 += b.get("ran").and_then(Value::as_i64).unwrap_or(0);
+                e.1 += b.get("skipped").and_then(Value::as_i64).unwrap_or(0);
+            }
+        }
+        for (name, (ran, skipped)) in agg {
+            per.entry(name.to_string()).or_default().push(BookRun {
+                at,
+                task_id: t.task.id.clone(),
+                account: t.task.account.clone(),
+                ran,
+                skipped,
+            });
+        }
+    }
+
+    let mut out = vec![];
+    for (name, runs) in per {
+        let mut streak = 0;
+        let mut skipped = 0;
+        let mut ran = 0;
+        let mut accounts: Vec<String> = vec![];
+        for r in runs.iter().rev() {
+            if !r.bad() {
+                break;
+            }
+            streak += 1;
+            skipped += r.skipped;
+            ran += r.ran;
+            if !accounts.iter().any(|a| a == &r.account) {
+                accounts.push(r.account.clone());
+            }
+        }
+        if streak < SKIP_STREAK {
+            continue;
+        }
+        let last = runs.last().expect("runs 非空才有 streak");
+        accounts.sort();
+        out.push(SkippingBook {
+            name,
+            streak,
+            skipped,
+            ran,
+            last_task: last.task_id.clone(),
+            last_at: last.at,
+            accounts,
+        });
+    }
+    // 连着跳得最多的排最前，其次跳得多、比例高的
+    out.sort_by(|a, b| {
+        b.streak
+            .cmp(&a.streak)
+            .then_with(|| b.skipped.cmp(&a.skipped))
+            .then_with(|| b.skip_rate().unwrap_or(0).cmp(&a.skip_rate().unwrap_or(0)))
+            .then_with(|| a.name.cmp(&b.name))
     });
     out
 }
@@ -2356,6 +2552,141 @@ mod tests {
         let pb = s.overview()["playbooks"].clone();
         assert_eq!(pb["totalSkipped"], 3);
         assert_eq!(pb["todaySkipped"], 2, "三天前那一步不记进今天");
+    }
+
+    // ---- 脚本连续跳过 ----
+
+    #[test]
+    fn skipping_needs_three_runs_in_a_row() {
+        let s = tmp_store("skip-three");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        settle_books(&s, "seq1-auto-jobs-1", "seq1", 1_000, &[("market-refresh", 2, 1)]);
+        settle_books(&s, "seq1-auto-jobs-2", "seq1", 1_100, &[("market-refresh", 2, 1)]);
+        assert!(
+            s.skipping_books().is_empty(),
+            "两条跳过还可能只是脚本本来就这么设计"
+        );
+
+        settle_books(&s, "seq1-auto-jobs-3", "seq1", 1_200, &[("market-refresh", 1, 2)]);
+        let hot = s.skipping_books();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].name, "market-refresh");
+        assert_eq!(hot[0].streak, 3);
+        assert_eq!(hot[0].skipped, 4, "连着三条一共跳了 4 步");
+        assert_eq!(hot[0].ran, 5);
+        assert_eq!(hot[0].last_task, "seq1-auto-jobs-3");
+        assert_eq!(hot[0].accounts, vec!["seq1".to_string()]);
+    }
+
+    #[test]
+    fn a_clean_run_resets_the_skip_streak() {
+        let s = tmp_store("skip-reset");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        settle_books(&s, "seq1-a-1", "seq1", 1_000, &[("market-refresh", 2, 1)]);
+        settle_books(&s, "seq1-a-2", "seq1", 1_100, &[("market-refresh", 2, 1)]);
+        // 中间真跑完一条：前面的连续作废，否则这条脚本永远洗不白
+        settle_books(&s, "seq1-a-3", "seq1", 1_200, &[("market-refresh", 3, 0)]);
+        settle_books(&s, "seq1-a-4", "seq1", 1_300, &[("market-refresh", 2, 1)]);
+        settle_books(&s, "seq1-a-5", "seq1", 1_400, &[("market-refresh", 2, 1)]);
+        assert!(s.skipping_books().is_empty(), "成一次就清零");
+
+        settle_books(&s, "seq1-a-6", "seq1", 1_500, &[("market-refresh", 2, 1)]);
+        let hot = s.skipping_books();
+        assert_eq!(hot[0].streak, 3, "只数最近这三条，不把前面那两条也算上");
+    }
+
+    #[test]
+    fn a_script_that_never_ran_a_step_is_flagged_too() {
+        let s = tmp_store("skip-nosteps");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        for i in 1..=3 {
+            settle_books(
+                &s,
+                &format!("seq1-collect-all-{i}"),
+                "seq1",
+                1_000 + i,
+                &[("expedition-collect", 0, 0)],
+            );
+        }
+
+        let hot = s.skipping_books();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].streak, 3, "0 走 0 跳也是「没真跑」，要一起算");
+        let ov = s.overview();
+        let flagged = ov["playbooks"]["flagged"].as_array().unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(ov["playbooks"]["flaggedCount"], 1);
+        assert_eq!(flagged[0]["name"], "expedition-collect");
+        assert_eq!(flagged[0]["noSteps"], true);
+        assert_eq!(flagged[0]["skipRate"], Value::Null, "一步没走时比例没有意义");
+    }
+
+    #[test]
+    fn one_task_calling_a_script_twice_is_still_one_run() {
+        let s = tmp_store("skip-twice");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        // 同一份脚本在一份任务里被调两次：这是「一轮」跳了两步，不是「两轮在跳」
+        settle_books(
+            &s,
+            "seq1-a-1",
+            "seq1",
+            1_000,
+            &[("market-refresh", 0, 1), ("market-refresh", 0, 1)],
+        );
+        settle_books(&s, "seq1-a-2", "seq1", 1_100, &[("market-refresh", 0, 1)]);
+        assert!(s.skipping_books().is_empty(), "只有两条任务，算不上连续三条");
+
+        settle_books(&s, "seq1-a-3", "seq1", 1_200, &[("market-refresh", 0, 1)]);
+        let hot = s.skipping_books();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].skipped, 4, "第一条任务那两步也要算进总数");
+    }
+
+    #[test]
+    fn skip_events_are_written_once_a_day() {
+        let s = tmp_store("skip-event");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        for i in 1..=3 {
+            settle_books(
+                &s,
+                &format!("seq1-auto-jobs-{i}"),
+                "seq1",
+                1_000 + i,
+                &[("market-refresh", 2, 1)],
+            );
+        }
+        let hot = s.skipping_books();
+        let now = chrono::Utc::now().timestamp();
+
+        assert!(s.report_skipping_once(&hot[0], now));
+        assert!(
+            !s.report_skipping_once(&hot[0], now + 600),
+            "同一脚本一天只落一条，别把事件表刷满"
+        );
+        // 换个脚本不受影响
+        let mut other = hot[0].clone();
+        other.name = "valuable-seller".into();
+        assert!(s.report_skipping_once(&other, now));
+
+        let ev = s
+            .overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "playbook.skipping")
+            .cloned()
+            .expect("事件要能看见");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["lastTask"], "seq1-auto-jobs-3");
+
+        assert!(
+            s.report_skipping_once(&hot[0], now + 90_000),
+            "第二天还想再提一次"
+        );
     }
 
     // ---- 空转告警 ----

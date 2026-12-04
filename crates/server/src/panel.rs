@@ -154,16 +154,30 @@ async function load(){
   }
 
   // 空转告警：调度器已经停发这些工作流，这里说清是哪条、哪个号、连续几次。
+  // 脚本跳过走同一条带子（黄色，都是「看着在跑其实没干活」），排在空转后面：
+  // 空转是任务失败、跳过是任务成功但没执行，后者更安静，所以更不能没人看见。
   const stalled = data.stalled || [];
+  const flagged = (data.playbooks && data.playbooks.flagged) || [];
+  const notices = [];
   if(stalled.length){
     const byWf = {};
     stalled.forEach(s => { (byWf[s.workflow] = byWf[s.workflow] || []).push(s); });
-    $('notice').innerHTML = '<b>空转告警</b>：' + Object.keys(byWf).sort().map(wf => {
+    notices.push('<b>空转告警</b>：' + Object.keys(byWf).sort().map(wf => {
       const rows = byWf[wf];
       const most = Math.max.apply(null, rows.map(r => r.streak || 0));
       return '<b>' + esc(wf) + '</b>（' + rows.map(r => esc(r.account) + ' ' + (r.streak||0) + ' 次').join('、') +
         '）连续 ' + most + ' 次没成，已暂停下发，修好后再等一轮';
-    }).join(' · ');
+    }).join(' · '));
+  }
+  if(flagged.length){
+    notices.push('<b>脚本跳过告警</b>：' + flagged.map(b => {
+      const why = b.noSteps ? '一步没跑' : ((b.skippedSteps||0) + ' 步全跳过');
+      return '<b>' + esc(b.name) + '</b>（' + esc((b.accounts||[]).join('、')) + ' 连续 ' +
+        (b.streak||0) + ' 次在跳：' + why + '）';
+    }).join(' · ') + '，多半是总管没把 ${参数} 填进 args');
+  }
+  if(notices.length){
+    $('notice').innerHTML = notices.join(' &nbsp;|&nbsp; ');
     $('notice').style.display = 'block';
   } else {
     $('notice').style.display = 'none';
@@ -237,15 +251,18 @@ async function load(){
   const books = pb.books || [];
   $('booksum').textContent = books.length
     ? ('共跳过 ' + (pb.totalSkipped||0) + ' 步（今天 ' + (pb.todaySkipped||0) + ' 步，' +
-       (pb.skipping||0) + ' 个脚本在跳）—— 跳过 = 参数没对上，那一步没执行')
+       (pb.skipping||0) + ' 个脚本在跳' +
+       (flagged.length ? '，' + flagged.length + ' 个连着跳' : '') + '）—— 跳过 = 参数没对上，那一步没执行')
     : '还没有脚本执行记录';
   $('books').innerHTML = '<tr><th>脚本</th><th>次数</th><th>走了几步</th><th>跳过步</th>'+
     '<th>跳过比例</th><th>账号</th><th>最近跳过</th></tr>' +
     (books.length ? books.map(b => {
       const recent = (b.recentSkips||[]).map(r =>
         '<span class="mono">'+esc(r.taskId)+'</span> '+(r.skipped||0)+' 步 · '+ago(r.at)).join('<br>');
-      const flag = b.noSteps ? ' <span class="bad">一步没跑</span>'
+      const hot = flagged.find(f => f.name === b.name);
+      let flag = b.noSteps ? ' <span class="bad">一步没跑</span>'
         : (b.skipping ? ' <span class="warn">在跳</span>' : '');
+      if(hot) flag += ' <span class="bad">连续 ' + (hot.streak||0) + ' 次在跳</span>';
       const total = (b.ranSteps||0) + (b.skippedSteps||0);
       return '<tr><td><b>'+esc(b.name)+'</b>'+flag+'</td>'+
         '<td>'+b.runs+'</td>'+
@@ -373,6 +390,20 @@ mod tests {
     #[test]
     fn page_shows_stall_notice() {
         for needle in ["id=\"notice\"", "data.stalled", "空转告警", "已停发"] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+    }
+
+    /// 「跳过」不报错、不变红，任务还是 done——不说出来就永远没人看见。
+    #[test]
+    fn page_shows_playbook_skip_notice() {
+        for needle in [
+            "playbooks.flagged",
+            "脚本跳过告警",
+            "连续 ",
+            "次在跳",
+            "参数} 填进 args",
+        ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
     }

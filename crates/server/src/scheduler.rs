@@ -228,6 +228,23 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
             created += 1;
         }
     }
+
+    // 跳过要自己吭声。任务状态是 `done`、收益也照记，但脚本里带 `${参数}` 的那几步
+    // 因为参数没填上整步跳过了——面板上看是绿的，实际什么都没做。
+    // 连着三轮都在跳，就不再是「脚本本来这么设计」，是总管一直没把参数给对。
+    // 只落事件（每脚本每天一条），不改任何任务状态：跳过不是失败。
+    for book in st.store.skipping_books() {
+        if st.store.report_skipping_once(&book, now) {
+            tracing::warn!(
+                playbook = %book.name,
+                streak = book.streak,
+                skipped = book.skipped,
+                accounts = ?book.accounts,
+                "脚本连续跳过，参数可能一直没给对"
+            );
+        }
+    }
+
     created
 }
 
@@ -462,5 +479,78 @@ mod tests {
         );
         assert!(st.store.stalled_workflows().is_empty());
         assert_eq!(tick_with(&st, 12_000, &one_job()), 1);
+    }
+
+    fn skip_events(st: &Arc<AppState>) -> usize {
+        st.store
+            .overview()["events"]
+            .as_array()
+            .map(|v| v.iter().filter(|e| e["kind"] == "playbook.skipping").count())
+            .unwrap_or(0)
+    }
+
+    /// 落三条「脚本跳步」的成功任务：`market-refresh` 每次都跳 2 步。
+    fn three_skipping_jobs(st: &Arc<AppState>) {
+        for i in 0..3 {
+            let id = format!("seq1-auto-jobs-{}", i + 1);
+            st.store.enqueue(
+                Task {
+                    id: id.clone(),
+                    request_key: id.clone(),
+                    account: "seq1".into(),
+                    kind: TaskKind::Daily,
+                    actions: vec![Action::ObserveStatus],
+                    expect: None,
+                    max_actions: 20,
+                },
+                100 + i,
+            );
+            st.store.finish_task(
+                &id,
+                cor3_common::TaskState::Done,
+                serde_json::json!({
+                    "playbooks": [{"name": "market-refresh", "ran": 2, "skipped": 2}],
+                    "skippedSteps": 2,
+                }),
+                vec![],
+                200 + i,
+            );
+        }
+        back_to_idle(st);
+    }
+
+    #[test]
+    fn scheduler_reports_a_script_that_keeps_skipping() {
+        let st = app("skipping");
+        st.store.upsert_account(account("seq1"));
+        three_skipping_jobs(&st);
+
+        assert_eq!(skip_events(&st), 0, "三轮之前不能凭空报警");
+        tick_with(&st, 10_000, &one_job());
+        assert_eq!(skip_events(&st), 1, "连着三轮都在跳要落一条事件");
+
+        // 下一轮不重复写：一天一个脚本一条，否则事件表全是同一条
+        tick_with(&st, 20_000, &one_job());
+        assert_eq!(skip_events(&st), 1);
+
+        let ev = st.store.overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "playbook.skipping")
+            .cloned()
+            .unwrap();
+        assert_eq!(ev["details"]["playbook"], "market-refresh");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["skippedSteps"], 6);
+        // 跳过不改任务状态：那三条仍然是 done
+        assert_eq!(
+            st.store
+                .tasks()
+                .iter()
+                .filter(|t| t.state == "done")
+                .count(),
+            3
+        );
     }
 }
