@@ -202,6 +202,17 @@ fn accept(
     if d.actions.is_empty() {
         return Err("没有动作".into());
     }
+    // 只允许派脚本库里「已核实」的那几份。
+    //
+    // 提示词里给了脚本名清单，但清单只是建议：模型完全可以返回一个自己编的名字，
+    // 或者库里那份标着 `pending`（函数名还没在真实环境核对过）的脚本。后者最坏——
+    // 它语法没问题、能跑起来，只是 `helper_call` 在页面里报错，任务按 `unknown` 结束，
+    // 连着几条就把那条工作流送进「空转停发」。所以名字要在这里对一遍。
+    if let Some(name) = unverified_playbook(&d.actions, &st.playbook_names()) {
+        return Err(format!(
+            "脚本 {name} 不在可派清单里（不存在，或里面的函数名还没现场核实）"
+        ));
+    }
     // 动作合法性由 validate_task 统一校验：终端黑名单、应用白名单、动作数、冻结账号
     let id = format!("t_{today}_{}_{}", d.account, index);
     let task = Task {
@@ -218,6 +229,19 @@ fn accept(
     cor3_common::validate_task(&task, policy, account.read_only)?;
     st.store.enqueue(task, chrono::Utc::now().timestamp());
     Ok(id)
+}
+
+/// 动作里有没有引用「不该派」的脚本；有就返回第一个名字。
+///
+/// 单独抽出来是为了能脱离 `AppState` 单测：这段判断要是坏了，坏的表现是
+/// 「没核实过的脚本被派到六个真号上」，而日志里只看到一串 `unknown`。
+fn unverified_playbook(actions: &[Action], allowed: &[String]) -> Option<String> {
+    actions.iter().find_map(|a| match a {
+        Action::Playbook { name, .. } if !allowed.iter().any(|n| n == name) => {
+            Some(name.clone())
+        }
+        _ => None,
+    })
 }
 
 /// 把模型给的 `expect` 收成能判的那几条。
@@ -378,6 +402,33 @@ mod tests {
         let plain = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"observe_status"}]}]}"#;
         let out: PlannerOut = serde_json::from_str(plain).unwrap();
         assert!(out.decisions[0].expect.is_none());
+    }
+
+    /// 总管只能派「已核实」的脚本：模型编个名字、或者指到那份 `pending` 的脚本，都要拒。
+    ///
+    /// 这两种在库里长得一样（脚本文件真的存在），不拦的话就是「没验过的函数名
+    /// 被派到六个真号上」，回来一串 `unknown`，那条工作流随后被空转停发。
+    #[test]
+    fn only_verified_playbooks_may_be_dispatched() {
+        let allowed = vec!["daily-ops".to_string(), "status-snapshot".to_string()];
+        let ok = vec![Action::Playbook {
+            name: "daily-ops".into(),
+            args: json!({}),
+        }];
+        assert!(unverified_playbook(&ok, &allowed).is_none());
+
+        let invented = vec![Action::Playbook {
+            name: "daily-ops-v2".into(),
+            args: json!({}),
+        }];
+        assert_eq!(
+            unverified_playbook(&invented, &allowed).as_deref(),
+            Some("daily-ops-v2")
+        );
+
+        // 只有脚本步要查：观察类动作不受这份清单限制
+        let observes = vec![Action::ObserveStatus, Action::Wait { ms: 100 }];
+        assert!(unverified_playbook(&observes, &allowed).is_none());
     }
 
     #[test]

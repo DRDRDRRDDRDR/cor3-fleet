@@ -626,18 +626,130 @@ pub fn playbook_stem(file_name: &str) -> Option<&str> {
     Some(stem)
 }
 
+/// 一份脚本文件解析出来的全部内容。
+///
+/// 脚本文件有两种写法，都认：
+///
+/// ```json
+/// [{"do":"observe_status"}]                                  // 裸动作数组（老写法）
+/// {"note":"...","pending":["__cor3X"],"steps":[{...}]}       // 带备注与待核实清单
+/// ```
+///
+/// 为什么要有第二种：JSON 没有注释，而脚本库最需要写下来的恰恰是「这些函数名
+/// 我没在真实环境验过」。写进 `note` 与 `pending` 之后，`--check` 会把它打出来，
+/// 服务器也不会把它派给总管——**没核实过的东西不该自己跑到六个真号上去**。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybookFile {
+    /// 写给人看的备注：这份脚本从哪来、哪里不确定、启用前要做什么。
+    pub note: Option<String>,
+    /// 待现场核实的函数名（`__cor3*`）。非空 = 这份脚本还没验过，总管不派。
+    pub pending: Vec<String>,
+    /// 展开后的动作序列。
+    pub steps: Vec<Action>,
+}
+
+impl PlaybookFile {
+    /// 没有任何待核实的函数名，才算「可以交给总管」。
+    pub fn is_verified(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// `pending` 里最多写几个名字。再多就不是「几处不确定」，是整份脚本都没底。
+pub const PENDING_MAX: usize = 16;
+/// `note` 最多留几个字符（按字符算）。备注是给人看的，不是写论文。
+pub const NOTE_MAX_CHARS: usize = 400;
+
 /// 解析一份脚本正文（`playbooks/<名字>.json` 的全部内容），顺便按动作表校验。
 ///
 /// 纯字符串处理：目录怎么遍历、报错怎么打由调用方决定，服务器测试与节点自检因此共用同一套规则。
 ///
-/// 拒绝的四种情况，都是「不拦就会跑起来才发现」的：
+/// 拒绝的这些情况，都是「不拦就会跑起来才发现」的：
 /// - 解析失败 / 空脚本 —— 部署时少拷、拷坏，只会在跑任务时变成「脚本一步都没跑」；
 /// - 踩到动作红线（`restore`、不在白名单的应用、未知扩展工作流、等待超 60 秒）；
 /// - 脚本里再套脚本：执行器没有递归深度上限，脚本 A 调 A 会一直转，只能等任务超时回收；
-/// - 步骤多到离谱（> 60）：护栏按任务算的上限是 60 个动作，脚本展开后直接超标。
+/// - 步骤多到离谱（> 60）：护栏按任务算的上限是 60 个动作，脚本展开后直接超标；
+/// - `pending` 里写了不像函数名的东西、或者写了一个根本没有步骤去调用的名字
+///   （那种备注会一直挂着，让人以为「还没验过」，其实早就验过了）。
+pub fn parse_playbook(raw: &str, policy: &GuardPolicy) -> Result<PlaybookFile, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|e| format!("解析失败：{e}"))?;
+    let (note, pending, steps_value) = split_playbook(value)?;
+    let steps = validate_steps(steps_value, policy)?;
+    check_pending(&pending, &steps)?;
+
+    let note = note.map(|n| n.chars().take(NOTE_MAX_CHARS).collect::<String>());
+    Ok(PlaybookFile {
+        note,
+        pending,
+        steps,
+    })
+}
+
+/// 只取动作序列的旧入口。执行器与 `--check` 走的都是这条，行为与以前完全一致。
 pub fn validate_playbook(raw: &str, policy: &GuardPolicy) -> Result<Vec<Action>, String> {
-    let steps: Vec<Action> =
-        serde_json::from_str(raw).map_err(|e| format!("解析失败：{e}"))?;
+    parse_playbook(raw, policy).map(|f| f.steps)
+}
+
+/// 把两种写法拆成「备注 / 待核实 / 动作数组」三份。
+///
+/// 手写 `Value` 而不是 `#[serde(untagged)]`：untagged 认不出来时只会说
+/// 「data did not match any variant」，脚本里少个括号也看不出是哪一条——这个仓库的
+/// 报错是要能直接照着改的。
+fn split_playbook(value: Value) -> Result<(Option<String>, Vec<String>, Value), String> {
+    let Value::Object(mut map) = value else {
+        if value.is_array() {
+            return Ok((None, Vec::new(), value));
+        }
+        return Err("脚本必须是动作数组，或 {note, pending, steps} 对象".into());
+    };
+
+    let steps = map
+        .remove("steps")
+        .ok_or("脚本是对象形式，但缺少 steps（要写 {\"steps\":[…] }；裸动作数组也可以）")?;
+
+    let note = match map.remove("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err("note 必须是字符串".into()),
+    };
+
+    let pending = match map.remove("pending") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(items)) => {
+            if items.len() > PENDING_MAX {
+                return Err(format!(
+                    "pending 里有 {} 个名字，超过上限 {PENDING_MAX}：那不是几处不确定，是整份脚本都没底",
+                    items.len()
+                ));
+            }
+            let mut out: Vec<String> = vec![];
+            for it in items {
+                let Value::String(s) = it else {
+                    return Err("pending 只能是函数名字符串".into());
+                };
+                let s = s.trim().to_string();
+                if s.is_empty() {
+                    return Err("pending 里有空字符串".into());
+                }
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            out
+        }
+        Some(_) => return Err("pending 必须是字符串数组".into()),
+    };
+
+    if let Some(extra) = map.keys().next() {
+        return Err(format!(
+            "脚本里有认不出的字段：{extra}（只认 note / pending / steps）"
+        ));
+    }
+    Ok((note, pending, steps))
+}
+
+fn validate_steps(value: Value, policy: &GuardPolicy) -> Result<Vec<Action>, String> {
+    let steps: Vec<Action> = serde_json::from_value(value).map_err(|e| format!("解析失败：{e}"))?;
     if steps.is_empty() {
         return Err("脚本里一步都没有".into());
     }
@@ -657,6 +769,36 @@ pub fn validate_playbook(raw: &str, policy: &GuardPolicy) -> Result<Vec<Action>,
         check_action(step, policy).map_err(|e| format!("第 {i} 步：{e}"))?;
     }
     Ok(steps)
+}
+
+/// `pending` 里每个名字都得「像函数名」且「真有步骤在调它」。
+///
+/// 后半条看着挑剔，其实是防备注过期：验完函数名、脚本改好了，却忘了把名字从
+/// `pending` 里删掉——那份脚本会永远停在「待核实」，总管永远不派它，而没人知道为什么。
+fn check_pending(pending: &[String], steps: &[Action]) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let called: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Action::HelperCall { func, .. } => Some(func.as_str()),
+            _ => None,
+        })
+        .collect();
+    for name in pending {
+        if !name.starts_with("__cor3") {
+            return Err(format!(
+                "pending 里写了不像函数名的东西：{name}（helper_call 的函数名必须 __cor3 开头）"
+            ));
+        }
+        if !called.contains(&name.as_str()) {
+            return Err(format!(
+                "pending 里的 {name} 没有任何一步在调用它——核实完就删掉，别留着让整份脚本一直「待核实」"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -990,6 +1132,61 @@ mod tests {
         let raw = format!("[{}]", vec![one; 61].join(","));
         let err = validate_playbook(&raw, &policy()).unwrap_err();
         assert!(err.contains("超过单任务动作上限"), "实际：{err}");
+    }
+
+    // ---- 脚本文件：备注与「待现场核实」 ----
+
+    /// 裸动作数组仍然照旧解析（老脚本一个字都不用改），备注与待核实都是空的。
+    #[test]
+    fn a_bare_array_is_a_verified_playbook() {
+        let f = parse_playbook(r#"[{"do":"observe_status"},{"do":"wait","ms":1000}]"#, &policy())
+            .expect("老写法不该被拒");
+        assert_eq!(f.steps.len(), 2);
+        assert!(f.is_verified(), "裸数组没有 pending，应当算已核实");
+        assert!(f.note.is_none());
+    }
+
+    /// 对象形式：备注与待核实清单都要读出来，`--check` 与服务器靠它决定「派不派」。
+    #[test]
+    fn annotated_playbook_carries_note_and_pending() {
+        let raw = r#"{
+            "note": "  函数名来自旧交接文档，没在当前版本上验过  ",
+            "pending": ["__cor3ValuableSellItems","__cor3ValuableSellItems"],
+            "steps": [{"do":"helper_call","fn":"__cor3ValuableSellItems","args":[]}]
+        }"#;
+        let f = parse_playbook(raw, &policy()).expect("对象形式该能解析");
+        assert_eq!(f.steps.len(), 1);
+        assert!(!f.is_verified());
+        // 去重：同一个名字写两遍不算两处不确定
+        assert_eq!(f.pending, vec!["__cor3ValuableSellItems".to_string()]);
+        assert_eq!(f.note.as_deref(), Some("函数名来自旧交接文档，没在当前版本上验过"));
+        // 动作红线在对象形式里同样生效
+        let bad = r#"{"steps":[{"do":"terminal_cmd","cmd":"restore"}]}"#;
+        assert!(parse_playbook(bad, &policy()).unwrap_err().contains("禁止"));
+    }
+
+    /// 备注过期比没写更糟：`pending` 里挂着一个谁都不调用的名字，
+    /// 这份脚本就永远停在「待核实」，总管永远不派它，而没人看得出为什么。
+    #[test]
+    fn pending_must_be_called_and_look_like_a_function() {
+        // 名字不在任何 helper_call 里
+        let stale = r#"{"pending":["__cor3Gone"],"steps":[{"do":"observe_status"}]}"#;
+        let err = parse_playbook(stale, &policy()).unwrap_err();
+        assert!(err.contains("没有任何一步在调用它"), "实际：{err}");
+
+        // 不像函数名（helper_call 只认 __cor3 开头）
+        let odd = r#"{"pending":["myFunc"],"steps":[{"do":"helper_call","fn":"__cor3X"}]}"#;
+        let err = parse_playbook(odd, &policy()).unwrap_err();
+        assert!(err.contains("不像函数名"), "实际：{err}");
+
+        // 字段写错要能看出是哪个字段，而不是一句「解析失败」
+        let typo = r#"{"steps":[{"do":"observe_status"}],"comment":"说明"}"#;
+        let err = parse_playbook(typo, &policy()).unwrap_err();
+        assert!(err.contains("认不出的字段：comment"), "实际：{err}");
+
+        // 缺 steps 也要说清楚
+        let missing = r#"{"note":"只有备注"}"#;
+        assert!(parse_playbook(missing, &policy()).unwrap_err().contains("缺少 steps"));
     }
 
     // ---- 参数快照 ----

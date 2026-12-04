@@ -8,6 +8,22 @@ use std::path::Path;
 
 use cor3_common::GuardPolicy;
 
+/// 一份「能跑，但里面有函数名还没在真实环境核实过」的脚本。
+///
+/// 它不是错误：语法、动作红线、步数全都过了。但它也**不该被派出去**——
+/// 函数名对不上的结果是 `helper_call` 在页面里报错、任务按 `unknown` 结束，
+/// 而一串 `unknown` 会把整条工作流推进「空转停发」。所以服务器不把它列给总管，
+/// 自检也只 `[warn]` 一声，把该核实什么摆到人眼前。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingBook {
+    /// 脚本名（文件名去掉 `.json`）。
+    pub name: String,
+    /// 待核实的函数名，来自脚本里的 `pending`。
+    pub functions: Vec<String>,
+    /// 脚本里的备注，写给人看。
+    pub note: Option<String>,
+}
+
 /// 一次扫描的结果。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scan {
@@ -17,6 +33,8 @@ pub struct Scan {
     pub broken: Vec<(String, String)>,
     /// 扩展名不是 `.json` 的文件：节点与服务器都只认 `<名字>.json`，这些等于摆设。
     pub ignored: Vec<String>,
+    /// 能跑但还有函数名待核实的脚本（按名字排序）。
+    pub pending: Vec<PendingBook>,
 }
 
 impl Scan {
@@ -30,6 +48,9 @@ impl Scan {
         let mut parts = vec![];
         if !self.broken.is_empty() {
             parts.push(format!("{} 个有问题", self.broken.len()));
+        }
+        if !self.pending.is_empty() {
+            parts.push(format!("{} 个待现场核实", self.pending.len()));
         }
         if !self.ignored.is_empty() {
             parts.push(format!("{} 个非 .json 跳过", self.ignored.len()));
@@ -109,13 +130,25 @@ pub fn scan(dir: &Path, policy: &GuardPolicy) -> Scan {
         };
         let name = name.to_string();
         match std::fs::read_to_string(&p) {
-            Ok(raw) => match cor3_common::validate_playbook(&raw, policy) {
-                Ok(_) => out.names.push(name),
+            Ok(raw) => match cor3_common::parse_playbook(&raw, policy) {
+                Ok(book) => {
+                    // 能跑的照样算「通过」——它有语法问题才算坏。
+                    // 「待核实」单列一份，自检与服务器各自决定怎么对待它。
+                    if !book.pending.is_empty() {
+                        out.pending.push(PendingBook {
+                            name: name.clone(),
+                            functions: book.pending,
+                            note: book.note,
+                        });
+                    }
+                    out.names.push(name);
+                }
                 Err(e) => out.broken.push((file, e)),
             },
             Err(e) => out.broken.push((file, format!("读不了：{e}"))),
         }
     }
+    out.pending.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -159,6 +192,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 「待现场核实」不是错误：脚本照样算通过、照样能手工跑，
+    /// 但自检要把它单独点出来，服务器也不列给总管。
+    #[test]
+    fn scan_reports_pending_books_but_still_passes() {
+        let dir = tmp("pending");
+        std::fs::write(
+            dir.join("verified.json"),
+            r#"[{"do":"observe_status"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("unverified.json"),
+            r#"{"note":"函数名没验过","pending":["__cor3SellItems"],
+                "steps":[{"do":"helper_call","fn":"__cor3SellItems","args":[]}]}"#,
+        )
+        .unwrap();
+
+        let s = scan(&dir, &GuardPolicy::default());
+        assert!(s.ok(), "待核实不该让自检失败：{:?}", s.broken);
+        assert_eq!(s.names.len(), 2, "待核实的脚本也要能跑（手工下发）");
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(s.pending[0].name, "unverified");
+        assert_eq!(s.pending[0].functions, vec!["__cor3SellItems".to_string()]);
+        assert_eq!(s.pending[0].note.as_deref(), Some("函数名没验过"));
+        assert!(s.detail().contains("1 个待现场核实"), "实际：{}", s.detail());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn scan_of_missing_dir_is_a_failure_not_a_panic() {
         let dir = std::env::temp_dir().join("cor3-playbooks-does-not-exist");
@@ -178,6 +240,29 @@ mod tests {
         assert!(s.broken.is_empty(), "有脚本没通过：{:?}", s.broken);
         assert!(s.names.len() >= 5, "脚本数不对：{:?}", s.names);
         assert!(s.ignored.is_empty(), "多了节点读不了的文件：{:?}", s.ignored);
+    }
+
+    /// 仓库里那三份「动作细版」必须自己承认还没核实过。
+    ///
+    /// 这条守的是「没验过的函数名不许静默变成已验证」：谁把 `pending` 删了，
+    /// 服务器下一轮就会把它派给六个真号，而函数名对不对没人知道。
+    #[test]
+    fn repo_steps_playbooks_stay_pending() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let s = scan(&dir, &GuardPolicy::default());
+        let names: Vec<&str> = s.pending.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["expedition-collect-steps", "market-refresh-steps", "valuable-sell-steps"],
+            "待核实的脚本清单变了：{:?}",
+            s.pending
+        );
+        for p in &s.pending {
+            assert!(!p.functions.is_empty());
+            assert!(p.note.is_some(), "{} 没写备注，核实的人不知道该看什么", p.name);
+            // 能跑 ≠ 可以派：它照样在「通过」名单里，只是服务器不列给总管
+            assert!(s.names.contains(&p.name));
+        }
     }
 
     /// 名字解析：大小写能对上、`../` 出不了目录、目录没了不 panic。

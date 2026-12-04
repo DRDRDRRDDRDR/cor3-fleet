@@ -310,6 +310,21 @@ fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> R
     for file in &books.ignored {
         println!("[warn] 脚本 {file} 不是 .json，节点与服务器都不会用到（脚本库只放 .json）");
     }
+    // 「能跑」和「验过」是两件事。函数名对不上时 helper_call 会在页面里报错、
+    // 任务按 unknown 结束，一串 unknown 又会让那条工作流被停发——所以自检就把
+    // 「哪些名字还没在真实环境核对过」摆出来，别等六个号跑挂了再回头猜。
+    for b in &books.pending {
+        println!(
+            "[warn] 脚本 {:<24} {} 个函数名待现场核实：{}",
+            b.name,
+            b.functions.len(),
+            b.functions.join("、")
+        );
+        if let Some(note) = &b.note {
+            println!("       备注：{note}");
+        }
+        println!("       核实后从脚本的 pending 里删掉这些名字，总管才会派它");
+    }
 
     let health = tcp_reachable(&fc.server);
     line("服务器端口可达", health, fc.server.clone());

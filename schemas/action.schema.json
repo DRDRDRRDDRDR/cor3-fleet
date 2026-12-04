@@ -24,6 +24,15 @@
     { "type": "object", "required": ["do"], "properties": { "do": { "const": "ui_click" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "selector", "text"], "properties": { "do": { "const": "ui_type" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "fn"], "properties": { "do": { "const": "helper_call" }, "fn": { "type": "string", "pattern": "^__cor3" }, "args": {} }, "additionalProperties": false },
+    {
+      "type": "object",
+      "required": ["do", "kind"],
+      "properties": {
+        "do": { "const": "ext_trigger" },
+        "kind": { "enum": ["auto_jobs", "valuable_seller", "collect_all", "refresh_markets", "keep_alive"] }
+      },
+      "additionalProperties": false
+    },
     { "type": "object", "required": ["do", "name"], "properties": { "do": { "const": "playbook" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false },
     { "type": "object", "required": ["do", "ms"], "properties": { "do": { "const": "wait" }, "ms": { "type": "integer", "minimum": 0, "maximum": 60000 } }, "additionalProperties": false }
   ]

@@ -1,0 +1,19 @@
+{
+  "note": "动作细版远征收取：先请求远征与佣兵，等一会儿再一键收取，前后各一个余额读数。三个函数名来自旧项目交接文档，未在当前版本核对；请求那两个分开调用，是为了在回执里看出到底是远征没刷新出来还是佣兵没刷新出来。",
+  "pending": [
+    "__cor3RequestExpeditions",
+    "__cor3RequestMercenaries",
+    "__cor3CollectAll"
+  ],
+  "steps": [
+    { "do": "observe_status" },
+    { "do": "helper_call", "fn": "__cor3RequestExpeditions" },
+    { "do": "wait", "ms": 3000 },
+    { "do": "helper_call", "fn": "__cor3RequestMercenaries" },
+    { "do": "wait", "ms": 8000 },
+    { "do": "helper_call", "fn": "__cor3CollectAll" },
+    { "do": "wait", "ms": 5000 },
+    { "do": "observe_status" },
+    { "do": "observe_shot", "tag": "collect-after" }
+  ]
+}

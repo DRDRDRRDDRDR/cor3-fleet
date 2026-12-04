@@ -1,0 +1,22 @@
+{
+  "note": "动作细版卖货：先扫值钱文件与日志、取可卖清单、再批量卖，前后各一个余额读数。四个函数名来自旧项目交接文档，未在当前版本核对；确认前不要放进总管清单。这一步会真的卖东西，第一次核对请先用只读的 status-snapshot 确认页面在游戏里，再手工下发一次。",
+  "pending": [
+    "__cor3ValuableFileSearch",
+    "__cor3ValuableLogSearch",
+    "__cor3ValuableGetSellableItems",
+    "__cor3ValuableSellItems"
+  ],
+  "steps": [
+    { "do": "observe_status" },
+    { "do": "helper_call", "fn": "__cor3ValuableFileSearch" },
+    { "do": "wait", "ms": 3000 },
+    { "do": "helper_call", "fn": "__cor3ValuableLogSearch" },
+    { "do": "wait", "ms": 3000 },
+    { "do": "helper_call", "fn": "__cor3ValuableGetSellableItems" },
+    { "do": "observe_shot", "tag": "sellable-before" },
+    { "do": "helper_call", "fn": "__cor3ValuableSellItems" },
+    { "do": "wait", "ms": 10000 },
+    { "do": "observe_status" },
+    { "do": "observe_shot", "tag": "sellable-after" }
+  ]
+}

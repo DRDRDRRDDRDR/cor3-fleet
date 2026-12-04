@@ -61,24 +61,63 @@ impl AppState {
 /// 和节点执行器一套规则：执行器只读 `<名字>.json`（见 `crates/node/src/executor.rs`），
 /// 所以这里也只列 `.json`。以前把 `.yaml` 也算进来，目录里多放一个 YAML 就会出现
 /// 「总管看得到、节点跑不了」，而且失败表现是「跳过 N 步」，看着像参数没给对。
+///
+/// **带 `pending` 的脚本不列。** 那种脚本里的 `__cor3*` 函数名还没在真实环境核对过，
+/// 派出去的结果是 `helper_call` 在页面里报错、任务按 `unknown` 结束；`unknown` 又会让
+/// 那条工作流连续失败，最后被「空转停发」。所以「没验过」= 不进清单，
+/// 人工核对时仍可以直接下发（名字不经过这份清单）。
 pub fn playbook_names_in(dir: &Path) -> Vec<String> {
     let mut out = vec![];
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() {
-                continue;
-            }
-            if let Some(stem) = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(cor3_common::playbook_stem)
-            {
-                out.push(stem.to_string());
-            }
+    for (name, pending) in read_playbooks(dir) {
+        if pending.is_empty() {
+            out.push(name);
         }
     }
     out.sort();
+    out
+}
+
+/// 脚本库里「能跑、但还有函数名没核实过」的那几份（按名字排序）。
+///
+/// 服务器自己没有浏览器，核实不了；这份清单的用处是「别让人以为脚本库只有那六个」——
+/// `--check` 会逐条点名，这里给测试与文档一个可核对的落点。
+pub fn playbook_pending_in(dir: &Path) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = read_playbooks(dir)
+        .into_iter()
+        .filter(|(_, pending)| !pending.is_empty())
+        .collect();
+    out.sort();
+    out
+}
+
+/// 扫一遍目录，返回 `(脚本名, 待核实函数名)`。解析不了的文件直接跳过——
+/// 它们跑起来也不会成功，`cor3-node --check` 会逐条点名，不必在这里重复报一遍。
+fn read_playbooks(dir: &Path) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![];
+    let policy = cor3_common::GuardPolicy::default();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(stem) = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(cor3_common::playbook_stem)
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(book) = cor3_common::parse_playbook(&raw, &policy) else {
+            continue;
+        };
+        out.push((stem.to_string(), book.pending));
+    }
     out
 }
 
@@ -96,7 +135,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::playbook_names_in;
+    use super::{playbook_names_in, playbook_pending_in};
     use cor3_common::GuardPolicy;
     use std::path::Path;
 
@@ -128,8 +167,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cor3-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("nested.json")).expect("建不了临时目录");
-        std::fs::write(dir.join("daily-ops.json"), "[]").unwrap();
-        std::fs::write(dir.join("Legacy.JSON"), "[]").unwrap();
+        std::fs::write(dir.join("daily-ops.json"), r#"[{"do":"observe_status"}]"#).unwrap();
+        std::fs::write(dir.join("Legacy.JSON"), r#"[{"do":"observe_status"}]"#).unwrap();
         std::fs::write(dir.join("market.yaml"), "- do: wait").unwrap();
         std::fs::write(dir.join("README.md"), "说明").unwrap();
 
@@ -147,7 +186,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 仓库里那 6 个脚本都要被列出来，且一个 `.yaml` 都没有（有就说明脚本库混进了节点跑不了的）。
+    /// 仓库里那 6 个「在派」的脚本都要被列出来，且一个 `.yaml` 都没有
+    /// （有就说明脚本库混进了节点跑不了的）。
     #[test]
     fn repo_playbook_names_are_all_json() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
@@ -156,5 +196,50 @@ mod tests {
         for n in &names {
             assert!(dir.join(format!("{n}.json")).is_file(), "{n} 没有对应的 .json");
         }
+    }
+
+    /// 「待现场核实」的脚本不许出现在总管的清单里。
+    ///
+    /// 它们语法没问题、能跑，但里面的 `__cor3*` 函数名没在真实环境核对过：
+    /// 派出去只会得到一堆 unknown，然后那条工作流被空转停发——
+    /// 表现是「系统自己把自己关了」，查起来极难。所以宁可不派。
+    #[test]
+    fn pending_playbooks_are_kept_away_from_the_planner() {
+        let dir = std::env::temp_dir().join(format!("cor3-names-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ready.json"), r#"[{"do":"observe_status"}]"#).unwrap();
+        std::fs::write(
+            dir.join("guess.json"),
+            r#"{"note":"没验过","pending":["__cor3SellItems"],
+                "steps":[{"do":"helper_call","fn":"__cor3SellItems","args":[]}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(playbook_names_in(&dir), vec!["ready".to_string()]);
+        assert_eq!(
+            playbook_pending_in(&dir),
+            vec![("guess".to_string(), vec!["__cor3SellItems".to_string()])]
+        );
+        // 待核实的脚本照样在目录里、照样能手工下发，只是不经过这份清单
+        assert!(dir.join("guess.json").is_file());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 仓库里的细化版脚本必须仍然是「待核实」，否则它们会被总管派到真号上。
+    #[test]
+    fn repo_pending_playbooks_are_exactly_the_three_step_versions() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let pending: Vec<String> = playbook_pending_in(&dir).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            pending,
+            vec![
+                "expedition-collect-steps".to_string(),
+                "market-refresh-steps".to_string(),
+                "valuable-sell-steps".to_string()
+            ],
+            "待核实清单变了：{pending:?}"
+        );
     }
 }

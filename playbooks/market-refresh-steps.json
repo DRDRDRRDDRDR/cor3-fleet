@@ -1,0 +1,23 @@
+{
+  "note": "动作细版市场刷新：自己挑单、接单、完成，不依赖扩展里的 refresh_markets。四个函数名来自旧项目交接文档，没有在当前游戏版本上逐个核对过；启用前先按 README 那次导出把名字与参数形状对一遍，然后删掉 pending 里的对应条目。不给 jobId 时接单与完成两步整步跳过，只剩纯刷新。",
+  "pending": [
+    "__cor3RefreshAllMarketsSequential",
+    "__cor3AutoJobGetMarketOptions",
+    "__cor3AutoJobTake",
+    "__cor3AutoJobComplete"
+  ],
+  "steps": [
+    { "do": "observe_status" },
+    { "do": "observe_shot", "tag": "market-before" },
+    { "do": "helper_call", "fn": "__cor3RefreshAllMarketsSequential" },
+    { "do": "wait", "ms": 20000 },
+    { "do": "helper_call", "fn": "__cor3AutoJobGetMarketOptions" },
+    { "do": "wait", "ms": 3000 },
+    { "do": "helper_call", "fn": "__cor3AutoJobTake", "args": ["${jobId}"] },
+    { "do": "wait", "ms": 5000 },
+    { "do": "helper_call", "fn": "__cor3AutoJobComplete", "args": ["${jobId}"] },
+    { "do": "wait", "ms": 5000 },
+    { "do": "observe_status" },
+    { "do": "observe_shot", "tag": "market-after" }
+  ]
+}
