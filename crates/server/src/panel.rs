@@ -78,6 +78,7 @@ word-break:break-all}
   <section><h2>节点</h2><table id="nodes"></table></section>
   <section><h2>账号</h2><table id="accounts"></table></section>
   <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
+  <section><h2>脚本（跳过比例）</h2><div id="booksum" class="mono" style="color:#8b949e;margin-bottom:6px"></div><table id="books"></table></section>
   <section><h2>任务</h2><table id="tasks"></table></section>
   <section><h2>事件与护栏</h2><table id="events"></table></section>
   <section>
@@ -229,14 +230,41 @@ async function load(){
     '<th>失败</th><th>撤销</th><th>成功率</th><th>平均耗时</th><th>最近</th></tr>' +
     (wfRows || '<tr><td colspan="9" class="empty">还没有跑完的任务</td></tr>');
 
+  // 脚本跳过：任务看着 done、实际那一步因为 ${参数} 没填上整步跳过了。
+  // 单条任务里「跳过 2 步」看不出是设计还是没给参数，按脚本名累计才看得出来，
+  // 所以单独一张表，跳过比例高的排前面。
+  const pb = data.playbooks || {};
+  const books = pb.books || [];
+  $('booksum').textContent = books.length
+    ? ('共跳过 ' + (pb.totalSkipped||0) + ' 步（今天 ' + (pb.todaySkipped||0) + ' 步，' +
+       (pb.skipping||0) + ' 个脚本在跳）—— 跳过 = 参数没对上，那一步没执行')
+    : '还没有脚本执行记录';
+  $('books').innerHTML = '<tr><th>脚本</th><th>次数</th><th>走了几步</th><th>跳过步</th>'+
+    '<th>跳过比例</th><th>账号</th><th>最近跳过</th></tr>' +
+    (books.length ? books.map(b => {
+      const recent = (b.recentSkips||[]).map(r =>
+        '<span class="mono">'+esc(r.taskId)+'</span> '+(r.skipped||0)+' 步 · '+ago(r.at)).join('<br>');
+      const flag = b.noSteps ? ' <span class="bad">一步没跑</span>'
+        : (b.skipping ? ' <span class="warn">在跳</span>' : '');
+      const total = (b.ranSteps||0) + (b.skippedSteps||0);
+      return '<tr><td><b>'+esc(b.name)+'</b>'+flag+'</td>'+
+        '<td>'+b.runs+'</td>'+
+        '<td class="mono">'+(b.ranSteps||0)+' / '+total+'</td>'+
+        '<td class="'+(b.skippedSteps?'bad':'')+'">'+(b.skippedSteps||0)+'</td>'+
+        '<td>'+pct(b.skipRate)+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+esc((b.accounts||[]).join(', '))+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+(recent || '—')+'</td></tr>';
+    }).join('') : '<tr><td colspan="7" class="empty">还没有跑过脚本</td></tr>');
+
   $('tasks').innerHTML = '<tr><th>任务</th><th>账号</th><th>类型</th><th>状态</th><th>结果</th><th>截图</th><th>时间</th></tr>' +
     (tasks.length ? tasks.slice(0,25).map(t => {
       const ev = (t.evidence||[]).filter(e => e.kind === 'screenshot' && e.path);
       const shots = ev.slice(-2).map(e => '<img class="thumb" src="/api/evidence?token='+encodeURIComponent(token())+'&path='+encodeURIComponent(e.path)+'" onclick="showImg(\''+esc(e.path)+'\')">').join('');
+      const sk = (t.result && t.result.skippedSteps) || 0;
       const res = t.result ? JSON.stringify(t.result).slice(0,90) : '';
       return '<tr><td class="mono">'+esc(t.id)+'</td><td class="mono">'+esc(t.account)+'</td>'+
         '<td>'+esc(t.kind)+'</td><td class="'+sc(t.state)+'">'+esc(t.state)+'</td>'+
-        '<td class="mono" style="color:#8b949e">'+esc(res)+'</td><td>'+shots+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+(sk ? '<span class="bad">跳过 '+sk+' 步</span> ' : '')+esc(res)+'</td><td>'+shots+'</td>'+
         '<td>'+ago(t.finishedAt || t.createdAt)+'</td></tr>';
     }).join('') : '<tr><td colspan="7" class="empty">还没有任务</td></tr>');
 
@@ -406,6 +434,25 @@ mod tests {
             !PAGE.contains("type=\"text\" id=\"logdate\"") && !PAGE.contains("placeholder=\"YYYYMMDD"),
             "日期不该再是手输的输入框"
         );
+    }
+
+    /// 跳过步数以前只在任务详情里，「看着 done、其实没跑」得点开才知道。
+    /// 这张表按跳过比例排，是给人一眼看出「总管一直没把参数给对」的。
+    #[test]
+    fn page_has_playbook_skip_table() {
+        for needle in [
+            "id=\"books\"",
+            "id=\"booksum\"",
+            "data.playbooks",
+            "跳过比例",
+            "参数没对上",
+            "一步没跑",
+            "recentSkips",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 跳过要能在任务列表里直接看见，不用展开 JSON
+        assert!(PAGE.contains("t.result.skippedSteps"), "任务表缺少跳过步数标记");
     }
 
     /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。
