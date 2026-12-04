@@ -245,6 +245,22 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
         }
     }
 
+    // 「未达标」也得吭声：任务 `done`、收益照记、脚本也真跑了，只是**没达到任务自己声明的那条线**
+    // （余额没涨、进度没动）。这类任务在面板上是绿的，在空转与跳过的告警里也不会出现，
+    // 因为判定刻意不改任务状态。连着三条同样的预期都没达到，要么这条工作流不产出，
+    // 要么那个预期本身写错了——两种都得有人看一眼。只落事件，不停发、不改状态。
+    for u in st.store.unmet_workflows() {
+        if st.store.report_unmet_once(&u, now) {
+            tracing::warn!(
+                account = %u.account,
+                workflow = %u.workflow,
+                streak = u.streak,
+                metrics = ?u.metrics,
+                "连续未达标，检查这条工作流的产出或那个预期是否写错"
+            );
+        }
+    }
+
     created
 }
 
@@ -552,5 +568,89 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    fn unmet_events(st: &Arc<AppState>) -> usize {
+        st.store
+            .overview()["events"]
+            .as_array()
+            .map(|v| v.iter().filter(|e| e["kind"] == "expect.unmet").count())
+            .unwrap_or(0)
+    }
+
+    /// 落三条「预期没达到」的成功任务：余额一直没涨（expect 要求 > 10000）。
+    fn three_unmet_jobs(st: &Arc<AppState>) {
+        for i in 0..3 {
+            let id = format!("seq1-refresh-markets-{}", i + 1);
+            st.store.enqueue(
+                Task {
+                    id: id.clone(),
+                    request_key: id.clone(),
+                    account: "seq1".into(),
+                    kind: TaskKind::Market,
+                    actions: vec![Action::ObserveStatus],
+                    expect: Some(serde_json::json!({
+                        "anyOf": [{"metric": "credits", "op": ">", "than": 10000}]
+                    })),
+                    max_actions: 20,
+                },
+                100 + i,
+            );
+            st.store.finish_task(
+                &id,
+                cor3_common::TaskState::Done,
+                serde_json::json!({"credits": 9000}),
+                vec![],
+                200 + i,
+            );
+        }
+        back_to_idle(st);
+    }
+
+    /// 未达标要从 tick 里走进事件表，而且**不许停发**。
+    ///
+    /// 空转是「任务失败」，会停发那条工作流；未达标不是失败——任务成功、收益照记，
+    /// 只是没达到它自己声明的那条线。用一次没达到预期停掉一条工作流，等于把功能关死。
+    #[test]
+    fn scheduler_reports_expect_that_keeps_missing() {
+        let st = app("unmet");
+        st.store.upsert_account(account("seq1"));
+        three_unmet_jobs(&st);
+        assert_eq!(unmet_events(&st), 0, "还没跑 tick，不该凭空报警");
+
+        tick_with(&st, 10_000, &one_job());
+        assert_eq!(unmet_events(&st), 1, "连着三条未达标要落一条事件");
+
+        // 同一账号 × 同一工作流每天一条，下一轮不重复写
+        tick_with(&st, 20_000, &one_job());
+        assert_eq!(unmet_events(&st), 1);
+
+        let ev = st.store.overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "expect.unmet")
+            .cloned()
+            .unwrap();
+        assert_eq!(ev["account"], "seq1");
+        assert_eq!(ev["details"]["workflow"], "refresh-markets");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["metrics"], serde_json::json!(["credits"]));
+        assert_eq!(ev["details"]["lastTask"], "seq1-refresh-markets-3");
+
+        // 改状态会被连带进 G9 与空转停发；这里只许告警
+        assert_eq!(st.store.account("seq1").unwrap().state, "idle");
+        assert_eq!(st.store.account("seq1").unwrap().no_progress, 0);
+        assert!(st.store.stalled_workflows().is_empty());
+
+        // 而且这条工作流照常发：空转那条会跳过，未达标不跳
+        let wf = vec![Job {
+            name: "refresh-markets",
+            every_secs: 60,
+            kind: TaskKind::Market,
+            actions: vec![Action::ObserveStatus],
+            min_gap_secs: 0,
+        }];
+        assert_eq!(tick_with(&st, 30_000, &wf), 1, "未达标只告警，不许停发");
     }
 }

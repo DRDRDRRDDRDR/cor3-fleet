@@ -1263,6 +1263,49 @@ impl Store {
         })
     }
 
+    // ---- 连续未达标告警 ----
+
+    /// 当前连着几条都没达到预期的工作流（账号 × 工作流）。
+    pub fn unmet_workflows(&self) -> Vec<UnmetWorkflow> {
+        self.with(|db| unmet_locked(db))
+    }
+
+    /// 给一条连续未达标的工作流落 `expect.unmet` 事件，同一账号 × 同一工作流每天至多一条。
+    ///
+    /// 去重口径照 `report_stall_once`：回查事件表，不另存状态。
+    /// **只是告警**：既不改任务状态，也不像空转那样停发——「余额没涨」不能停掉一条工作流，
+    /// 那等于用一次没达到预期把功能关死（跟跳过那条一样的道理）。
+    pub fn report_unmet_once(&self, u: &UnmetWorkflow, now: i64) -> bool {
+        self.with(|db| {
+            let day_start = today_start(now);
+            let already = db.events.iter().any(|e| {
+                e.kind == "expect.unmet"
+                    && e.account_alias.as_deref() == Some(u.account.as_str())
+                    && e.details.get("workflow").and_then(Value::as_str)
+                        == Some(u.workflow.as_str())
+                    && e.at >= day_start
+            });
+            if already {
+                return false;
+            }
+            self.push_event_at(
+                db,
+                now,
+                "scheduler",
+                "expect.unmet",
+                None,
+                Some(&u.account),
+                json!({
+                    "workflow": u.workflow,
+                    "streak": u.streak,
+                    "metrics": u.metrics,
+                    "lastTask": u.last_task,
+                }),
+            );
+            true
+        })
+    }
+
     pub fn policy(&self) -> GuardPolicy {
         self.with(|db| db.policy.clone())
     }
@@ -1784,10 +1827,16 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
     let mut today = ExpectTally::default();
     let mut total = ExpectTally::default();
     let mut unmet: Vec<Value> = vec![];
+    // 今天已结束的任务总数：采纳率的分母。没带 expect 的也数——要看的正是「有多少没带」
+    let mut ended = 0i64;
 
     for t in db.tasks.values() {
         if t.is_open() {
             continue;
+        }
+        let at = t.ended_at();
+        if at >= day_start {
+            ended += 1;
         }
         // 只有设了 expect 的任务才有这个字段。没设的不进分母，
         // 否则「达标率」会被一堆本来就没有预期的任务稀释掉。
@@ -1795,7 +1844,6 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
             continue;
         };
         let met = v.get("met").and_then(Value::as_bool);
-        let at = t.ended_at();
         total.add(met);
         if at >= day_start {
             today.add(met);
@@ -1824,12 +1872,149 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
     unmet.sort_by_key(|v| std::cmp::Reverse(v["at"].as_i64().unwrap_or(0)));
     let unmet_count = unmet.len() as i64;
     unmet.truncate(3);
+
+    // 「总管到底给多少任务带了 expect」。
+    //
+    // 上一轮留了个待办：加「连续未达标」告警之前先量一下采纳率——如果模型根本不给 expect，
+    // 那条告警就是一段永远不触发的死代码，看着和「一切正常」一模一样。
+    // 与其等人去数状态文件，不如把这两个数放进概览：`checked / ended` 就是采纳率。
+    // 分母是**今天已结束的全部任务**（含调度器派的那一堆，它们本来就不带 expect）——
+    // 这正是要看的：带 expect 的到底是少数还是全都没带。
+    let rate = if ended == 0 {
+        Value::Null
+    } else {
+        json!((today.checked * 100 + ended / 2) / ended)
+    };
+
+    let flagged: Vec<Value> = unmet_locked(db).iter().map(UnmetWorkflow::to_json).collect();
     json!({
         "today": today.to_json(),
         "total": total.to_json(),
+        "adoption": {"ended": ended, "checked": today.checked, "rate": rate},
         "unmetCount": unmet_count,
         "unmet": unmet,
+        "flaggedCount": flagged.len(),
+        "flagged": flagged,
+        "streak": UNMET_STREAK,
     })
+}
+
+/// 连续几条「未达标」才算「这条工作流的预期一直是空的」。
+///
+/// 三条，和空转、跳过同一个阈值：一次没达到预期可能只是这一轮行情不好，
+/// 连着三条同样的预期都没达到，要么这条工作流本身不产出，要么那个预期写错了。
+pub const UNMET_STREAK: i64 = 3;
+
+/// 一条连着几条都没达到预期的工作流（账号 × 工作流）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmetWorkflow {
+    pub account: String,
+    pub workflow: String,
+    pub streak: i64,
+    pub last_task: String,
+    pub last_at: i64,
+    /// 最近这条任务里没满足的指标名（去重、最多三个）。
+    pub metrics: Vec<String>,
+}
+
+impl UnmetWorkflow {
+    fn to_json(&self) -> Value {
+        json!({
+            "account": self.account,
+            "workflow": self.workflow,
+            "streak": self.streak,
+            "lastTask": self.last_task,
+            "lastAt": self.last_at,
+            "metrics": self.metrics,
+        })
+    }
+}
+
+/// 算出所有「连着几条都没达到预期」的工作流。
+///
+/// 口径（与空转那套对齐，只有一处刻意不同）：
+/// - 只数**判得出来**的任务：`met: false` 计数，`met: true` 立刻清零；
+/// - `met: null`（结果里没这个指标、或没有前值）**既不计数也不清零**——
+///   判不出来既不是达标也不是没达标，让它清零的话，一条忘了带 `observe_status`
+///   的任务就能把连续洗白，等于这条告警永远指不到真问题；
+/// - 没设 expect 的任务（结果里连 `expectMet` 都没有）不进这条时间线，
+///   否则调度器每十分钟派的 monitor 会把「连续」冲得毫无意义。
+fn unmet_locked(db: &Db) -> Vec<UnmetWorkflow> {
+    // 先按账号 × 工作流分组，组内按结束时间排；同一时刻用 id 兜底，否则「连续」是随机的
+    let mut per: HashMap<(String, String), Vec<&TaskRow>> = HashMap::new();
+    for t in db.tasks.values() {
+        if t.is_open() || !t.result.get("expectMet").is_some() {
+            continue;
+        }
+        per.entry((t.task.account.clone(), workflow_of(&t.task)))
+            .or_default()
+            .push(t);
+    }
+
+    let mut out = vec![];
+    for ((account, workflow), mut rows) in per {
+        rows.sort_by_key(|t| (t.ended_at(), t.created_at, t.task.id.clone()));
+        let mut streak = 0;
+        let mut metrics: Vec<String> = vec![];
+        let mut last_task = String::new();
+        let mut last_at = 0;
+        for t in rows.iter().rev() {
+            let met = t.result["expectMet"].get("met").and_then(Value::as_bool);
+            match met {
+                Some(false) => {
+                    streak += 1;
+                    if last_task.is_empty() {
+                        last_task = t.task.id.clone();
+                        last_at = t.ended_at();
+                        metrics = failed_metrics(&t.result["expectMet"]);
+                    }
+                }
+                // 达标就把连续打断：修好了就该消失，不能挂一辈子
+                Some(true) => break,
+                // 判不出来：既不计数也不打断
+                None => continue,
+            }
+        }
+        if streak >= UNMET_STREAK {
+            out.push(UnmetWorkflow {
+                account,
+                workflow,
+                streak,
+                last_task,
+                last_at,
+                metrics,
+            });
+        }
+    }
+    // 连续得最多的排最前，其次最近发生的
+    out.sort_by(|a, b| {
+        b.streak
+            .cmp(&a.streak)
+            .then_with(|| b.last_at.cmp(&a.last_at))
+            .then_with(|| a.account.cmp(&b.account))
+            .then_with(|| a.workflow.cmp(&b.workflow))
+    });
+    out
+}
+
+/// 一条判定里没满足的指标名，去重、最多三个。面板横幅上写「credits」比写整条子句好读。
+fn failed_metrics(verdict: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for d in verdict.get("details").and_then(Value::as_array).into_iter().flatten() {
+        if d.get("met").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        let Some(m) = d.get("metric").and_then(Value::as_str) else {
+            continue;
+        };
+        if !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
+    out
 }
 
 /// 连续几条失败算「这条工作流卡住了」。
@@ -2071,16 +2256,18 @@ pub fn eval_expect(expect: &Value, result: &Value, before_credits: Option<i64>) 
         let current = match metric {
             "credits" => result.get("credits").and_then(Value::as_i64).map(|v| v as f64),
             "renown" => result.get("renown").and_then(Value::as_f64),
-            "dailyDone" => result.get("dailyDone").and_then(Value::as_bool).map(|b| if b { 1.0 } else { 0.0 }),
+            // 面板右上角 `[已完成/总数]` 的分子，节点在 `observe_status` 时读出来。
+            // 以前这里认的是 `dailyDone`，而回执里从来没有那个字段，等于写了个永远判不出来的指标。
+            "progress" => result.get("progress").and_then(Value::as_i64).map(|v| v as f64),
             _ => None,
         };
         let Some(cur) = current else {
             details.push(json!({"metric": metric, "met": null, "reason": "结果里没有该指标"}));
             continue;
         };
-        // eq 直接比较
+        // eq 直接比较。三种指标都是数字，认不出来就记「判不出来」而不是判成没达标
         if let Some(eq) = c.get("eq") {
-            let target = eq.as_f64().or_else(|| eq.as_bool().map(|b| if b { 1.0 } else { 0.0 }));
+            let target = eq.as_f64();
             let met = target.map(|t| (cur - t).abs() < f64::EPSILON).unwrap_or(false);
             if target.is_some() {
                 any_known = true;
@@ -2228,13 +2415,19 @@ mod tests {
         assert_eq!(v["met"], false);
     }
 
+    /// 三种指标都必须是「节点真能读出来」的那些。
+    ///
+    /// 以前这里认 `dailyDone`，而回执里从来没有那个字段——写它的任务全部落在「无法判定」。
+    /// 现在换成 `progress`（面板 `[24/200]` 的分子），节点在 `observe_status` 时会带进结果。
     #[test]
-    fn expect_daily_done_and_unknown_metric() {
-        let expect = json!({"anyOf":[{"metric":"dailyDone","eq":true}]});
-        assert_eq!(eval_expect(&expect, &json!({"dailyDone": true}), None)["met"], true);
-        assert_eq!(eval_expect(&expect, &json!({"dailyDone": false}), None)["met"], false);
+    fn expect_progress_and_unknown_metric() {
+        let expect = json!({"anyOf":[{"metric":"progress","op":">=","than":25}]});
+        assert_eq!(eval_expect(&expect, &json!({"progress": 30}), None)["met"], true);
+        assert_eq!(eval_expect(&expect, &json!({"progress": 24}), None)["met"], false);
+        // 这一轮没读到进度（面板没渲染出 [n/m]）→ 判不出来，不许当成没达标
+        assert_eq!(eval_expect(&expect, &json!({"credits": 100}), None)["met"], Value::Null);
 
-        let unknown = json!({"anyOf":[{"metric":"somethingElse","eq":true}]});
+        let unknown = json!({"anyOf":[{"metric":"somethingElse","op":">","than":1}]});
         assert_eq!(eval_expect(&unknown, &json!({}), None)["met"], Value::Null);
         // 没有前值时不能猜
         let need_before = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
@@ -2293,7 +2486,7 @@ mod tests {
         let day = today_start(now) + 60;
 
         let cases = [
-            (json!({"anyOf":[{"metric":"dailyDone","eq":true}]}), json!({"dailyDone": true})),
+            (json!({"anyOf":[{"metric":"progress","op":">=","than":25}]}), json!({"progress": 30})),
             (json!({"anyOf":[{"metric":"credits","op":">","than":9000}]}), json!({"credits": 100})),
             (json!({"anyOf":[{"metric":"somethingElse","eq":1}]}), json!({})),
         ];
@@ -2343,6 +2536,165 @@ mod tests {
         assert_eq!(u2.state, "done", "未达标只记录，不许把任务改成失败");
         assert_eq!(s.account("seqG").unwrap().state, "idle");
         assert_eq!(s.account("seqG").unwrap().no_progress, 0);
+    }
+
+    /// 一条带 expect 的任务：`id` 决定工作流（`账号-工作流-时间槽`），余额低于 10000 就是未达标。
+    fn expect_task(s: &Store, id: &str, alias: &str, credits: i64, at: i64) {
+        let mut t = task(id, alias);
+        t.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":10000}]}));
+        s.enqueue(t, at);
+        s.finish_task(id, TaskState::Done, json!({"credits": credits}), vec![], at + 1);
+    }
+
+    /// 「未达标」以前只躺在单条任务的 `result` 里：任务绿的、收益照记，
+    /// 空转（任务失败）与跳过（脚本没执行）两条告警都不会报它。
+    /// 连着三条同样的预期没达到，就得有人看一眼。
+    #[test]
+    fn expect_unmet_streak_needs_three_tasks() {
+        let s = tmp_store("expect-unmet-streak");
+        s.upsert_account(account("seqU", "node-a", "automation"));
+        expect_task(&s, "seqU-refresh-markets-1", "seqU", 9000, 100);
+        expect_task(&s, "seqU-refresh-markets-2", "seqU", 9000, 200);
+        assert!(s.unmet_workflows().is_empty(), "两条不够：一次没达到可能是这一轮行情不好");
+
+        expect_task(&s, "seqU-refresh-markets-3", "seqU", 9000, 300);
+        let u = s.unmet_workflows();
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert_eq!(u[0].account, "seqU");
+        assert_eq!(u[0].workflow, "refresh-markets");
+        assert_eq!(u[0].streak, 3);
+        assert_eq!(u[0].metrics, vec!["credits".to_string()]);
+        assert_eq!(u[0].last_task, "seqU-refresh-markets-3");
+    }
+
+    /// 达标一条就清零：修好之后横幅要能自己消失，不能挂一辈子。
+    /// 而且数的只是**最近**那一段，中间成过一次就算翻篇。
+    #[test]
+    fn a_met_expect_clears_the_unmet_streak() {
+        let s = tmp_store("expect-unmet-cleared");
+        s.upsert_account(account("seqU", "node-a", "automation"));
+        expect_task(&s, "seqU-collect-all-1", "seqU", 9000, 100);
+        expect_task(&s, "seqU-collect-all-2", "seqU", 9000, 200);
+        expect_task(&s, "seqU-collect-all-3", "seqU", 12000, 300); // 达标
+        expect_task(&s, "seqU-collect-all-4", "seqU", 9000, 400);
+        expect_task(&s, "seqU-collect-all-5", "seqU", 9000, 500);
+        assert!(s.unmet_workflows().is_empty(), "中间成过一次，后面才两条，不该报");
+
+        expect_task(&s, "seqU-collect-all-6", "seqU", 9000, 600);
+        let u = s.unmet_workflows();
+        assert_eq!(u[0].streak, 3, "清零之后重新数，只数最近这三条");
+        assert_eq!(u[0].last_task, "seqU-collect-all-6");
+    }
+
+    /// 判不出来（`met: null`）既不算数也不清零。
+    ///
+    /// 让它清零的话，一条忘了带 `observe_status` 的任务就能把连续洗白——
+    /// 而「结果里没有该指标」恰恰是最常见的情形。它也不算「未达标」：
+    /// 没读到不等于没达到，这正是 `expect` 一直坚持「不猜」的地方。
+    #[test]
+    fn unknown_verdict_neither_counts_nor_clears() {
+        let s = tmp_store("expect-unmet-unknown");
+        s.upsert_account(account("seqU", "node-a", "automation"));
+        expect_task(&s, "seqU-valuable-seller-1", "seqU", 9000, 100);
+        expect_task(&s, "seqU-valuable-seller-2", "seqU", 9000, 200);
+        // 这条回执里没有 credits：判定是 null
+        let mut t = task("seqU-valuable-seller-3", "seqU");
+        t.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":10000}]}));
+        s.enqueue(t, 300);
+        s.finish_task("seqU-valuable-seller-3", TaskState::Done, json!({}), vec![], 301);
+        expect_task(&s, "seqU-valuable-seller-4", "seqU", 9000, 400);
+
+        let u = s.unmet_workflows();
+        assert_eq!(u.len(), 1, "中间那条判不出来的不该打断连续：{u:?}");
+        assert_eq!(u[0].streak, 3);
+
+        // 反过来也不能把 null 当未达标数：三条判不出来 + 两条未达标，还是只有两条
+        let s2 = tmp_store("expect-unmet-unknown-only");
+        s2.upsert_account(account("seqV", "node-a", "automation"));
+        for i in 0..3 {
+            let id = format!("seqV-market-{}", i + 1);
+            let mut t = task(&id, "seqV");
+            t.expect = Some(json!({"anyOf":[{"metric":"renown","op":">=","than":20}]}));
+            s2.enqueue(t, 100 + i);
+            s2.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 101 + i);
+        }
+        expect_task(&s2, "seqV-market-4", "seqV", 9000, 200);
+        expect_task(&s2, "seqV-market-5", "seqV", 9000, 300);
+        assert!(s2.unmet_workflows().is_empty(), "判不出来的那三条不许被算成未达标");
+    }
+
+    /// 连的是「账号 × 工作流」，不是账号：两个号各两条、或者一个号两条工作流各两条，都不算。
+    /// 按工作流分开数，才能指着一条说「这条不产出」。
+    #[test]
+    fn expect_unmet_groups_by_account_and_workflow() {
+        let s = tmp_store("expect-unmet-groups");
+        s.upsert_account(account("seqU", "node-a", "automation"));
+        s.upsert_account(account("seqV", "node-a", "automation"));
+        expect_task(&s, "seqU-refresh-markets-1", "seqU", 9000, 100);
+        expect_task(&s, "seqV-refresh-markets-2", "seqV", 9000, 200);
+        expect_task(&s, "seqU-collect-all-3", "seqU", 9000, 300);
+        expect_task(&s, "seqV-collect-all-4", "seqV", 9000, 400);
+        assert!(s.unmet_workflows().is_empty(), "换个号、换条工作流都不该被串成一条");
+    }
+
+    /// 事件每账号 × 每工作流每天一条，去重照空转那套回查事件表；
+    /// **而且不许动任务状态**——未达标不是失败，改状态会连带 G9 与空转停发。
+    #[test]
+    fn expect_unmet_event_is_written_once_a_day() {
+        let s = tmp_store("expect-unmet-event");
+        s.upsert_account(account("seqU", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let base = today_start(now) + 60;
+        expect_task(&s, "seqU-refresh-markets-1", "seqU", 9000, base);
+        expect_task(&s, "seqU-refresh-markets-2", "seqU", 9000, base + 10);
+        expect_task(&s, "seqU-refresh-markets-3", "seqU", 9000, base + 20);
+
+        let u = s.unmet_workflows().remove(0);
+        assert!(s.report_unmet_once(&u, now), "第一次要写");
+        assert!(!s.report_unmet_once(&u, now + 60), "同一账号 × 同一工作流每天一条");
+
+        let events = s.overview()["events"].as_array().cloned().unwrap_or_default();
+        let ev = events
+            .iter()
+            .find(|e| e["kind"] == "expect.unmet")
+            .cloned()
+            .expect("应当有一条 expect.unmet");
+        assert_eq!(ev["details"]["workflow"], "refresh-markets");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["metrics"], json!(["credits"]));
+        assert_eq!(ev["account"], "seqU");
+
+        // 三条任务仍然是 done、账号仍然 idle：告警不改任何状态
+        assert_eq!(
+            s.tasks().iter().filter(|t| t.state == "done").count(),
+            3
+        );
+        assert_eq!(s.account("seqU").unwrap().state, "idle");
+        assert_eq!(s.account("seqU").unwrap().no_progress, 0);
+    }
+
+    /// 采纳率：分母是今天跑完的**全部**任务（含调度器派的那一堆），分子是带 expect 的。
+    /// 这条回答的就是上一轮留下的那句话——「总管到底给了多少 expect」。
+    #[test]
+    fn expect_adoption_counts_all_finished_tasks() {
+        let s = tmp_store("expect-adoption");
+        s.upsert_account(account("seqH", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let base = today_start(now) + 60;
+
+        expect_task(&s, "seqH-refresh-markets-1", "seqH", 9000, base);
+        for i in 0..2 {
+            let id = format!("seqH-monitor-{}", i + 1);
+            s.enqueue(task(&id, "seqH"), base + 10 + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + 11 + i);
+        }
+
+        let ex = s.overview()["expects"].clone();
+        assert_eq!(ex["adoption"]["ended"], 3, "三条都跑完了：{ex}");
+        assert_eq!(ex["adoption"]["checked"], 1);
+        assert_eq!(ex["adoption"]["rate"], 33, "1/3 四舍五入成 33%");
+        // 采纳率是分子分母，不是第二个「未达标」：这条任务确实未达标
+        assert_eq!(ex["today"]["unmet"], 1);
     }
 
     #[test]

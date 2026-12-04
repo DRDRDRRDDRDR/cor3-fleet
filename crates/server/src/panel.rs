@@ -176,6 +176,16 @@ async function load(){
         (b.streak||0) + ' 次在跳：' + why + '）';
     }).join(' · ') + '，多半是总管没把 ${参数} 填进 args');
   }
+  // 未达标：任务成功、脚本真跑了，只是没达到任务自己声明的那条线。
+  // 它比跳过更安静——跳过至少会少记几步，未达标在结果里跟正常跑完一模一样。
+  const unmetFlag = (data.expects && data.expects.flagged) || [];
+  if(unmetFlag.length){
+    notices.push('<b>未达标告警</b>：' + unmetFlag.map(f => {
+      const m = (f.metrics || []).length ? '（' + esc(f.metrics.join('、')) + '）' : '';
+      return '<b>' + esc(f.account) + '</b> 的 ' + esc(f.workflow) + ' 连续 ' + (f.streak||0) +
+        ' 条没达到预期' + m;
+    }).join(' · ') + '，任务没失败也没停发，看是这条工作流不产出，还是预期本身写错了');
+  }
   if(notices.length){
     $('notice').innerHTML = notices.join(' &nbsp;|&nbsp; ');
     $('notice').style.display = 'block';
@@ -202,9 +212,17 @@ async function load(){
       ' 未满足 ' + (f.op || '') + ' ' + (f.than === undefined ? '' : f.than)).join('、');
     return u.taskId + (why ? '：' + why : '');
   }).join('\n');
+  // 采纳率：今天跑完的任务里有多少条真的带了 expect。
+  // 上一轮留的待办就是「先量这件事」——量不出来，未达标告警响了也没人知道该不该信：
+  // 0% 意味着告警永远不会触发，看着和「一切正常」一模一样。
+  const adop = ex.adoption || {};
+  const adopRate = (adop.rate === null || adop.rate === undefined) ? '—' : adop.rate + '%';
+  const adopTip = '今天跑完 ' + (adop.ended || 0) + ' 条任务，其中 ' + (adop.checked || 0) +
+    ' 条带 expect（' + adopRate + '）。\n太低说明总管没采纳提示词第 7 条，未达标告警就永远不会响。';
   $('sum').innerHTML = [['账号',accs.length,'',''],['在线节点',online,'',''],['执行中',running,'',''],
     ['排队',queued,'',''],['卡住',blocked,blocked?'bad':'',''],
     ['未达标',unmetN,unmetN?'bad':'',unmetTip],
+    ['expect 采纳',adopRate,(adop.rate !== null && adop.rate !== undefined && adop.rate < 10)?'warn':'',adopTip],
     ['今日合计',(today>0?'+':'')+today,'','']]
     .map(([k,v,c,t]) => '<div'+(t?' title="'+esc(t)+'"':'')+'>'+k+
       '<b'+(c?' class="'+c+'"':'')+'>'+v+'</b></div>').join('');
@@ -546,6 +564,29 @@ mod tests {
         }
         // 判定不改任务状态，所以别在面板上把未达标画成失败
         assert!(!PAGE.contains("expectMet ? 'failed'"), "未达标不该被画成任务失败");
+    }
+
+    /// 「未达标」也要自己吭声，而且必须先能看出「有多少任务真的带了 expect」。
+    ///
+    /// 没有采纳率这一格，那条告警是响还是没响都一样：0% 的时候它永远不触发，
+    /// 看起来和「一切正常」一模一样。所以概览要有采纳率，横幅要点名到工作流与指标。
+    #[test]
+    fn page_shows_expect_adoption_and_unmet_alerts() {
+        for needle in [
+            "expect 采纳",
+            "ex.adoption",
+            "data.expects && data.expects.flagged",
+            "未达标告警",
+            "没达到预期",
+            "没采纳提示词",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 和跳过一样，横幅不能把未达标说成失败
+        assert!(
+            !PAGE.contains("未达标告警</b>：这条任务失败"),
+            "未达标不是任务失败"
+        );
     }
 
     /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。

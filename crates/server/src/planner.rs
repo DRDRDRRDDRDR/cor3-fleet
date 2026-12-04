@@ -46,12 +46,12 @@ const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你�
    - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args，宁可直接跑不带参数的脚本。
 7. 想说明「这条任务跑完应该看到什么」时可以带 expect，只认这三种指标，别的写法会被丢掉：
    {"metric":"credits","op":">","than":"before"}   余额比这条任务开始前多（动作里必须有 observe_status）
-   {"metric":"dailyDone","eq":true}                每日任务已完成
+   {"metric":"progress","op":">=","than":25}       面板右上角 [已完成/总数] 的分子到 25（同样要有 observe_status）
    {"metric":"renown","op":">=","than":20}          名望不低于某个数
    - than 只认 "before" 或一个数字；op 只认 > >= < <= ==。
    - 不确定就别写 expect，也不要为了凑一条去编数字：不达标只是记一笔，不会让任务失败。
 输出结构：
-{"decisions":[{"account":"seq1","kind":"daily","reason":"...","expect":{"anyOf":[{"metric":"dailyDone","eq":true}]},"actions":[{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
+{"decisions":[{"account":"seq1","kind":"daily","reason":"...","expect":{"anyOf":[{"metric":"credits","op":">","than":"before"}]},"actions":[{"do":"observe_status"},{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
 "#;
 
 fn action_catalog() -> Value {
@@ -246,13 +246,18 @@ fn unverified_playbook(actions: &[Action], allowed: &[String]) -> Option<String>
 
 /// 把模型给的 `expect` 收成能判的那几条。
 ///
-/// 判定发生在回执落库时（`eval_expect`），只认三种指标：`credits` / `renown` / `dailyDone`。
+/// 判定发生在回执落库时（`eval_expect`），只认三种指标：`credits` / `renown` / `progress`。
 /// 模型写出别的 metric（`{"metric":"income"}`、拼错的 `credits_`）不会被判成失败，
 /// 而是永远落在「无法判定」那一档——一个永远判不出来的 expect 比没有 expect 更糟：
 /// 它让概览里的未达标数字既不含它、也不说明它，纯噪音。所以认不出来的**整条丢掉**，
 /// 一条都不剩就当这条任务没写 expect。
 ///
-/// `than` 只认 `"before"` 或数字，`op` 只认五个比较符，`eq` 只认数字（`dailyDone` 另收布尔）。
+/// 以前这里还收 `dailyDone`（「每日任务已完成」），而节点的回执里**根本没有这个字段**：
+/// 面板只读得到余额、名望与 `[n/m]`，终端那条退路更少。于是写 `dailyDone` 的任务
+/// 一条不落地落在「无法判定」——提示词在教模型写一个系统永远判不出来的判定。
+/// 现在换成 `progress`（`[n/m]` 的分子），它真能从面板读到。
+///
+/// `than` 只认 `"before"` 或数字，`op` 只认五个比较符，`eq` 只认数字。
 fn sanitize_expect(raw: &Value) -> Option<Value> {
     let clauses = raw
         .get("anyOf")
@@ -265,16 +270,15 @@ fn sanitize_expect(raw: &Value) -> Option<Value> {
     for c in clauses {
         let Some(obj) = c.as_object() else { continue };
         let metric = obj.get("metric").and_then(Value::as_str).unwrap_or("");
-        if !matches!(metric, "credits" | "renown" | "dailyDone") {
+        if !matches!(metric, "credits" | "renown" | "progress") {
             continue;
         }
         let mut clause = serde_json::Map::new();
         clause.insert("metric".into(), json!(metric));
 
         if let Some(eq) = obj.get("eq") {
-            // dailyDone 比布尔，另外两个比数字；`eq: "true"` 这种字符串一律不收
-            let ok = eq.is_number() || (metric == "dailyDone" && eq.is_boolean());
-            if !ok {
+            // 三种指标都是数字；`eq: "true"` 这种字符串一律不收
+            if !eq.is_number() {
                 continue;
             }
             clause.insert("eq".into(), eq.clone());
@@ -348,14 +352,21 @@ mod tests {
 
     /// expect 判定整条链路以前是空转的：`accept` 里写死 `expect: None`，
     /// 所以「回执落库时按 expect 比较」永远没有输入。提示词必须告诉模型这个字段存在。
+    ///
+    /// 还要守住一条：提示词里给的指标必须是**节点真的能产出来**的那几个。
+    /// `dailyDone` 就是这样混进去的——回执里从来没有这个字段，写它的任务一辈子「无法判定」。
     #[test]
     fn prompt_explains_expect() {
-        for needle in ["expect", "credits", "than\":\"before", "dailyDone"] {
+        for needle in ["expect", "credits", "than\":\"before", "progress"] {
             assert!(SYSTEM_PROMPT.contains(needle), "提示词没写 {needle}");
         }
         assert!(
             SYSTEM_PROMPT.contains("不达标只是记一笔"),
             "提示词要说明不达标不会让任务失败"
+        );
+        assert!(
+            !SYSTEM_PROMPT.contains("dailyDone"),
+            "回执里没有 dailyDone 这个字段，提示词不许再教模型写它"
         );
     }
 
@@ -366,7 +377,7 @@ mod tests {
         // 认得出来的：原样收下
         let ok = sanitize_expect(&json!({"anyOf":[
             {"metric":"credits","op":">","than":"before"},
-            {"metric":"dailyDone","eq":true},
+            {"metric":"progress","op":">=","than":25},
             {"metric":"renown","op":">=","than":20}
         ]}))
         .expect("这三条都该留下");
@@ -378,7 +389,7 @@ mod tests {
             {"metric":"income","op":">","than":1},
             {"metric":"credits","op":"~","than":1},
             {"metric":"credits","op":">","than":"yesterday"},
-            {"metric":"dailyDone","eq":"true"},
+            {"metric":"dailyDone","eq":true},
             {"metric":"renown","op":">","than":0}
         ]}))
         .expect("最后一条合法");

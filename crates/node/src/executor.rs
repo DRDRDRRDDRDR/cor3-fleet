@@ -351,6 +351,14 @@ impl Executor {
         if let Some(s) = status {
             result["credits"] = json!(s.credits);
             result["renown"] = json!(s.renown);
+            // 进度只在真读到 `[n/m]` 时出现：没有这个字段就是「这一轮没读到」，
+            // 塞个 0 进去会让 `expect: progress >= 1` 被误判成未达标
+            if let Some(p) = s.progress {
+                result["progress"] = json!(p);
+            }
+            if let Some(t) = s.total {
+                result["progressTotal"] = json!(t);
+            }
             result["raw"] = json!(s.raw);
         }
         Outcome {
@@ -400,6 +408,9 @@ impl Executor {
                     *status = Some(StatusReading {
                         credits: p.0,
                         renown: p.1,
+                        // 终端那条路只有余额与名望，没有 `[n/m]`，进度就留空
+                        progress: None,
+                        total: None,
                         raw: raw.clone(),
                     });
                 }
@@ -709,17 +720,8 @@ impl Executor {
 })()"#;
         let v = cdp.eval(js).await?;
         let text = v.as_str().unwrap_or("").to_string();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let credits = parsed.get("credits").and_then(Value::as_f64);
-        let Some(c) = credits else {
-            return Ok(None);
-        };
-        let renown = parsed.get("renown").and_then(Value::as_f64).unwrap_or(0.0);
-        Ok(Some(StatusReading {
-            credits: c as i64,
-            renown,
-            raw: text,
-        }))
+        // 解析放在纯函数里（`status_from_panel`）：这里只负责把 JS 的回值递过去
+        Ok(status_from_panel(&text))
     }
 
     async fn open_app(&self, cdp: &mut Cdp, app: &str) -> Result<()> {
@@ -782,7 +784,48 @@ pub struct ExtensionState {
 pub struct StatusReading {
     pub credits: i64,
     pub renown: f64,
+    /// 面板上第一个 `[已完成/总数]` 的分子。主线进度就是靠这个数看有没有动，
+    /// 以前 `read_panel` 已经把它抓下来了，却只留在 `raw` 里扔掉——
+    /// 于是 `expect` 想写「进度到 25」也无从判定（见 `crates/server/src/store.rs` 的 `eval_expect`）。
+    pub progress: Option<i64>,
+    /// 同一个 `[n/m]` 的 m，给「还剩多少」用；没有就是 None，不猜。
+    pub total: Option<i64>,
     pub raw: String,
+}
+
+/// 把 `read_panel` 那段 JS 的返回值解析成读数。
+///
+/// 单独抽成纯函数是为了能测：里面全是「字符串里抠数字」，不是浏览器的事。
+/// 面板的 `progress` / `total` 是字符串（JS 里 `grab()` 返回字符串），
+/// 所以这里两种形态都收；`credits` 没有就返回 None——余额读不到时整条读数不可信，
+/// 和以前一样当作「没读到」，让调用方走终端那条退路。
+pub fn status_from_panel(text: &str) -> Option<StatusReading> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let credits = num_of(&v["credits"])?;
+    let renown = num_of(&v["renown"]).unwrap_or(0.0);
+    Some(StatusReading {
+        credits: credits as i64,
+        renown,
+        progress: num_of(&v["progress"]).map(|n| n as i64),
+        total: num_of(&v["total"]).map(|n| n as i64),
+        raw: text.to_string(),
+    })
+}
+
+/// `grab()` 给的是字符串（`"24"`），`toNum()` 给的是数字。两种都认，别的当没读到。
+fn num_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 从终端输出里解析余额与名望。解析不到就返回 None，绝不猜。
@@ -983,5 +1026,42 @@ mod tests {
                 assert!(!e.contains(bad), "{f} 的表达式里出现了 {bad}");
             }
         }
+    }
+
+    /// 面板读数里的 `[24/200]` 以前抓到了又被扔掉（只留在 `raw` 里）。
+    /// 结果就是「进度有没有动」永远判不出来，`expect` 里那条进度子句永远落在「无法判定」。
+    #[test]
+    fn status_from_panel_reads_progress() {
+        // 真实回包：`grab()` 返回的是字符串，`toNum()` 返回的是数字，两种都得认
+        let payload = r#"{"credits":9992,"renown":10.12,"progress":"24","total":"200",
+            "freel":"FREEL_01A1BE30-A281","sample":"余额 CR 9,992 10.12 名望 [24/200]"}"#;
+        let s = status_from_panel(payload).expect("这份读数应当解得出来");
+        assert_eq!(s.credits, 9992);
+        assert!((s.renown - 10.12).abs() < 0.001);
+        assert_eq!(s.progress, Some(24));
+        assert_eq!(s.total, Some(200));
+        assert!(s.raw.contains("[24/200]"), "原始回包要留着，排查靠它");
+    }
+
+    /// 面板上还没有 `[n/m]`（刚进游戏、面板没渲染完）时，进度就该是 None。
+    /// 塞个 0 进去会让 `progress >= 1` 这种期望被误判成未达标——没读到不等于读到 0。
+    #[test]
+    fn status_from_panel_leaves_progress_empty_when_absent() {
+        let s = status_from_panel(r#"{"credits":5000,"renown":3.5}"#).unwrap();
+        assert_eq!(s.progress, None);
+        assert_eq!(s.total, None);
+
+        // 数字形态也认（万一哪天 JS 那边换了写法）
+        let s = status_from_panel(r#"{"credits":5000,"renown":3.5,"progress":7,"total":50}"#).unwrap();
+        assert_eq!(s.progress, Some(7));
+    }
+
+    /// 余额读不到 = 这份读数不可信，要返回 None 让调用方去走终端那条退路，
+    /// 而不是带着 `credits: 0` 继续往下跑（那会记出一笔「余额归零」的假账）。
+    #[test]
+    fn status_from_panel_needs_credits() {
+        assert!(status_from_panel(r#"{"renown":3.5,"progress":"7"}"#).is_none());
+        assert!(status_from_panel("页面还在加载").is_none());
+        assert!(status_from_panel("").is_none());
     }
 }
