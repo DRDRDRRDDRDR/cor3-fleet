@@ -257,8 +257,18 @@ async function load(){
   $('books').innerHTML = '<tr><th>脚本</th><th>次数</th><th>走了几步</th><th>跳过步</th>'+
     '<th>跳过比例</th><th>账号</th><th>最近跳过</th></tr>' +
     (books.length ? books.map(b => {
-      const recent = (b.recentSkips||[]).map(r =>
-        '<span class="mono">'+esc(r.taskId)+'</span> '+(r.skipped||0)+' 步 · '+ago(r.at)).join('<br>');
+      // 「跳过 N 步」只是结果。真正要回答的是「这一轮它拿到了什么参数」：
+      // 没给、给了空串、键名写错，三种在跳过步数上长得一模一样。
+      const recent = (b.recentSkips||[]).map(r => {
+        const has = r.args !== undefined && r.args !== null;
+        const txt = has ? JSON.stringify(r.args) : '';
+        const short = txt.length > 110 ? txt.slice(0,110)+'…' : txt;
+        let a;
+        if(!has) a = '<span style="color:#8b949e">参数未记录（老回执）</span>';
+        else if(!txt || txt === '{}') a = '<span class="bad">没给 args</span>';
+        else a = '<span style="color:#8b949e" title="'+esc(txt)+'">args '+esc(short)+'</span>';
+        return '<span class="mono">'+esc(r.taskId)+'</span> '+(r.skipped||0)+' 步 · '+ago(r.at)+'<br>'+a;
+      }).join('<br>');
       const hot = flagged.find(f => f.name === b.name);
       let flag = b.noSteps ? ' <span class="bad">一步没跑</span>'
         : (b.skipping ? ' <span class="warn">在跳</span>' : '');
@@ -484,6 +494,22 @@ mod tests {
         }
         // 跳过要能在任务列表里直接看见，不用展开 JSON
         assert!(PAGE.contains("t.result.skippedSteps"), "任务表缺少跳过步数标记");
+    }
+
+    /// 跳过步数说不清原因，参数快照才说得清。
+    /// 面板要在「最近跳过」里直接写出这一轮脚本收到了什么，三种情况分开说：
+    /// 老回执没带（不怪谁）、带了但是空的（总管没给）、带了具体值（能对到键名）。
+    #[test]
+    fn page_shows_the_args_behind_each_skip() {
+        for needle in [
+            "r.args",
+            "参数未记录（老回执）",
+            "没给 args",
+            "args '+esc(short)",
+            "title=\"'+esc(txt)+'\"",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
     }
 
     /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。

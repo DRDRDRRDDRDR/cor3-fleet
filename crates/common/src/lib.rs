@@ -4,7 +4,7 @@
 //! 这样节点可以脱离服务器单独做单元测试。
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -659,6 +659,121 @@ pub fn validate_playbook(raw: &str, policy: &GuardPolicy) -> Result<Vec<Action>,
     Ok(steps)
 }
 
+// ---------------------------------------------------------------------------
+// 回执里的参数快照
+// ---------------------------------------------------------------------------
+
+/// 一份参数快照最多留几个键。再多也没人看，还会把回执撑大。
+pub const ARGS_SNAPSHOT_KEYS: usize = 16;
+/// 单个字符串值最多留几个字符（按字符算，不按字节，中文不会被劈开）。
+pub const ARGS_SNAPSHOT_CHARS: usize = 64;
+/// 数组最多留几项。
+pub const ARGS_SNAPSHOT_ITEMS: usize = 4;
+/// 嵌套深到这个层数就整段折叠成一句话，不再往里走。
+const ARGS_SNAPSHOT_DEPTH: usize = 2;
+
+/// 把「脚本实际收到的 args」压成一份可以安全写进回执的快照。
+///
+/// 为什么要有这个：一份脚本连着三轮在跳，只看得到 `skipped: 2`，
+/// 分不清是总管**没写** `jobId`、写成了 `jobID`、还是写了空串——三种在库里长得一模一样。
+/// 把 args 带上，就能一路对到「总管到底给了什么」。
+///
+/// 三条硬要求，缺一条这份快照就不能进回执：
+/// 1. **按 key 排序**：两次同样的输入必须给出逐字节相同的快照，否则测试与 diff 都在抖；
+/// 2. **截断**：键数、字符串长度、数组项数都有上限，嵌套过深直接折叠；
+/// 3. **不含令牌**：key 名像密钥的整条打码，值以 `sk-` / `Bearer ` / `eyJ` 等开头的也打码。
+///    节点侧写这份快照时打一次码，服务器侧落库前再打一次——回执是外部输入，不能只信一次。
+pub fn args_snapshot(args: &Value) -> Value {
+    match args {
+        Value::Null => json!({}),
+        v => snap(v, 0),
+    }
+}
+
+fn snap(v: &Value, depth: usize) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Bool(b) => json!(b),
+        Value::Number(n) => json!(n),
+        Value::String(s) => json!(snap_string(s)),
+        Value::Array(a) => {
+            if depth >= ARGS_SNAPSHOT_DEPTH {
+                return json!(format!("[{} 项]", a.len()));
+            }
+            let mut out: Vec<Value> = a
+                .iter()
+                .take(ARGS_SNAPSHOT_ITEMS)
+                .map(|x| snap(x, depth + 1))
+                .collect();
+            if a.len() > ARGS_SNAPSHOT_ITEMS {
+                out.push(json!(format!("…还有 {} 项", a.len() - ARGS_SNAPSHOT_ITEMS)));
+            }
+            Value::Array(out)
+        }
+        Value::Object(m) => {
+            if depth >= ARGS_SNAPSHOT_DEPTH {
+                return json!(format!("{{{} 个键}}", m.len()));
+            }
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            let mut dropped = 0usize;
+            for k in keys {
+                if out.len() >= ARGS_SNAPSHOT_KEYS {
+                    dropped += 1;
+                    continue;
+                }
+                if looks_like_secret_key(k) {
+                    // 键名本身就是结论（「总管给了 token」），所以名字留着、值打码
+                    out.insert(k.clone(), json!("***"));
+                    continue;
+                }
+                out.insert(k.clone(), snap(&m[k], depth + 1));
+            }
+            if dropped > 0 {
+                out.insert("…".into(), json!(format!("还有 {dropped} 个键")));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn snap_string(s: &str) -> String {
+    if looks_like_secret_value(s) {
+        return "***".into();
+    }
+    let n = s.chars().count();
+    if n > ARGS_SNAPSHOT_CHARS {
+        let head: String = s.chars().take(ARGS_SNAPSHOT_CHARS).collect();
+        return format!("{head}…");
+    }
+    s.to_string()
+}
+
+fn looks_like_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const BAD: [&str; 9] = [
+        "token",
+        "secret",
+        "passwd",
+        "password",
+        "cookie",
+        "authorization",
+        "apikey",
+        "api_key",
+        "credential",
+    ];
+    BAD.iter().any(|b| k.contains(b))
+}
+
+/// 值的形状像令牌就打码。只认几个明确的前缀，不按「够长就算」——
+/// 单号、名字、URL 也可能很长，误杀会让这份快照失去诊断价值。
+fn looks_like_secret_value(s: &str) -> bool {
+    let t = s.trim();
+    const PREFIXES: [&str; 7] = ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "Bearer ", "eyJ"];
+    PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +990,80 @@ mod tests {
         let raw = format!("[{}]", vec![one; 61].join(","));
         let err = validate_playbook(&raw, &policy()).unwrap_err();
         assert!(err.contains("超过单任务动作上限"), "实际：{err}");
+    }
+
+    // ---- 参数快照 ----
+
+    /// 快照要稳定：同一份 args 不管 key 原本怎么排，出来的字节必须一样，
+    /// 否则「两次一样的输入」在测试和 diff 里会一直抖。
+    #[test]
+    fn args_snapshot_sorts_keys_and_keeps_values() {
+        let a = json!({"jobId":"FREEL_9A1","market":"ore","limit":3,"dry":false});
+        let b = json!({"limit":3,"dry":false,"market":"ore","jobId":"FREEL_9A1"});
+        assert_eq!(args_snapshot(&a), args_snapshot(&b));
+        let snap_a = args_snapshot(&a);
+        let keys: Vec<&String> = snap_a.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["dry", "jobId", "limit", "market"], "按 key 排序");
+        assert_eq!(args_snapshot(&a)["jobId"], "FREEL_9A1");
+        assert_eq!(args_snapshot(&a)["limit"], 3);
+        // 空串要原样留着：「写了空串」正是要诊断的三种情况之一
+        assert_eq!(args_snapshot(&json!({"jobId": ""}))["jobId"], "");
+    }
+
+    /// 令牌不能进回执：key 名像密钥的、值像令牌的，一律打码。
+    #[test]
+    fn args_snapshot_never_carries_tokens() {
+        let snap = args_snapshot(&json!({
+            "token":"abc123",
+            "api_key":"xyz",
+            "Authorization":"Bearer deadbeef",
+            "note":"Bearer sk-live-123",
+            "pat":"ghp_abcdefghijklmnop",
+            "jobId":"FREEL_1"
+        }));
+        assert_eq!(snap["token"], "***");
+        assert_eq!(snap["api_key"], "***");
+        assert_eq!(snap["Authorization"], "***");
+        assert_eq!(snap["pat"], "***");
+        assert_eq!(snap["note"], "***", "值像令牌也要打码");
+        assert_eq!(snap["jobId"], "FREEL_1", "正常值不能被误杀");
+        let text = serde_json::to_string(&snap).unwrap();
+        for bad in ["abc123", "deadbeef", "ghp_", "xyz"] {
+            assert!(!text.contains(bad), "快照里漏了令牌片段 {bad}：{text}");
+        }
+    }
+
+    /// 截断：键数、字符串、数组、嵌套都封顶，否则一条回执能被 args 撑到几百 KB。
+    #[test]
+    fn args_snapshot_truncates_long_inputs() {
+        let long = "号".repeat(200);
+        let many: serde_json::Map<String, Value> = (0..30)
+            .map(|i| (format!("k{i:02}"), json!(i)))
+            .collect();
+        let snap = args_snapshot(&json!({
+            "note": long,
+            "list": [1,2,3,4,5,6],
+            "deep": {"a":{"b":{"c":1}}},
+            "many": Value::Object(many),
+        }));
+        let note = snap["note"].as_str().unwrap();
+        assert_eq!(note.chars().count(), ARGS_SNAPSHOT_CHARS + 1, "64 个字符 + 省略号");
+        assert!(note.ends_with('…'));
+        // 中文按字符截，不按字节
+        assert!(note.chars().all(|c| c == '号' || c == '…'));
+        let list = snap["list"].as_array().unwrap();
+        assert_eq!(list.len(), ARGS_SNAPSHOT_ITEMS + 1, "4 项 + 一条省略");
+        assert!(list.last().unwrap().as_str().unwrap().contains("还有 2 项"));
+        assert_eq!(snap["deep"]["a"], "{1 个键}", "第二层对象整段折叠，不再往里走");
+        let many_keys = snap["many"].as_object().unwrap();
+        assert_eq!(many_keys.len(), ARGS_SNAPSHOT_KEYS + 1, "16 个键 + 一条省略");
+        assert!(many_keys["…"].as_str().unwrap().contains("还有 14 个键"));
+    }
+
+    /// 没给参数就是空对象，不是 `null`：面板要能区分「没给」和「给了空串」。
+    #[test]
+    fn args_snapshot_of_missing_args_is_empty_object() {
+        assert_eq!(args_snapshot(&Value::Null), json!({}));
+        assert_eq!(args_snapshot(&json!({})), json!({}));
     }
 }

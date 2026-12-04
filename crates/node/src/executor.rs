@@ -18,16 +18,21 @@ pub struct Outcome {
     pub guard_hit: Option<crate::guard::GuardStop>,
 }
 
-/// 一个脚本跑了多少步、跳过多少步。
+/// 一个脚本跑了多少步、跳过多少步、以及它实际收到了什么参数。
 ///
 /// 跳过不是错误：脚本里带 `${参数}` 的步骤在没给参数时整步跳过，
 /// 一份脚本因此能当两份用。但跳过必须留下痕迹——账本上看到「跳过 2 步」
 /// 就知道是参数没对上，而不是脚本里的动作悄悄没执行。
+///
+/// `args` 是「这一轮它到底拿到了什么」的快照：只有跳过步数，还是分不清
+/// 是没写 `jobId`、写成了 `jobID`、还是写了空串。快照由
+/// `cor3_common::args_snapshot` 生成（排序、截断、密钥打码），节点不自己拼。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybookStat {
     pub name: String,
     pub ran: usize,
     pub skipped: usize,
+    pub args: Value,
 }
 
 /// 汇总成任务结果里的 `playbooks` 字段，同时返回跳过总步数。
@@ -35,7 +40,14 @@ pub fn playbook_report(stats: &[PlaybookStat]) -> (Value, usize) {
     let skipped: usize = stats.iter().map(|s| s.skipped).sum();
     let rows: Vec<Value> = stats
         .iter()
-        .map(|s| json!({"name": s.name, "ran": s.ran, "skipped": s.skipped}))
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "ran": s.ran,
+                "skipped": s.skipped,
+                "args": s.args,
+            })
+        })
         .collect();
     (json!(rows), skipped)
 }
@@ -595,6 +607,9 @@ impl Executor {
                     name: name.clone(),
                     ran: 0,
                     skipped: 0,
+                    // 先存快照再跑：中途失败时这份快照也得留下，
+                    // 否则「跑了一半失败」的任务同样查不出参数对不对。
+                    args: cor3_common::args_snapshot(args),
                 });
                 for (i, step) in steps.iter().enumerate() {
                     // 参数没给全的步骤直接跳过，脚本里不用写条件分支
@@ -894,11 +909,13 @@ mod tests {
                 name: "market-refresh".into(),
                 ran: 3,
                 skipped: 2,
+                args: cor3_common::args_snapshot(&json!({"jobId":"FREEL_1"})),
             },
             PlaybookStat {
                 name: "status-snapshot".into(),
                 ran: 2,
                 skipped: 0,
+                args: cor3_common::args_snapshot(&Value::Null),
             },
         ];
         let (rows, skipped) = playbook_report(&stats);
@@ -907,6 +924,26 @@ mod tests {
         assert_eq!(rows[0]["ran"], 3);
         assert_eq!(rows[0]["skipped"], 2);
         assert_eq!(rows[1]["skipped"], 0);
+        // 参数快照随每一行进回执：只看「跳过 2 步」分不清是没写还是写了空串
+        assert_eq!(rows[0]["args"]["jobId"], "FREEL_1");
+        assert_eq!(rows[1]["args"], json!({}), "没给参数就是空对象");
+    }
+
+    /// 回执里的参数快照不许带令牌——它是给面板看的，会被复制粘贴到聊天里。
+    #[test]
+    fn playbook_report_never_leaks_tokens() {
+        let stats = vec![PlaybookStat {
+            name: "daily-ops".into(),
+            ran: 1,
+            skipped: 1,
+            args: cor3_common::args_snapshot(&json!({"token":"s3cr3t-value","jobId":""})),
+        }];
+        let (rows, _) = playbook_report(&stats);
+        let text = serde_json::to_string(&rows).unwrap();
+        assert!(!text.contains("s3cr3t"), "令牌漏进回执了：{text}");
+        assert_eq!(rows[0]["args"]["token"], "***");
+        // 空串必须原样留着：那正是「总管给了参数但没填」的证据
+        assert_eq!(rows[0]["args"]["jobId"], "");
     }
 
     /// 没跑过脚本的任务，结果里不该出现空的 playbooks 字段。
@@ -920,6 +957,7 @@ mod tests {
             name: "daily-ops".into(),
             ran: 4,
             skipped: 1,
+            args: cor3_common::args_snapshot(&json!({})),
         }];
         let v = with_books(json!({"url": "/x"}), &stats);
         assert_eq!(v["skippedSteps"], 1);

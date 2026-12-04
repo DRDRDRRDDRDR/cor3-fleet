@@ -1677,12 +1677,20 @@ fn playbook_rollup(db: &Db, now: i64) -> Value {
                 acc.last_task = t.task.id.clone();
             }
             if skipped > 0 {
-                acc.recent.push(json!({
+                let mut row = json!({
                     "taskId": t.task.id,
                     "account": t.task.account,
                     "skipped": skipped,
                     "at": at,
-                }));
+                });
+                // 回执是外部输入，参数快照在服务器侧**再压一次**：
+                // 节点那一份已经打过渡码，但服务器不能只信一次。
+                // 只有回执里真带了 args 才写这个键——老任务没有，面板要能分清
+                // 「那时候回执没带参数」与「带了但是空的」，后者才是结论。
+                if let Some(raw) = b.get("args") {
+                    row["args"] = cor3_common::args_snapshot(raw);
+                }
+                acc.recent.push(row);
             }
         }
     }
@@ -2537,6 +2545,83 @@ mod tests {
         let clean = books.iter().find(|b| b["name"] == "daily-ops").unwrap();
         assert_eq!(clean["noSteps"], false);
         assert_eq!(clean["skipRate"], 0);
+    }
+
+    /// 「跳过 N 步」只是结果，不是原因。回执里那份参数快照要一路带到 `recentSkips`，
+    /// 面板点开就是「这一轮脚本到底收到了什么」——没给、给了空串、键名写错，一眼就分得开。
+    #[test]
+    fn recent_skips_carry_the_args_the_script_actually_got() {
+        let s = tmp_store("book-args");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        // 一条带参数快照的任务：jobId 是空串（最典型的一种「参数没对上」）
+        s.enqueue(task("seq1-auto-jobs-1", "seq1"), 1_000);
+        s.claim_for_node("node-a", 1_000, 20);
+        s.finish_task(
+            "seq1-auto-jobs-1",
+            TaskState::Done,
+            json!({
+                "playbooks":[{
+                    "name":"market-refresh","ran":1,"skipped":2,
+                    "args":{"jobId":"","market":"ore","limit":3}
+                }],
+                "skippedSteps":2
+            }),
+            vec![],
+            1_001,
+        );
+        // 老回执（这一轮之前的节点）不带 args，不能伪造成「参数是空的」
+        settle_books(&s, "seq1-auto-jobs-2", "seq1", 2_000, &[("market-refresh", 1, 1)]);
+
+        let books = s.overview()["playbooks"]["books"].clone();
+        let recent = books[0]["recentSkips"].as_array().unwrap();
+        assert_eq!(recent.len(), 2);
+
+        let newest = recent
+            .iter()
+            .find(|r| r["taskId"] == "seq1-auto-jobs-2")
+            .unwrap();
+        assert!(
+            newest.get("args").is_none(),
+            "回执里没带参数时不该凭空补一个空对象"
+        );
+
+        let with_args = recent
+            .iter()
+            .find(|r| r["taskId"] == "seq1-auto-jobs-1")
+            .unwrap();
+        assert_eq!(with_args["args"]["jobId"], "", "空串原样留着，那才是证据");
+        assert_eq!(with_args["args"]["market"], "ore");
+        assert_eq!(with_args["args"]["limit"], 3);
+    }
+
+    /// 参数快照落库前服务器侧再过一遍：节点漏打码时，令牌也不能进 `overview`。
+    #[test]
+    fn recent_skips_scrub_tokens_even_if_the_node_forgot() {
+        let s = tmp_store("book-args-token");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.enqueue(task("seq1-auto-jobs-1", "seq1"), 1_000);
+        s.claim_for_node("node-a", 1_000, 20);
+        s.finish_task(
+            "seq1-auto-jobs-1",
+            TaskState::Done,
+            json!({
+                "playbooks":[{
+                    "name":"daily-ops","ran":1,"skipped":1,
+                    "args":{"token":"live-token-value","jobId":"FREEL_7"}
+                }],
+                "skippedSteps":1
+            }),
+            vec![],
+            1_001,
+        );
+
+        let ov = s.overview();
+        let text = serde_json::to_string(&ov["playbooks"]).unwrap();
+        assert!(!text.contains("live-token-value"), "令牌漏进 overview 了");
+        let args = ov["playbooks"]["books"][0]["recentSkips"][0]["args"].clone();
+        assert_eq!(args["token"], "***");
+        assert_eq!(args["jobId"], "FREEL_7", "正常值不能被误杀");
     }
 
     #[test]
