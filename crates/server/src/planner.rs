@@ -25,6 +25,12 @@ struct Decision {
     reason: String,
     #[serde(default)]
     actions: Vec<Action>,
+    /// 模型自己声明的「这条任务跑完应该看到什么」。可以不给。
+    ///
+    /// 落库前会被 `sanitize_expect` 过一遍：认不出来的指标整条丢掉。
+    /// 一个瞎写的 metric 会让这条任务永远「无法判定」，比没有 expect 更糟。
+    #[serde(default)]
+    expect: Option<Value>,
 }
 
 const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你不操作任何软件，只输出 JSON。
@@ -38,8 +44,14 @@ const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你�
    {"do":"playbook","name":"market-refresh","args":{"jobId":"JOB-1234"}}
    - 脚本里写成 ${jobId} 的步骤，没给这个参数就整步跳过：不报错，也不假装做过。
    - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args，宁可直接跑不带参数的脚本。
+7. 想说明「这条任务跑完应该看到什么」时可以带 expect，只认这三种指标，别的写法会被丢掉：
+   {"metric":"credits","op":">","than":"before"}   余额比这条任务开始前多（动作里必须有 observe_status）
+   {"metric":"dailyDone","eq":true}                每日任务已完成
+   {"metric":"renown","op":">=","than":20}          名望不低于某个数
+   - than 只认 "before" 或一个数字；op 只认 > >= < <= ==。
+   - 不确定就别写 expect，也不要为了凑一条去编数字：不达标只是记一笔，不会让任务失败。
 输出结构：
-{"decisions":[{"account":"seq1","kind":"daily","reason":"...","actions":[{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
+{"decisions":[{"account":"seq1","kind":"daily","reason":"...","expect":{"anyOf":[{"metric":"dailyDone","eq":true}]},"actions":[{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
 "#;
 
 fn action_catalog() -> Value {
@@ -198,12 +210,72 @@ fn accept(
         account: d.account.clone(),
         kind: d.kind,
         actions: d.actions.clone(),
-        expect: None,
+        // 以前这里写死 None，于是 `expect` 判定整条链路一直是空转的：
+        // 只有手工 curl 建的任务才带得上 expect，总管派的一条都没有。
+        expect: d.expect.as_ref().and_then(sanitize_expect),
         max_actions: policy.max_actions_per_task,
     };
     cor3_common::validate_task(&task, policy, account.read_only)?;
     st.store.enqueue(task, chrono::Utc::now().timestamp());
     Ok(id)
+}
+
+/// 把模型给的 `expect` 收成能判的那几条。
+///
+/// 判定发生在回执落库时（`eval_expect`），只认三种指标：`credits` / `renown` / `dailyDone`。
+/// 模型写出别的 metric（`{"metric":"income"}`、拼错的 `credits_`）不会被判成失败，
+/// 而是永远落在「无法判定」那一档——一个永远判不出来的 expect 比没有 expect 更糟：
+/// 它让概览里的未达标数字既不含它、也不说明它，纯噪音。所以认不出来的**整条丢掉**，
+/// 一条都不剩就当这条任务没写 expect。
+///
+/// `than` 只认 `"before"` 或数字，`op` 只认五个比较符，`eq` 只认数字（`dailyDone` 另收布尔）。
+fn sanitize_expect(raw: &Value) -> Option<Value> {
+    let clauses = raw
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| raw.as_array().cloned())
+        .unwrap_or_else(|| vec![raw.clone()]);
+
+    let mut out = vec![];
+    for c in clauses {
+        let Some(obj) = c.as_object() else { continue };
+        let metric = obj.get("metric").and_then(Value::as_str).unwrap_or("");
+        if !matches!(metric, "credits" | "renown" | "dailyDone") {
+            continue;
+        }
+        let mut clause = serde_json::Map::new();
+        clause.insert("metric".into(), json!(metric));
+
+        if let Some(eq) = obj.get("eq") {
+            // dailyDone 比布尔，另外两个比数字；`eq: "true"` 这种字符串一律不收
+            let ok = eq.is_number() || (metric == "dailyDone" && eq.is_boolean());
+            if !ok {
+                continue;
+            }
+            clause.insert("eq".into(), eq.clone());
+        } else {
+            let op = obj.get("op").and_then(Value::as_str).unwrap_or(">");
+            if !matches!(op, ">" | ">=" | "<" | "<=" | "==") {
+                continue;
+            }
+            let Some(than) = obj.get("than") else { continue };
+            let than_ok = than.is_number()
+                || than.as_str().map(|s| s == "before").unwrap_or(false);
+            if !than_ok {
+                continue;
+            }
+            clause.insert("op".into(), json!(op));
+            clause.insert("than".into(), than.clone());
+        }
+        out.push(Value::Object(clause));
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(json!({ "anyOf": out }))
+    }
 }
 
 fn strip_fences(s: &str) -> String {
@@ -248,6 +320,64 @@ mod tests {
         );
         let catalog = action_catalog().to_string();
         assert!(catalog.contains("args"), "动作表里 playbook 没有 args 字段");
+    }
+
+    /// expect 判定整条链路以前是空转的：`accept` 里写死 `expect: None`，
+    /// 所以「回执落库时按 expect 比较」永远没有输入。提示词必须告诉模型这个字段存在。
+    #[test]
+    fn prompt_explains_expect() {
+        for needle in ["expect", "credits", "than\":\"before", "dailyDone"] {
+            assert!(SYSTEM_PROMPT.contains(needle), "提示词没写 {needle}");
+        }
+        assert!(
+            SYSTEM_PROMPT.contains("不达标只是记一笔"),
+            "提示词要说明不达标不会让任务失败"
+        );
+    }
+
+    /// 模型给的 expect 只收能判的那几条：认不出来的指标整条丢掉，
+    /// 否则它会永远停在「无法判定」，让概览里的未达标数字变成噪音。
+    #[test]
+    fn expect_from_the_model_is_whitelisted() {
+        // 认得出来的：原样收下
+        let ok = sanitize_expect(&json!({"anyOf":[
+            {"metric":"credits","op":">","than":"before"},
+            {"metric":"dailyDone","eq":true},
+            {"metric":"renown","op":">=","than":20}
+        ]}))
+        .expect("这三条都该留下");
+        assert_eq!(ok["anyOf"].as_array().unwrap().len(), 3);
+        assert_eq!(ok["anyOf"][0]["than"], "before");
+
+        // 只有一条合法时，其余丢掉、合法的还在
+        let mixed = sanitize_expect(&json!({"anyOf":[
+            {"metric":"income","op":">","than":1},
+            {"metric":"credits","op":"~","than":1},
+            {"metric":"credits","op":">","than":"yesterday"},
+            {"metric":"dailyDone","eq":"true"},
+            {"metric":"renown","op":">","than":0}
+        ]}))
+        .expect("最后一条合法");
+        assert_eq!(mixed["anyOf"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["anyOf"][0]["metric"], "renown");
+
+        // 一条都不合法 → 当没写，而不是留个永远判不出来的
+        assert!(sanitize_expect(&json!({"anyOf":[{"metric":"hack","eq":1}]})).is_none());
+        assert!(sanitize_expect(&json!("credits")).is_none());
+    }
+
+    /// 模型把 expect 写进 decision 时要能解析出来（少 `#[serde(default)]` 就会整份输出失败）。
+    #[test]
+    fn decision_carries_expect() {
+        let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"observe_status"}],
+            "expect":{"anyOf":[{"metric":"credits","op":">","than":"before"}]}}]}"#;
+        let out: PlannerOut = serde_json::from_str(raw).unwrap();
+        assert_eq!(out.decisions[0].expect.as_ref().unwrap()["anyOf"][0]["metric"], "credits");
+
+        // 不写 expect 也要能解析（这是常态）
+        let plain = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"observe_status"}]}]}"#;
+        let out: PlannerOut = serde_json::from_str(plain).unwrap();
+        assert!(out.decisions[0].expect.is_none());
     }
 
     #[test]

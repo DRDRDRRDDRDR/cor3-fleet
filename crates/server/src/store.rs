@@ -889,16 +889,21 @@ impl Store {
                 (t.task.account.clone(), t.task.kind.as_str().to_string())
             };
 
+            // 前值必须在账本写下去**之前**取。下面那段会把 `last_status` 换成这一轮的读数，
+            // 之后再读拿到的就是「刚写进去的新值」——`{"op":">","than":"before"}` 会变成自己跟自己比，
+            // 于是一条「余额没涨」的任务也被判成达标。这个坑只有在 `finish_task` 里走一遍才看得见，
+            // 直接测 `eval_expect` 是测不出来的（它拿到的前值是外面给的）。
+            let before_credits = db
+                .accounts
+                .get(&account)
+                .and_then(|a| a.last_status.as_ref())
+                .map(|s| s.credits);
+
             // 账本：observe_status 的回执里若带 credits 与 renown，记一笔
             if let Some(c) = result.get("credits").and_then(Value::as_i64) {
                 let balance_after = c;
                 let renown = result.get("renown").and_then(Value::as_f64);
-                let prev = db
-                    .accounts
-                    .get(&account)
-                    .and_then(|a| a.last_status.as_ref())
-                    .map(|s| s.credits)
-                    .unwrap_or(balance_after);
+                let prev = before_credits.unwrap_or(balance_after);
                 db.next_ledger_seq += 1;
                 let seq = db.next_ledger_seq;
                 db.ledger.push(LedgerRow {
@@ -930,12 +935,7 @@ impl Store {
 
             // expect 判定：只记录是否达标，不改变任务状态
             if let Some(expect) = db.tasks.get(task_id).and_then(|t| t.task.expect.clone()) {
-                let before = db
-                    .accounts
-                    .get(&account)
-                    .and_then(|a| a.last_status.as_ref())
-                    .map(|s| s.credits);
-                let verdict = eval_expect(&expect, &result, before);
+                let verdict = eval_expect(&expect, &result, before_credits);
                 if let Some(t) = db.tasks.get_mut(task_id) {
                     t.result["expectMet"] = verdict;
                 }
@@ -1406,6 +1406,7 @@ impl Store {
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
                 "playbooks": playbook_rollup(db, now),
+                "expects": expect_rollup(db, now),
                 "planner": planner,
                 "stalled": stalled_locked(db, STALL_STREAK)
                     .iter()
@@ -1735,6 +1736,99 @@ fn playbook_rollup(db: &Db, now: i64) -> Value {
         "flagged": flagged,
         "streak": SKIP_STREAK,
         "books": books,
+    })
+}
+
+/// expect 判定的计数：达标几条、没达标几条、判不出来几条。
+#[derive(Default)]
+struct ExpectTally {
+    checked: i64,
+    met: i64,
+    unmet: i64,
+    unknown: i64,
+}
+
+impl ExpectTally {
+    fn add(&mut self, met: Option<bool>) {
+        self.checked += 1;
+        match met {
+            Some(true) => self.met += 1,
+            Some(false) => self.unmet += 1,
+            // 结果里没有该指标 / 没有可比的前值：判不出来就记 null，不猜
+            None => self.unknown += 1,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "checked": self.checked,
+            "met": self.met,
+            "unmet": self.unmet,
+            "unknown": self.unknown,
+        })
+    }
+}
+
+/// expect 判定的汇总：今天 / 累计各达标几条，最近哪几条没达标。
+///
+/// 判定本身只写进单条任务的 `result.expectMet`，**不改任务状态**——「余额没涨」不是任务失败，
+/// 把它改成 `failed` 会连带触发 G9 与空转停发，等于用一次没达到预期停掉整条工作流。
+/// 但只记在单条任务里等于没记：面板的任务表把 `result` 截到 90 个字符，
+/// `expectMet` 永远在后半截，于是一条「说成功了、其实什么都没发生」的任务，
+/// 跟正常跑完的在面板上长得一模一样。
+///
+/// 所以这里数一遍，并把最近没达标的几条点名（带上没满足的那条子句）：
+/// 数字进概览，点名进悬停——只记录的东西，得有人能看见才算记录。
+fn expect_rollup(db: &Db, now: i64) -> Value {
+    let day_start = today_start(now);
+    let mut today = ExpectTally::default();
+    let mut total = ExpectTally::default();
+    let mut unmet: Vec<Value> = vec![];
+
+    for t in db.tasks.values() {
+        if t.is_open() {
+            continue;
+        }
+        // 只有设了 expect 的任务才有这个字段。没设的不进分母，
+        // 否则「达标率」会被一堆本来就没有预期的任务稀释掉。
+        let Some(v) = t.result.get("expectMet") else {
+            continue;
+        };
+        let met = v.get("met").and_then(Value::as_bool);
+        let at = t.ended_at();
+        total.add(met);
+        if at >= day_start {
+            today.add(met);
+        }
+        if met == Some(false) {
+            let failed: Vec<Value> = v
+                .get("details")
+                .and_then(Value::as_array)
+                .map(|ds| {
+                    ds.iter()
+                        .filter(|d| d.get("met").and_then(Value::as_bool) == Some(false))
+                        .take(3)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            unmet.push(json!({
+                "taskId": t.task.id,
+                "account": t.task.account,
+                "at": at,
+                "failed": failed,
+            }));
+        }
+    }
+
+    unmet.sort_by_key(|v| std::cmp::Reverse(v["at"].as_i64().unwrap_or(0)));
+    let unmet_count = unmet.len() as i64;
+    unmet.truncate(3);
+    json!({
+        "today": today.to_json(),
+        "total": total.to_json(),
+        "unmetCount": unmet_count,
+        "unmet": unmet,
     })
 }
 
@@ -2145,6 +2239,110 @@ mod tests {
         // 没有前值时不能猜
         let need_before = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
         assert_eq!(eval_expect(&need_before, &json!({"credits":1}), None)["met"], Value::Null);
+    }
+
+    /// expect 的「前值」必须是这条任务**开始之前**的余额。
+    ///
+    /// 这个坑只有走 `finish_task` 才暴露：账本那一段会先把 `last_status` 换成这一轮的读数，
+    /// 之后再取前值就成了「自己跟自己比」，余额一分没涨也会判成达标。
+    /// 直接测 `eval_expect` 测不出来——它拿到的前值是外面给的。
+    #[test]
+    fn expect_compares_with_the_balance_before_the_task() {
+        let s = tmp_store("expect-before");
+        s.upsert_account(account("seqE", "node-a", "automation"));
+        let expect = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
+
+        let mut t1 = task("t1", "seqE");
+        t1.expect = Some(expect.clone());
+        s.enqueue(t1, 100);
+        s.finish_task("t1", TaskState::Done, json!({"credits": 5000}), vec![], 101);
+
+        let mut t2 = task("t2", "seqE");
+        t2.expect = Some(expect.clone());
+        s.enqueue(t2, 200);
+        s.finish_task("t2", TaskState::Done, json!({"credits": 5200}), vec![], 201);
+
+        let mut t3 = task("t3", "seqE");
+        t3.expect = Some(expect);
+        s.enqueue(t3, 300);
+        s.finish_task("t3", TaskState::Done, json!({"credits": 5100}), vec![], 301);
+
+        let rows = s.tasks();
+        let got = |id: &str| {
+            rows.iter()
+                .find(|r| r.task.id == id)
+                .unwrap_or_else(|| panic!("找不到任务 {id}"))
+                .result
+                .clone()
+        };
+        assert_eq!(got("t1")["expectMet"]["met"], Value::Null, "第一次没有前值，不许猜");
+        assert_eq!(got("t2")["expectMet"]["met"], true, "5000 → 5200 是涨了");
+        assert_eq!(got("t3")["expectMet"]["met"], false, "5200 → 5100 是跌了");
+        // 前值不许被「这条任务自己写进去的余额」顶掉：涨的那条要能看到 5000 这个基数
+        assert_eq!(got("t2")["expectMet"]["details"][0]["than"], json!(5000.0));
+    }
+
+    /// 判定结果以前只躺在单条任务的 result 里，面板把 result 截到 90 字符就看不见了。
+    /// 汇总口径：只数设了 expect 的任务；达标 / 未达标 / 判不出来分开数；
+    /// 没达标的那几条点名，并带上没满足的子句。
+    #[test]
+    fn expect_rollup_counts_met_unmet_and_unknown() {
+        let s = tmp_store("expect-rollup");
+        s.upsert_account(account("seqF", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let day = today_start(now) + 60;
+
+        let cases = [
+            (json!({"anyOf":[{"metric":"dailyDone","eq":true}]}), json!({"dailyDone": true})),
+            (json!({"anyOf":[{"metric":"credits","op":">","than":9000}]}), json!({"credits": 100})),
+            (json!({"anyOf":[{"metric":"somethingElse","eq":1}]}), json!({})),
+        ];
+        for (i, (expect, result)) in cases.iter().enumerate() {
+            let id = format!("e{i}");
+            let mut t = task(&id, "seqF");
+            t.expect = Some(expect.clone());
+            s.enqueue(t, day + i as i64);
+            s.finish_task(&id, TaskState::Done, result.clone(), vec![], day + i as i64 + 1);
+        }
+        // 没设 expect 的任务不进分母
+        s.enqueue(task("plain", "seqF"), day + 10);
+        s.finish_task("plain", TaskState::Done, json!({"credits": 1}), vec![], day + 11);
+
+        let ex = s.overview()["expects"].clone();
+        assert_eq!(ex["today"]["checked"], 3, "没设 expect 的不该进分母：{ex}");
+        assert_eq!(ex["today"]["met"], 1);
+        assert_eq!(ex["today"]["unmet"], 1);
+        assert_eq!(ex["today"]["unknown"], 1);
+        assert_eq!(ex["total"]["checked"], 3);
+        assert_eq!(ex["unmetCount"], 1);
+        assert_eq!(ex["unmet"][0]["taskId"], "e1");
+        assert_eq!(ex["unmet"][0]["account"], "seqF");
+        assert_eq!(ex["unmet"][0]["failed"][0]["metric"], "credits");
+        assert_eq!(ex["unmet"][0]["failed"][0]["than"], json!(9000.0));
+    }
+
+    /// 判定结果不改任务状态：余额跌了也还是 `done`，账号不进 blocked。
+    /// 这条是「只记录」的底线——改了状态就会连带 G9 与空转停发。
+    #[test]
+    fn unmet_expect_leaves_the_task_done() {
+        let s = tmp_store("expect-no-state-change");
+        s.upsert_account(account("seqG", "node-a", "automation"));
+        let mut t = task("u1", "seqG");
+        t.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]}));
+        s.enqueue(t, 10);
+        s.finish_task("u1", TaskState::Done, json!({"credits": 5000}), vec![], 11);
+        let mut u2 = task("u2", "seqG");
+        u2.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]}));
+        s.enqueue(u2, 20);
+        // 第二条余额没涨
+        s.finish_task("u2", TaskState::Done, json!({"credits": 5000}), vec![], 21);
+
+        let rows = s.tasks();
+        let u2 = rows.iter().find(|r| r.task.id == "u2").unwrap();
+        assert_eq!(u2.result["expectMet"]["met"], false);
+        assert_eq!(u2.state, "done", "未达标只记录，不许把任务改成失败");
+        assert_eq!(s.account("seqG").unwrap().state, "idle");
+        assert_eq!(s.account("seqG").unwrap().no_progress, 0);
     }
 
     #[test]

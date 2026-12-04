@@ -192,9 +192,22 @@ async function load(){
   const queued = tasks.filter(t => t.state === 'queued').length;
   const today = accs.reduce((s,a) => s + (a.todayDelta || 0), 0);
   const blocked = accs.filter(a => a.state === 'blocked').length;
-  $('sum').innerHTML = [['账号',accs.length],['在线节点',online],['执行中',running],
-    ['排队',queued],['卡住',blocked],['今日合计',(today>0?'+':'')+today]]
-    .map(([k,v]) => '<div>'+k+'<b>'+v+'</b></div>').join('');
+  // 未达标：expect 判定只记录、不改任务状态（「余额没涨」不等于任务失败），
+  // 所以它不会出现在任何告警里——给个数字，悬停看是哪几条、差在哪。
+  const ex = data.expects || {};
+  const exToday = ex.today || {};
+  const unmetN = exToday.unmet || 0;
+  const unmetTip = (ex.unmet || []).map(u => {
+    const why = (u.failed || []).map(f => f.metric + ' ' + (f.value === undefined ? '?' : f.value) +
+      ' 未满足 ' + (f.op || '') + ' ' + (f.than === undefined ? '' : f.than)).join('、');
+    return u.taskId + (why ? '：' + why : '');
+  }).join('\n');
+  $('sum').innerHTML = [['账号',accs.length,'',''],['在线节点',online,'',''],['执行中',running,'',''],
+    ['排队',queued,'',''],['卡住',blocked,blocked?'bad':'',''],
+    ['未达标',unmetN,unmetN?'bad':'',unmetTip],
+    ['今日合计',(today>0?'+':'')+today,'','']]
+    .map(([k,v,c,t]) => '<div'+(t?' title="'+esc(t)+'"':'')+'>'+k+
+      '<b'+(c?' class="'+c+'"':'')+'>'+v+'</b></div>').join('');
 
   $('nodes').innerHTML = '<tr><th>节点</th><th>版本</th><th>环境数</th><th>心跳</th></tr>' +
     (nodes.length ? nodes.map(n => '<tr><td class="mono">'+esc(n.nodeId)+'</td><td>'+esc(n.version)+'</td>'+
@@ -288,10 +301,16 @@ async function load(){
       const ev = (t.evidence||[]).filter(e => e.kind === 'screenshot' && e.path);
       const shots = ev.slice(-2).map(e => '<img class="thumb" src="/api/evidence?token='+encodeURIComponent(token())+'&path='+encodeURIComponent(e.path)+'" onclick="showImg(\''+esc(e.path)+'\')">').join('');
       const sk = (t.result && t.result.skippedSteps) || 0;
+      // expect 判定：任务状态仍是 done，但「余额没涨」这类结果要说出来，
+      // 不然一条什么都没干成的任务和正常跑完的看起来一样。
+      const em = t.result && t.result.expectMet;
+      const emTag = em ? (em.met === true ? '<span class="ok">达标</span> '
+        : (em.met === false ? '<span class="bad">未达标</span> '
+        : '<span style="color:#8b949e">无法判定</span> ')) : '';
       const res = t.result ? JSON.stringify(t.result).slice(0,90) : '';
       return '<tr><td class="mono">'+esc(t.id)+'</td><td class="mono">'+esc(t.account)+'</td>'+
         '<td>'+esc(t.kind)+'</td><td class="'+sc(t.state)+'">'+esc(t.state)+'</td>'+
-        '<td class="mono" style="color:#8b949e">'+(sk ? '<span class="bad">跳过 '+sk+' 步</span> ' : '')+esc(res)+'</td><td>'+shots+'</td>'+
+        '<td class="mono" style="color:#8b949e">'+emTag+(sk ? '<span class="bad">跳过 '+sk+' 步</span> ' : '')+esc(res)+'</td><td>'+shots+'</td>'+
         '<td>'+ago(t.finishedAt || t.createdAt)+'</td></tr>';
     }).join('') : '<tr><td colspan="7" class="empty">还没有任务</td></tr>');
 
@@ -510,6 +529,23 @@ mod tests {
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
+    }
+
+    /// expect 判定：任务看着 `done`、其实没达到预期（余额没涨），以前只有 `result.expectMet`
+    /// 躺在被截断的 JSON 里。概览要有数字（悬停能看是哪几条），任务表要能一眼看出哪条未达标。
+    #[test]
+    fn page_shows_expect_verdicts() {
+        for needle in [
+            "data.expects",
+            "未达标",
+            "无法判定",
+            "t.result.expectMet",
+            "ex.unmet",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 判定不改任务状态，所以别在面板上把未达标画成失败
+        assert!(!PAGE.contains("expectMet ? 'failed'"), "未达标不该被画成任务失败");
     }
 
     /// 面板脚本整体至少要是收敛的：括号配平，别一眼看不出坏在哪。
