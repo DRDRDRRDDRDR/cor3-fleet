@@ -1117,6 +1117,18 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `78370c8`（未达标告警 + 采纳率 + progress 指标）2026-12-04 15:27：3 次 `git push` 全失败，
+  **这次确认是 401，不是链路**——和前面十几轮的「连接被重置/零输出」不是同一个病。
+  第 1 次 90 秒零输出被 `timeout` 杀掉（rc=124，输出 0 字节）；第 2 次带 `GIT_CURL_VERBOSE=1`
+  看清了：TLS 握手正常、请求头发完，`GET .../info/refs?service=git-receive-pack` 直接回
+  `HTTP/1.1 401 Unauthorized`（`www-authenticate: Basic realm="GitHub"`），而且**请求里根本没有
+  `Authorization` 头**——`credential.helper` 确实是 `store`，但 `~/.git-credentials` 里那条仍是
+  12-03 00:45 写的 `x-access-token`（已失效）；401 之后 push 不退出、静默挂到超时
+  （第 2 次 45 秒、第 3 次 30 秒）。同一刻 `git ls-remote origin main` 秒回 `afe5a8c`（读是匿名读）。
+  按规程未改 remote、未 force push、未动凭据文件，满 3 次即停。
+  **下次先换凭据**（有效 PAT 或 `gh auth login`），不换就只会再撞 401；
+  换好之后 `git push origin main` 一次推上去即可——本地与远端没有分叉（远端仍停在 `afe5a8c`）。
+
 - `686ff11`（动作细版脚本 + 待现场核实）2026-12-04 14:11：3 次 `git push` 全是**零输出被 timeout 杀掉**
   （rc=124，60/60/75 秒，输出文件 0 字节，一句提示都没有）；第 3 次之后同一刻
   `git ls-remote origin main` 也变成 `Failed to connect to github.com:443 after 21301 ms`
