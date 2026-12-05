@@ -186,6 +186,17 @@ async function load(){
         ' 条没达到预期' + m;
     }).join(' · ') + '，任务没失败也没停发，看是这条工作流不产出，还是预期本身写错了');
   }
+  // 缺预期：比未达标更靠前的一步——任务连 `expect` 都没带。
+  // 未达标告警的前提是任务声明了预期；模型不写的话那条告警永远不响，
+  // 「未达标 0」看着跟「一切正常」一样。所以这条要说清「判得动却没声明」。
+  const missFlag = (data.expects && data.expects.missing) || [];
+  if(missFlag.length){
+    notices.push('<b>缺预期告警</b>：' + missFlag.map(f => {
+      const r = (f.reads || []).length ? '（' + esc(f.reads.join('、')) + ' 读得到数）' : '';
+      return '<b>' + esc(f.account) + '</b> 的 ' + esc(f.workflow) + ' 连续 ' + (f.streak||0) +
+        ' 条没带 expect' + r;
+    }).join(' · ') + '，expect 判定因此一直是空转的，多半是提示词第 7 条没被采纳');
+  }
   if(notices.length){
     $('notice').innerHTML = notices.join(' &nbsp;|&nbsp; ');
     $('notice').style.display = 'block';
@@ -597,6 +608,28 @@ mod tests {
         assert!(
             !PAGE.contains("未达标告警</b>：这条任务失败"),
             "未达标不是任务失败"
+        );
+    }
+
+    /// 「判得动却没带预期」也要自己吭声——它是「未达标」的前提条件。
+    ///
+    /// 模型不写 expect 时未达标那条永远不响，横幅上不点名的话，
+    /// 「未达标 0」和「一切正常」在面板上长得一模一样。
+    #[test]
+    fn page_shows_expect_that_was_never_written() {
+        for needle in [
+            "data.expects && data.expects.missing",
+            "缺预期告警",
+            "没带 expect",
+            "读得到数",
+            "提示词第 7 条",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 缺预期不是失败，也不是「没达到」——它连判定都没做过
+        assert!(
+            !PAGE.contains("缺预期告警</b>：这条任务失败"),
+            "缺预期不是任务失败"
         );
     }
 

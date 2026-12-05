@@ -335,7 +335,10 @@ async fn overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     // 否则 `{"do":"playbook"}` 这类任务一律被算成判不动。十个 JSON 的小目录，
     // 面板几秒一次的开销可以忽略；缓存反而会在脚本库更新后给出过期答案。
     let reads_status = crate::playbooks_reading_status(&st.playbook_dir);
-    Json(st.store.overview_with(&reads_status)).into_response()
+    // 还有「按设计就不带预期」的工作流名单（调度器那几条 `expect: None`）：
+    // 不排除它们，「判得动却没带预期」会从上线第一天起天天报 `monitor`。
+    let silent = crate::scheduler::workflows_without_expect(&crate::scheduler::default_jobs());
+    Json(st.store.overview_with(&reads_status, &silent)).into_response()
 }
 
 // ---------------------------------------------------------------------------

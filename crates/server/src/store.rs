@@ -1310,6 +1310,64 @@ impl Store {
         self.with(|db| db.policy.clone())
     }
 
+    // ---- 「判得动却没带预期」告警 ----
+    //
+    // 采纳率那个百分比只在面板上看得见。没人盯面板的时候，「这一批任务全都没带 expect」
+    // 不留任何痕迹：判定不会触发、事件不会落、日志里也没有一行——面板上「未达标 0」
+    // 和「一切正常」长得一模一样。而这两件事的处置完全不同：一个是提示词退化了，
+    // 一个是这条工作流本来就不产出余额。
+    //
+    // 所以让缺失自己吭声。口径上刻意比 `unmet` 更窄：
+    // - 只看**判得动**的任务（动作里或脚本里有 `observe_status`），读不到数的任务
+    //   既说明不了提示词退化，也说明不了它没退化；
+    // - 跳过「按设计就不带预期」的工作流（调度器那四条 `expect: None`）。`monitor`
+    //   每十分钟一条、自己就是读数那一步，把它算成「忘了写预期」等于给面板装一个
+    //   从上线第一天就天天响的警报器——上一轮那个永远亮黄的采纳率就是同一个毛病。
+
+    /// 当前连着几条「判得动却没带预期」的工作流（账号 × 工作流）。
+    pub fn missing_expects(
+        &self,
+        reads_status: &std::collections::BTreeSet<String>,
+        no_expect_by_design: &std::collections::BTreeSet<String>,
+    ) -> Vec<MissingExpect> {
+        self.with(|db| missing_locked(db, reads_status, no_expect_by_design))
+    }
+
+    /// 给一条「一直没带预期」的工作流落 `expect.missing` 事件，同一账号 × 同一工作流每天至多一条。
+    ///
+    /// 去重口径照 `report_unmet_once`：回查事件表，不另存状态。
+    /// **只是告警**：不改任务状态、不停发。缺预期不是失败，是「这个数没法问责」。
+    pub fn report_missing_once(&self, m: &MissingExpect, now: i64) -> bool {
+        self.with(|db| {
+            let day_start = today_start(now);
+            let already = db.events.iter().any(|e| {
+                e.kind == "expect.missing"
+                    && e.account_alias.as_deref() == Some(m.account.as_str())
+                    && e.details.get("workflow").and_then(Value::as_str)
+                        == Some(m.workflow.as_str())
+                    && e.at >= day_start
+            });
+            if already {
+                return false;
+            }
+            self.push_event_at(
+                db,
+                now,
+                "scheduler",
+                "expect.missing",
+                None,
+                Some(&m.account),
+                json!({
+                    "workflow": m.workflow,
+                    "streak": m.streak,
+                    "lastTask": m.last_task,
+                    "reads": m.reads,
+                }),
+            );
+            true
+        })
+    }
+
     pub fn set_policy(&self, p: GuardPolicy) {
         self.with(|db| {
             db.policy = p;
@@ -1367,15 +1425,24 @@ impl Store {
     /// 把脚本目录里「展开后能读数」的脚本名一起传进来——那是存储层拿不到的东西
     /// （`Store` 不认识文件路径，也不该在持锁期间读盘）。
     pub fn overview(&self) -> Value {
-        self.overview_with(&std::collections::BTreeSet::new())
+        self.overview_with(
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        )
     }
 
-    /// 同上，但把「哪些脚本展开后能读数」一起交给 `expect_rollup`。
+    /// 同上，但把「哪些脚本展开后能读数」与「哪些工作流按设计就不带预期」一起交给
+    /// `expect_rollup`。这两样存储层都拿不到：一个要读脚本目录，一个要知道调度器怎么排的活。
     ///
-    /// 传空集合时行为和 `overview()` 完全一样：`playbook` 动作按判不动算。
-    /// 宁可在没有脚本信息时低估分母，也不按名字猜——猜错的那条会被当成「判得动却没带预期」，
-    /// 反而把面板上那格比例压得更低，指向一个不存在的问题。
-    pub fn overview_with(&self, reads_status: &std::collections::BTreeSet<String>) -> Value {
+    /// 传空集合时行为和 `overview()` 完全一样：`playbook` 动作按判不动算，也就没有
+    /// 「判得动却没带预期」可报——宁可在没有信息时什么都不说，也不按名字猜。
+    /// 猜错的代价是那条告警指向一个不存在的问题（把 `monitor` 算成「忘了写预期」），
+    /// 然后天天响、响到没人再看。
+    pub fn overview_with(
+        &self,
+        reads_status: &std::collections::BTreeSet<String>,
+        no_expect_by_design: &std::collections::BTreeSet<String>,
+    ) -> Value {
         self.with(|db| {
             let now = chrono::Utc::now().timestamp();
             let nodes: Vec<Value> = {
@@ -1463,7 +1530,7 @@ impl Store {
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
                 "playbooks": playbook_rollup(db, now),
-                "expects": expect_rollup(db, now, reads_status),
+                "expects": expect_rollup(db, now, reads_status, no_expect_by_design),
                 "planner": planner,
                 "stalled": stalled_locked(db, STALL_STREAK)
                     .iter()
@@ -1852,7 +1919,12 @@ fn task_reads_status(task: &Task, reads_status: &std::collections::BTreeSet<Stri
 ///
 /// 所以这里数一遍，并把最近没达标的几条点名（带上没满足的那条子句）：
 /// 数字进概览，点名进悬停——只记录的东西，得有人能看见才算记录。
-fn expect_rollup(db: &Db, now: i64, reads_status: &std::collections::BTreeSet<String>) -> Value {
+fn expect_rollup(
+    db: &Db,
+    now: i64,
+    reads_status: &std::collections::BTreeSet<String>,
+    no_expect_by_design: &std::collections::BTreeSet<String>,
+) -> Value {
     let day_start = today_start(now);
     let mut today = ExpectTally::default();
     let mut total = ExpectTally::default();
@@ -1932,6 +2004,10 @@ fn expect_rollup(db: &Db, now: i64, reads_status: &std::collections::BTreeSet<St
     };
 
     let flagged: Vec<Value> = unmet_locked(db).iter().map(UnmetWorkflow::to_json).collect();
+    let missing: Vec<Value> = missing_locked(db, reads_status, no_expect_by_design)
+        .iter()
+        .map(MissingExpect::to_json)
+        .collect();
     json!({
         "today": today.to_json(),
         "total": total.to_json(),
@@ -1947,6 +2023,11 @@ fn expect_rollup(db: &Db, now: i64, reads_status: &std::collections::BTreeSet<St
         "flaggedCount": flagged.len(),
         "flagged": flagged,
         "streak": UNMET_STREAK,
+        // 「判得动却没带预期」：采纳率那个数的告警版本。它比 `flagged` 更靠前一步——
+        // `flagged` 说「预期没达到」，这里说「压根没有预期可比」，后者才指向提示词。
+        "missingCount": missing.len(),
+        "missing": missing,
+        "missingStreak": MISSING_STREAK,
     })
 }
 
@@ -2045,6 +2126,131 @@ fn unmet_locked(db: &Db) -> Vec<UnmetWorkflow> {
             .then_with(|| a.account.cmp(&b.account))
             .then_with(|| a.workflow.cmp(&b.workflow))
     });
+    out
+}
+
+/// 连续几条「判得动却没带预期」才算「提示词退化了」。
+///
+/// 三条，和空转、跳过、未达标同一个阈值。一条没带可能只是模型这一轮偷懒，
+/// 连着三条说明提示词第 7 条没被采纳——那时候 `expect` 判定整条链路就是空转的。
+pub const MISSING_STREAK: i64 = 3;
+
+/// 一条连着几条都没带预期、但明明判得动的工作流（账号 × 工作流）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingExpect {
+    pub account: String,
+    pub workflow: String,
+    pub streak: i64,
+    pub last_task: String,
+    pub last_at: i64,
+    /// 这几条任务靠什么读数（`observe_status` 或脚本名，去重、最多三个）。
+    /// 面板上写出来，才好判断「它明明读得到数」。
+    pub reads: Vec<String>,
+}
+
+impl MissingExpect {
+    fn to_json(&self) -> Value {
+        json!({
+            "account": self.account,
+            "workflow": self.workflow,
+            "streak": self.streak,
+            "lastTask": self.last_task,
+            "lastAt": self.last_at,
+            "reads": self.reads,
+        })
+    }
+}
+
+/// 算出所有「连着几条都没带预期」的工作流。
+///
+/// 口径（和 `unmet_locked` 对齐，只有一处不同）：
+/// - 只数**判得动**的任务：动作里（或它调的脚本展开后）有 `observe_status`。
+///   读不到数的任务直接不进这条时间线——它既说明不了提示词退化，也说明不了它没退化；
+/// - `no_expect_by_design` 里的工作流整条跳过：`monitor` / `keep-alive` 这些是
+///   我们自己决定不写预期的（一个自己就是读数那一步，一个的成功标准是「没被踢」），
+///   把它们算成「忘了写预期」，这条告警从上线第一天起就天天响；
+/// - 带了 `expect` 的任务立刻清零——模型又开始写了，横幅就该自己消失；
+/// - 没带 `expect` 的判得动任务 +1。
+fn missing_locked(
+    db: &Db,
+    reads_status: &std::collections::BTreeSet<String>,
+    no_expect_by_design: &std::collections::BTreeSet<String>,
+) -> Vec<MissingExpect> {
+    let mut per: HashMap<(String, String), Vec<&TaskRow>> = HashMap::new();
+    for t in db.tasks.values() {
+        if t.is_open() {
+            continue;
+        }
+        let workflow = workflow_of(&t.task);
+        if no_expect_by_design.contains(&workflow) {
+            continue;
+        }
+        if !task_reads_status(&t.task, reads_status) {
+            continue;
+        }
+        per.entry((t.task.account.clone(), workflow)).or_default().push(t);
+    }
+
+    let mut out = vec![];
+    for ((account, workflow), mut rows) in per {
+        rows.sort_by_key(|t| (t.ended_at(), t.created_at, t.task.id.clone()));
+        let mut streak = 0;
+        let mut last_task = String::new();
+        let mut last_at = 0;
+        let mut reads: Vec<String> = vec![];
+        for t in rows.iter().rev() {
+            // 带了预期就打断：这里看的是**任务自己声明了没有**，不是判没判得出来。
+            // 声明了却判不出来是另一件事（`unmet` 那边按 `met: null` 不计数），
+            // 而「提示词到底有没有写」只有这一个来源。
+            if t.task.expect.is_some() {
+                break;
+            }
+            streak += 1;
+            if last_task.is_empty() {
+                last_task = t.task.id.clone();
+                last_at = t.ended_at();
+                reads = read_sources(&t.task, reads_status);
+            }
+        }
+        if streak >= MISSING_STREAK {
+            out.push(MissingExpect {
+                account,
+                workflow,
+                streak,
+                last_task,
+                last_at,
+                reads,
+            });
+        }
+    }
+    // 连续得最多的排最前，其次最近发生的（和未达标同一套排序）
+    out.sort_by(|a, b| {
+        b.streak
+            .cmp(&a.streak)
+            .then_with(|| b.last_at.cmp(&a.last_at))
+            .then_with(|| a.account.cmp(&b.account))
+            .then_with(|| a.workflow.cmp(&b.workflow))
+    });
+    out
+}
+
+/// 一条任务靠什么读到数：顶层 `observe_status` 记成 `observe_status`，
+/// 脚本动作记成脚本名。去重、最多三个——横幅上要能一眼看完。
+fn read_sources(task: &Task, reads_status: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for a in &task.actions {
+        let name = match a {
+            Action::ObserveStatus => "observe_status".to_string(),
+            Action::Playbook { name, .. } if reads_status.contains(name) => name.clone(),
+            _ => continue,
+        };
+        if !out.iter().any(|x| x == &name) {
+            out.push(name);
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
     out
 }
 
@@ -2724,6 +2930,145 @@ mod tests {
         assert_eq!(s.account("seqU").unwrap().no_progress, 0);
     }
 
+    /// 「判得动却没带预期」：连着三条就得吭声。
+    ///
+    /// 采纳率那个百分比只在面板上看得见；没人盯面板时，「这一批任务全都没带 expect」
+    /// 不留任何痕迹——判定不触发、事件不落，面板上「未达标 0」和「一切正常」一样。
+    #[test]
+    fn expect_missing_needs_three_judgeable_tasks() {
+        let s = tmp_store("expect-missing-streak");
+        s.upsert_account(account("seqM", "node-a", "automation"));
+        let empty = std::collections::BTreeSet::new();
+
+        for i in 0..2 {
+            let id = format!("seqM-daily-{}", i + 1);
+            s.enqueue(task(&id, "seqM"), 100 + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 101 + i);
+        }
+        assert!(
+            s.missing_expects(&empty, &empty).is_empty(),
+            "两条不够：模型偶尔漏一次不等于提示词退化"
+        );
+
+        // 判不动的任务既不计数也不打断：它既说明不了提示词退化，也说明不了它没退化
+        let mut t = task("seqM-daily-3", "seqM");
+        t.actions = vec![Action::Wait { ms: 100 }];
+        s.enqueue(t, 200);
+        s.finish_task("seqM-daily-3", TaskState::Done, json!({}), vec![], 201);
+        assert!(s.missing_expects(&empty, &empty).is_empty());
+
+        s.enqueue(task("seqM-daily-4", "seqM"), 300);
+        s.finish_task("seqM-daily-4", TaskState::Done, json!({"credits": 1}), vec![], 301);
+
+        let m = s.missing_expects(&empty, &empty);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].account, "seqM");
+        assert_eq!(m[0].workflow, "daily");
+        assert_eq!(m[0].streak, 3);
+        assert_eq!(m[0].last_task, "seqM-daily-4");
+        assert_eq!(m[0].reads, vec!["observe_status".to_string()], "面板要写清它读得到数");
+
+        // 概览里也得看得见，否则只有日志知道
+        let ex = s.overview_with(&empty, &empty)["expects"].clone();
+        assert_eq!(ex["missingCount"], 1, "{ex}");
+        assert_eq!(ex["missing"][0]["workflow"], "daily");
+        assert_eq!(ex["missingStreak"], 3);
+        // 缺预期 ≠ 未达标：这几条连判定都没做过
+        assert_eq!(ex["today"]["checked"], 0, "没带 expect 的不进达标率分母");
+    }
+
+    /// 「按设计就不带预期」的工作流不许报——`monitor` 每十分钟一条、自己就是读数那一步，
+    /// 把它算成「忘了写预期」，这条告警从上线第一天起就天天响，响到没人再看。
+    /// 名单来自调度器的 `expect: None`，所以这里两半都要验：给了名单不报、不给名单会报。
+    #[test]
+    fn expect_missing_skips_workflows_that_never_carry_expect() {
+        let s = tmp_store("expect-missing-silent");
+        s.upsert_account(account("seqN", "node-a", "automation"));
+        for i in 0..4 {
+            let id = format!("seqN-monitor-{}", i + 1);
+            s.enqueue(task(&id, "seqN"), 100 + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 5}), vec![], 101 + i);
+        }
+        let empty = std::collections::BTreeSet::new();
+        let mut silent = std::collections::BTreeSet::new();
+        silent.insert("monitor".to_string());
+
+        assert!(
+            s.missing_expects(&empty, &silent).is_empty(),
+            "monitor 按设计就不带预期，不该报"
+        );
+        // 反证：名单漏了它就会报——这正是名单必须从计划推导、不能手抄的理由
+        assert_eq!(
+            s.missing_expects(&empty, &empty).len(),
+            1,
+            "没有排除名单时它确实会被算成「忘了写预期」"
+        );
+    }
+
+    /// 带了预期就清零：模型又开始写了，横幅得能自己消失，不能挂一辈子。
+    #[test]
+    fn a_task_with_expect_clears_the_missing_streak() {
+        let s = tmp_store("expect-missing-cleared");
+        s.upsert_account(account("seqO", "node-a", "automation"));
+        let empty = std::collections::BTreeSet::new();
+
+        for i in 0..2 {
+            let id = format!("seqO-daily-{}", i + 1);
+            s.enqueue(task(&id, "seqO"), 100 + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 101 + i);
+        }
+        expect_task(&s, "seqO-daily-3", "seqO", 20000, 200);
+        for i in 0..2 {
+            let id = format!("seqO-daily-{}", i + 4);
+            s.enqueue(task(&id, "seqO"), 300 + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 301 + i);
+        }
+        assert!(
+            s.missing_expects(&empty, &empty).is_empty(),
+            "中间带过一条，后面才两条，不该报"
+        );
+
+        s.enqueue(task("seqO-daily-6", "seqO"), 400);
+        s.finish_task("seqO-daily-6", TaskState::Done, json!({"credits": 1}), vec![], 401);
+        let m = s.missing_expects(&empty, &empty);
+        assert_eq!(m[0].streak, 3, "清零之后重新数，只数最近这三条");
+        assert_eq!(m[0].last_task, "seqO-daily-6");
+    }
+
+    /// 事件每账号 × 每工作流每天一条，去重照未达标那套回查事件表；
+    /// 而且**不许动任务状态**——缺预期不是失败，改状态会连带 G9 与空转停发。
+    #[test]
+    fn expect_missing_event_is_written_once_a_day() {
+        let s = tmp_store("expect-missing-event");
+        s.upsert_account(account("seqQ", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let base = today_start(now) + 60;
+        for i in 0..3 {
+            let id = format!("seqQ-daily-{}", i + 1);
+            s.enqueue(task(&id, "seqQ"), base + i);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + 1 + i);
+        }
+        let empty = std::collections::BTreeSet::new();
+
+        let m = s.missing_expects(&empty, &empty).remove(0);
+        assert!(s.report_missing_once(&m, now), "第一次要写");
+        assert!(!s.report_missing_once(&m, now + 60), "同一账号 × 同一工作流每天一条");
+
+        let events = s.overview()["events"].as_array().cloned().unwrap_or_default();
+        let ev = events
+            .iter()
+            .find(|e| e["kind"] == "expect.missing")
+            .cloned()
+            .expect("应当有一条 expect.missing");
+        assert_eq!(ev["details"]["workflow"], "daily");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["reads"], json!(["observe_status"]));
+        assert_eq!(ev["account"], "seqQ");
+
+        assert_eq!(s.tasks().iter().filter(|t| t.state == "done").count(), 3);
+        assert_eq!(s.account("seqQ").unwrap().state, "idle");
+    }
+
     /// 采纳率：分母是今天跑完的**全部**任务（含调度器派的那一堆），分子是带 expect 的。
     /// 这条回答的就是上一轮留下的那句话——「总管到底给了多少 expect」。
     #[test]
@@ -2832,7 +3177,7 @@ mod tests {
         let mut reads = std::collections::BTreeSet::new();
         reads.insert("market-refresh".to_string());
 
-        let ex = s.overview_with(&reads)["expects"].clone();
+        let ex = s.overview_with(&reads, &std::collections::BTreeSet::new())["expects"].clone();
         let ad = &ex["adoption"];
         assert_eq!(ad["ended"], 3);
         assert_eq!(ad["judgeable"], 2, "顶层一条 + 脚本里读数一条：{ex}");

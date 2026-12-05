@@ -149,6 +149,18 @@ pub fn default_jobs() -> Vec<Job> {
     ]
 }
 
+/// 「按设计就不带预期」的工作流名：计划里 `expect: None` 的那几条。
+///
+/// 给 `expect.missing` 告警做排除用。这份名单必须从计划本身推导、不能另抄一份：
+/// 将来给某条工作流补上预期，告警就自动开始管它；抄一份漏掉一条，
+/// 那条工作流就会从上线第一天起天天报「忘了写预期」，报到没人再看。
+pub fn workflows_without_expect(jobs: &[Job]) -> std::collections::BTreeSet<String> {
+    jobs.iter()
+        .filter(|j| j.expect.is_none())
+        .map(|j| j.name.to_string())
+        .collect()
+}
+
 /// 跑一轮调度。返回本轮新下发的任务数。
 ///
 /// 只在账号 `mode=automation`、未冻结、未 blocked 时下发。
@@ -296,6 +308,29 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
                 streak = u.streak,
                 metrics = ?u.metrics,
                 "连续未达标，检查这条工作流的产出或那个预期是否写错"
+            );
+        }
+    }
+
+    // 比「未达标」更靠前的一步：任务连 `expect` 都没带。
+    //
+    // 上面那条告警的前提是任务声明了预期；模型要是干脆不写了，那条告警永远不会响，
+    // 面板上「未达标 0」跟「一切正常」长得一模一样，而 `expect` 判定整条链路在空转。
+    // 所以这里单独报「明明读得到数却没声明预期」的。
+    //
+    // 排除「按设计就不带预期」的工作流（调度器自己那四条 `expect: None`）：
+    // `monitor` 每十分钟一条、自己就是读数那一步，把它算进来等于装一个天天响的警报器。
+    // 这份名单由 `default_jobs()` 声明，不靠名字猜——改调度器时名单自动跟着变。
+    let silent = workflows_without_expect(jobs);
+    let reads_status = crate::playbooks_reading_status(&st.playbook_dir);
+    for m in st.store.missing_expects(&reads_status, &silent) {
+        if st.store.report_missing_once(&m, now) {
+            tracing::warn!(
+                account = %m.account,
+                workflow = %m.workflow,
+                streak = m.streak,
+                reads = ?m.reads,
+                "连续几条判得动却没带 expect，检查提示词第 7 条是否还被采纳"
             );
         }
     }
@@ -807,5 +842,136 @@ mod tests {
             expect: None,
         }];
         assert_eq!(tick_with(&st, 30_000, &wf), 1, "未达标只告警，不许停发");
+    }
+
+    /// 排除名单必须从计划本身推导：给了预期的那两条不许被排除，
+    /// 不给预期的那四条必须都在。手抄一份漏一条，那条工作流会天天报「忘了写预期」。
+    #[test]
+    fn workflows_without_expect_follows_the_plan() {
+        let silent = workflows_without_expect(&default_jobs());
+        for name in ["monitor", "keep-alive", "refresh-markets", "collect-all"] {
+            assert!(silent.contains(name), "{name} 按设计不带预期，得排除：{silent:?}");
+        }
+        for name in ["auto-jobs", "valuable-seller"] {
+            assert!(
+                !silent.contains(name),
+                "{name} 带了预期，不该被排除——否则它退化时这条告警不会响"
+            );
+        }
+    }
+
+    fn missing_events(st: &Arc<AppState>) -> usize {
+        st.store
+            .overview()["events"]
+            .as_array()
+            .map(|v| v.iter().filter(|e| e["kind"] == "expect.missing").count())
+            .unwrap_or(0)
+    }
+
+    /// 三条「判得动、却连 expect 都没带」的成功任务：工作流 `daily`。
+    fn three_missing_jobs(st: &Arc<AppState>) {
+        for i in 0..3 {
+            let id = format!("seq1-daily-{}", i + 1);
+            st.store.enqueue(
+                Task {
+                    id: id.clone(),
+                    request_key: id.clone(),
+                    account: "seq1".into(),
+                    kind: TaskKind::Daily,
+                    actions: vec![Action::ObserveStatus],
+                    expect: None,
+                    max_actions: 20,
+                },
+                100 + i,
+            );
+            st.store.finish_task(
+                &id,
+                cor3_common::TaskState::Done,
+                serde_json::json!({"credits": 1}),
+                vec![],
+                200 + i,
+            );
+        }
+        back_to_idle(st);
+    }
+
+    /// 缺预期要从 tick 里走进事件表，而且**不许停发、不许改状态**。
+    ///
+    /// 它是「未达标」的前提条件：模型不写 expect，未达标那条告警永远不会响，
+    /// 面板上「未达标 0」看着跟「一切正常」一样——那才是最坏的情况。
+    #[test]
+    fn scheduler_reports_expect_that_is_never_written() {
+        let st = app("missing");
+        st.store.upsert_account(account("seq1"));
+        three_missing_jobs(&st);
+        assert_eq!(missing_events(&st), 0, "还没跑 tick，不该凭空报警");
+
+        tick_with(&st, 10_000, &one_job());
+        assert_eq!(missing_events(&st), 1, "连着三条判得动却没带 expect 要落一条事件");
+
+        tick_with(&st, 20_000, &one_job());
+        assert_eq!(missing_events(&st), 1, "同一账号 × 同一工作流每天一条");
+
+        let ev = st.store.overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "expect.missing")
+            .cloned()
+            .unwrap();
+        assert_eq!(ev["account"], "seq1");
+        assert_eq!(ev["details"]["workflow"], "daily");
+        assert_eq!(ev["details"]["streak"], 3);
+        assert_eq!(ev["details"]["reads"], serde_json::json!(["observe_status"]));
+        assert_eq!(ev["details"]["lastTask"], "seq1-daily-3");
+
+        // 只告警：任务还是 done、账号还是 idle、这条工作流照发
+        assert_eq!(st.store.tasks().iter().filter(|t| t.state == "done").count(), 3);
+        assert_eq!(st.store.account("seq1").unwrap().state, "idle");
+        assert_eq!(st.store.account("seq1").unwrap().no_progress, 0);
+        assert!(st.store.stalled_workflows().is_empty());
+        let wf = vec![Job {
+            name: "daily",
+            every_secs: 60,
+            kind: TaskKind::Daily,
+            actions: vec![Action::ObserveStatus],
+            min_gap_secs: 0,
+            expect: None,
+        }];
+        assert_eq!(tick_with(&st, 30_000, &wf), 1, "缺预期只告警，不许停发");
+    }
+
+    /// `monitor` 那种「按设计就不带预期」的工作流不许报——它每十分钟一条，
+    /// 报一次就天天报，等于把这条告警做成噪音。
+    #[test]
+    fn monitor_never_reports_a_missing_expect() {
+        let st = app("missing-monitor");
+        st.store.upsert_account(account("seq1"));
+        for i in 0..4 {
+            let id = format!("seq1-monitor-{}", i + 1);
+            st.store.enqueue(
+                Task {
+                    id: id.clone(),
+                    request_key: id.clone(),
+                    account: "seq1".into(),
+                    kind: TaskKind::Observe,
+                    actions: vec![Action::ObserveStatus],
+                    expect: None,
+                    max_actions: 20,
+                },
+                100 + i,
+            );
+            st.store.finish_task(
+                &id,
+                cor3_common::TaskState::Done,
+                serde_json::json!({"credits": 1}),
+                vec![],
+                200 + i,
+            );
+        }
+        back_to_idle(&st);
+
+        tick_with(&st, 10_000, &one_job());
+        assert_eq!(missing_events(&st), 0, "monitor 自己就是读数那一步，按设计不带预期");
     }
 }
