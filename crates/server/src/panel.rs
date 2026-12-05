@@ -215,14 +215,23 @@ async function load(){
   // 采纳率：今天跑完的任务里有多少条真的带了 expect。
   // 上一轮留的待办就是「先量这件事」——量不出来，未达标告警响了也没人知道该不该信：
   // 0% 意味着告警永远不会触发，看着和「一切正常」一模一样。
+  //
+  // 主数用 judgeableRate：分母是「动作里有 observe_status」的已结束任务，也就是回执里
+  // 真有余额/名望可比的那些。全量分母（ended）里九成是 monitor / keep-alive，
+  // 它们结构上不可能带预期，拿它们当分母这条线永远亮着、亮得没意义。
+  // 全量那个仍然留在悬停里——它说明「有多少任务压根不产生可比读数」。
   const adop = ex.adoption || {};
-  const adopRate = (adop.rate === null || adop.rate === undefined) ? '—' : adop.rate + '%';
-  const adopTip = '今天跑完 ' + (adop.ended || 0) + ' 条任务，其中 ' + (adop.checked || 0) +
-    ' 条带 expect（' + adopRate + '）。\n太低说明总管没采纳提示词第 7 条，未达标告警就永远不会响。';
+  const pc = v => (v === null || v === undefined) ? '—' : v + '%';
+  const adopRate = pc(adop.judgeableRate);
+  const adopLow = adop.judgeableRate !== null && adop.judgeableRate !== undefined && adop.judgeableRate < 10;
+  const adopTip = '今天跑完 ' + (adop.ended || 0) + ' 条任务，其中 ' + (adop.judgeable || 0) +
+    ' 条动作里有 observe_status（判得动），' + (adop.checked || 0) + ' 条带了 expect。\n' +
+    '判得动的采纳率 ' + pc(adop.judgeableRate) + '，全量 ' + pc(adop.rate) + '。\n' +
+    '太低说明总管没采纳提示词第 7 条，未达标告警就永远不会响。';
   $('sum').innerHTML = [['账号',accs.length,'',''],['在线节点',online,'',''],['执行中',running,'',''],
     ['排队',queued,'',''],['卡住',blocked,blocked?'bad':'',''],
     ['未达标',unmetN,unmetN?'bad':'',unmetTip],
-    ['expect 采纳',adopRate,(adop.rate !== null && adop.rate !== undefined && adop.rate < 10)?'warn':'',adopTip],
+    ['expect 采纳',adopRate,adopLow?'warn':'',adopTip],
     ['今日合计',(today>0?'+':'')+today,'','']]
     .map(([k,v,c,t]) => '<div'+(t?' title="'+esc(t)+'"':'')+'>'+k+
       '<b'+(c?' class="'+c+'"':'')+'>'+v+'</b></div>').join('');
@@ -575,6 +584,8 @@ mod tests {
         for needle in [
             "expect 采纳",
             "ex.adoption",
+            "adop.judgeableRate",
+            "判得动",
             "data.expects && data.expects.flagged",
             "未达标告警",
             "没达到预期",

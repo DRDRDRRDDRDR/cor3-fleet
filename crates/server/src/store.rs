@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cor3_common::{
-    AccountMode, GuardPolicy, Task, TaskState,
+    AccountMode, Action, GuardPolicy, Task, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1829,6 +1829,10 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
     let mut unmet: Vec<Value> = vec![];
     // 今天已结束的任务总数：采纳率的分母。没带 expect 的也数——要看的正是「有多少没带」
     let mut ended = 0i64;
+    // 其中「本来就判得动」的那些：动作里有 `observe_status`，回执里才会有余额/名望可比较。
+    // monitor（只读数、没有前后可比）、keep-alive（成功标准是「没被踢」）这类结构上不可能带预期，
+    // 把它们算进分母，那个比例天生偏低、永远够不到 10%。
+    let mut judgeable = 0i64;
 
     for t in db.tasks.values() {
         if t.is_open() {
@@ -1837,6 +1841,9 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
         let at = t.ended_at();
         if at >= day_start {
             ended += 1;
+            if t.task.actions.iter().any(|a| matches!(a, Action::ObserveStatus)) {
+                judgeable += 1;
+            }
         }
         // 只有设了 expect 的任务才有这个字段。没设的不进分母，
         // 否则「达标率」会被一堆本来就没有预期的任务稀释掉。
@@ -1877,20 +1884,34 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
     //
     // 上一轮留了个待办：加「连续未达标」告警之前先量一下采纳率——如果模型根本不给 expect，
     // 那条告警就是一段永远不触发的死代码，看着和「一切正常」一模一样。
-    // 与其等人去数状态文件，不如把这两个数放进概览：`checked / ended` 就是采纳率。
-    // 分母是**今天已结束的全部任务**（含调度器派的那一堆，它们本来就不带 expect）——
-    // 这正是要看的：带 expect 的到底是少数还是全都没带。
-    let rate = if ended == 0 {
-        Value::Null
-    } else {
-        json!((today.checked * 100 + ended / 2) / ended)
+    // 与其等人去数状态文件，不如把这两个数放进概览。
+    //
+    // 这里给**两个**分母，因为「采纳率低」有两件完全不同的事：
+    // - `ended`：今天跑完的全部任务。这是最老实的口径，但里面九成是 monitor / keep-alive
+    //   这类结构上不可能带预期的任务（一个自己就是读数那一步，一个的成功标准是「没被踢」），
+    //   于是这个比例天生个位数，面板上「<10% 标黄」那条线永远亮着，亮得没意义。
+    // - `judgeable`：其中动作里有 `observe_status` 的那些——回执里才有余额/名望/进度可比，
+    //   它们才是「本来就判得动」的。`judgeableRate` 才是提示词该被问责的那个数。
+    // 两个都留着：只留后者会掩盖「一半任务压根不产生可比读数」这件事。
+    let rate = |num: i64, den: i64| -> Value {
+        if den == 0 {
+            Value::Null
+        } else {
+            json!((num * 100 + den / 2) / den)
+        }
     };
 
     let flagged: Vec<Value> = unmet_locked(db).iter().map(UnmetWorkflow::to_json).collect();
     json!({
         "today": today.to_json(),
         "total": total.to_json(),
-        "adoption": {"ended": ended, "checked": today.checked, "rate": rate},
+        "adoption": {
+            "ended": ended,
+            "checked": today.checked,
+            "rate": rate(today.checked, ended),
+            "judgeable": judgeable,
+            "judgeableRate": rate(today.checked, judgeable),
+        },
         "unmetCount": unmet_count,
         "unmet": unmet,
         "flaggedCount": flagged.len(),
@@ -2695,6 +2716,44 @@ mod tests {
         assert_eq!(ex["adoption"]["rate"], 33, "1/3 四舍五入成 33%");
         // 采纳率是分子分母，不是第二个「未达标」：这条任务确实未达标
         assert_eq!(ex["today"]["unmet"], 1);
+    }
+
+    /// 采纳率得有两个分母。全量那个被 monitor / keep-alive 稀释到永远个位数，
+    /// 「判得动」的那个（动作里有 `observe_status`，回执里才有余额可比）才是提示词该被问责的数。
+    #[test]
+    fn expect_adoption_also_counts_the_judgeable_denominator() {
+        let s = tmp_store("expect-adoption-judgeable");
+        s.upsert_account(account("seqJ", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let base = today_start(now) + 60;
+
+        // 判得动、也带了 expect：进两个分母，也进分子
+        expect_task(&s, "seqJ-auto-jobs-1", "seqJ", 9000, base);
+        // 判得动、但没带 expect：进 judgeable 分母，不进分子
+        s.enqueue(task("seqJ-auto-jobs-2", "seqJ"), base + 10);
+        s.finish_task(
+            "seqJ-auto-jobs-2",
+            TaskState::Done,
+            json!({"credits": 2}),
+            vec![],
+            base + 11,
+        );
+        // 结构上判不动（只等一等，回执里没有余额）：只进全量分母
+        for i in 0..2 {
+            let id = format!("seqJ-keep-alive-{}", i + 1);
+            let mut t = task(&id, "seqJ");
+            t.actions = vec![Action::Wait { ms: 1000 }];
+            s.enqueue(t, base + 20 + i);
+            s.finish_task(&id, TaskState::Done, json!({}), vec![], base + 21 + i);
+        }
+
+        let ex = s.overview()["expects"].clone();
+        let ad = &ex["adoption"];
+        assert_eq!(ad["ended"], 4, "四条都跑完了：{ex}");
+        assert_eq!(ad["judgeable"], 2, "两条动作里有 observe_status：{ex}");
+        assert_eq!(ad["checked"], 1);
+        assert_eq!(ad["rate"], 25, "1/4——被保活稀释后的那个数");
+        assert_eq!(ad["judgeableRate"], 50, "1/2——判得动的任务里一半带了 expect");
     }
 
     #[test]

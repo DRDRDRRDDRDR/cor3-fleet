@@ -49,12 +49,19 @@ async fn start(log_dir: Option<PathBuf>) -> Server {
 }
 
 fn unique() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    // 纳秒在 Windows 上不保证每次调用都变（同一 tick 内会拿到同一个数），
+    // 两个用例撞进同一个临时目录时，后写的 2 行会把前一个用例的 30 行整份盖掉，
+    // 表现为「tail 只回了 2 行」——和被测代码毫无关系的偶发失败。
+    // 加进程内计数器，同一进程里绝不重号。
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{n}")
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), n, seq)
 }
 
 /// 今天（服务器用的是本地日期，测试跟着来）。
