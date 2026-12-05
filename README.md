@@ -1287,6 +1287,14 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 网络不通时，提交留在本地，攒着下次一起推。每行写清本地提交号与原因。
 
+- `79e50ea`（缺预期告警 `expect.missing`）2026-12-05 13:45：开工先试推积压（上轮的教训是「读通就该先推」），
+  一次 `git push` 21 秒后 `Failed to connect ... after 21057 ms`；提交后又 3 次 `git push` 全是
+  **零输出被 timeout 杀掉**（rc=124，90/90/90 秒，输出文件 0 字节）；同一刻 `git ls-remote origin main`
+  秒回 `afe5a8c`——**读通写不通**，与前面几轮同一个病，**全程没有 401**（不是凭据问题）。
+  按规程未改 remote、未 force push、未动凭据文件，满 3 次即停。
+  本地与远端没有分叉（远端仍停在 `afe5a8c`），线性领先 65 条，
+  网络恢复后 `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
+
 - `c39ca8c`（采纳率分母算脚本）2026-12-05 12:35：3 次 `git push` 全是**零输出被 timeout 杀掉**
   （rc=124，90/90/90 秒，输出文件 0 字节）；开工前 `git ls-remote origin main` 还是秒回的
   `afe5a8c`（读通），第 3 次之后同一刻再读变成 `fatal: expected flush after ref listing`——
