@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use cor3_common::{Action, Task, TaskKind};
+use serde_json::{json, Value};
 
 use crate::AppState;
 
@@ -23,6 +24,17 @@ pub struct Job {
     pub actions: Vec<Action>,
     /// 这条工作流要等上一条跑完多久才允许再发，避免堆任务。
     pub min_gap_secs: i64,
+    /// 这条任务跑完应该看到什么。写法和总管那套一样（`{"anyOf":[…]}`），
+    /// 落库时由 `eval_expect` 拿前后读数比一遍，结果写进 `result.expectMet`。
+    ///
+    /// 只给「动作里真能读到数」的工作流写。调度器是收益主体（一天几百条任务），
+    /// 但它们以前清一色 `expect: None`，于是概览里的「expect 采纳」永远是 0——
+    /// 那个 0 看起来像「模型不听话」，实际是这些任务压根不是模型建的。
+    ///
+    /// 反过来，给读不到数的工作流硬塞一条预期，就是造一批永远 `met: null` 的假判定：
+    /// 既不会告警（判不出来不计数），又把采纳率抬上去，让人误以为这套判定在工作。
+    /// 判定能不能成立，取决于动作里有没有 `observe_status`，不取决于想不想看。
+    pub expect: Option<Value>,
 }
 
 /// 默认计划。改这里就能调节奏，不用改代码别处。
@@ -41,10 +53,19 @@ pub fn default_jobs() -> Vec<Job> {
                     kind: "valuable_seller".into(),
                 },
                 Action::Wait { ms: 30000 },
+                // 卖完读一次余额：这是这条工作流唯一能判的产出。
+                // 以前它跑完的回执里连 `credits` 都没有，想判也无从判起。
+                Action::ObserveStatus,
             ],
             min_gap_secs: 7200,
+            expect: Some(json!({"anyOf": [{"metric": "credits", "op": ">", "than": "before"}]})),
         },
         // 每 2 小时收一次远征和佣兵。
+        //
+        // 不带 expect：这条动作只有一个扩展触发加等待，回执里**没有 `credits`**
+        // （生产快照里 21 条全是如此）。写一条 `credits > before` 只会得到
+        // 21 条 `met: null`——判不出来也不告警，正是「看着在工作、其实永远不响」那种。
+        // 远征到底给不给余额，得先在真号上看一次回执，再决定加不加。
         Job {
             name: "collect-all",
             every_secs: 7200,
@@ -56,8 +77,13 @@ pub fn default_jobs() -> Vec<Job> {
                 Action::Wait { ms: 6000 },
             ],
             min_gap_secs: 1800,
+            expect: None,
         },
         // 每 2 小时刷新四个市场的数据，供扩展选任务用。
+        //
+        // 不带 expect：刷新市场本身不产出余额，拿 `credits > before` 判它等于
+        // 给一条本来就不赚钱的工作流判死刑。它的产出是「扩展接下来能不能挑到单」，
+        // 那个数现在读不到（只看得到余额、名望、`[n/m]`）。
         Job {
             name: "refresh-markets",
             every_secs: 7200,
@@ -69,6 +95,7 @@ pub fn default_jobs() -> Vec<Job> {
                 Action::Wait { ms: 20000 },
             ],
             min_gap_secs: 3600,
+            expect: None,
         },
         // 每 30 分钟让扩展跑一轮：读市场、接单、解任务。收益主体。
         Job {
@@ -83,8 +110,15 @@ pub fn default_jobs() -> Vec<Job> {
                 Action::ObserveStatus,
             ],
             min_gap_secs: 900,
+            // 收益主体，余额该涨。这条动作里本来就有 `observe_status`，
+            // 生产快照 81/81 条回执都带 `credits`——是这台机器上唯一「判得动」的高频工作流。
+            expect: Some(json!({"anyOf": [{"metric": "credits", "op": ">", "than": "before"}]})),
         },
         // 每 15 分钟保活，防挂机被踢下线。
+        //
+        // 不带 expect：保活的成功标准是「没被踢」，不是余额涨。
+        // 它连 `observe_status` 都没有（161 条回执零 `credits`），写预期只能写出一条
+        // 永远判不出来的东西；而「被踢下线」本来就表现为任务 `unknown`，空转告警会管。
         Job {
             name: "keep-alive",
             every_secs: 900,
@@ -93,8 +127,12 @@ pub fn default_jobs() -> Vec<Job> {
                 kind: "keep_alive".into(),
             }],
             min_gap_secs: 300,
+            expect: None,
         },
         // 每 10 分钟读一次余额与名望，留一张截图。纯只读。
+        //
+        // 不带 expect：它自己就是读数的那一步，判「余额有没有涨」等于拿这次读数和
+        // 上次读数比，只能得出「这十分钟没人动账」——那不是预期，是同义反复。
         Job {
             name: "monitor",
             every_secs: 600,
@@ -106,6 +144,7 @@ pub fn default_jobs() -> Vec<Job> {
                 },
             ],
             min_gap_secs: 240,
+            expect: None,
         },
     ]
 }
@@ -221,7 +260,7 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
                 account: alias.clone(),
                 kind: job.kind.clone(),
                 actions: job.actions.clone(),
-                expect: None,
+                expect: job.expect.clone(),
                 max_actions: 20,
             };
             st.store.enqueue(task, now);
@@ -268,7 +307,7 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
 mod tests {
     use super::*;
     use crate::llm::LlmClient;
-    use crate::store::{AccountRow, Store};
+    use crate::store::{AccountRow, StatusReading, Store};
 
     fn app(name: &str) -> Arc<AppState> {
         let p = std::env::temp_dir().join(format!("cor3-sched-{name}.json"));
@@ -308,6 +347,7 @@ mod tests {
             kind: TaskKind::Observe,
             actions: vec![Action::ObserveStatus],
             min_gap_secs: 0,
+            expect: None,
         }]
     }
 
@@ -329,6 +369,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 预期只能写在「读得到数」的工作流上。
+    ///
+    /// 这条守卫是给未来的自己留的：想加一条 `credits > before` 太容易了，
+    /// 而少写一个 `observe_status` 的后果是那批任务永远 `met: null`——
+    /// 既不告警也不进未达标，采纳率还照涨，面板上看起来「这套判定在工作」。
+    /// 生产快照（533 条任务）就是这么骗人的：采纳 0/533，因为它们压根没有 expect。
+    #[test]
+    fn expect_only_where_status_is_read() {
+        let mut with_expect = 0;
+        for j in default_jobs() {
+            if j.expect.is_none() {
+                continue;
+            }
+            with_expect += 1;
+            assert!(
+                j.actions.iter().any(|a| matches!(a, Action::ObserveStatus)),
+                "{} 带了 expect 却读不到信用点，判定永远是 null",
+                j.name
+            );
+        }
+        assert!(
+            with_expect > 0,
+            "一条预期都没有，概览里的「expect 采纳」就会永远停在 0"
+        );
+    }
+
+    /// 调度器写的预期要能被总管那套规则原样收下。
+    ///
+    /// 两边是同一份判定（`eval_expect`），但入口不同：总管那条走 `sanitize_expect` 过一遍，
+    /// 调度器这条直接进库。要是写了个 `sanitize_expect` 会丢掉的东西（比如 `than:"previous"`），
+    /// 它会一直躺在库里判不出来——而手工下发同一条任务时又会被静默丢掉，
+    /// 同一个想法两种表现，查起来最费时间。
+    #[test]
+    fn scheduled_expect_matches_the_planner_rules() {
+        for j in default_jobs() {
+            let Some(e) = j.expect.as_ref() else { continue };
+            assert_eq!(
+                crate::planner::sanitize_expect(e).as_ref(),
+                Some(e),
+                "{} 的预期过不了总管那套校验，说明两份规则已经分叉",
+                j.name
+            );
+        }
+    }
+
+    /// 从 tick 建出来的任务要真的带上预期，并且回执落库时判得出来。
+    #[test]
+    fn scheduled_task_carries_expect_and_gets_judged() {
+        let st = app("sched-expect");
+        let mut a = account("seq1");
+        // 必须有前值：`than: "before"` 没有可比的前值时只会判成 null
+        a.last_status = Some(StatusReading {
+            credits: 5000,
+            renown: 3.0,
+            raw: String::new(),
+            at: 100,
+        });
+        st.store.upsert_account(a);
+
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(tick_with(&st, now, &default_jobs()), 1, "一个号同时只留一条任务");
+        let t = st.store.tasks().remove(0);
+        assert_eq!(t.task.id, format!("seq1-valuable-seller-{}", now / 21600));
+        assert!(t.task.expect.is_some(), "调度器建的任务也要带预期");
+
+        st.store.finish_task(
+            &t.task.id.clone(),
+            cor3_common::TaskState::Done,
+            json!({"credits": 5300}),
+            vec![],
+            now + 5,
+        );
+        let got = st.store.tasks().remove(0);
+        assert_eq!(got.result["expectMet"]["met"], json!(true), "卖完余额涨了：{}", got.result);
+        assert_eq!(got.state, "done", "判定只记录，不改任务状态");
+
+        let ex = st.store.overview()["expects"].clone();
+        assert_eq!(ex["adoption"]["checked"], 1, "带预期的任务要算进采纳：{ex}");
+        assert_eq!(ex["today"]["met"], 1, "达标也要计数：{ex}");
+    }
+
+    /// 卖完余额没涨要判成未达标（而不是「判不出来」）。
+    #[test]
+    fn scheduled_sell_that_earns_nothing_is_unmet() {
+        let st = app("sched-unmet");
+        let mut a = account("seq1");
+        a.last_status = Some(StatusReading {
+            credits: 5000,
+            renown: 3.0,
+            raw: String::new(),
+            at: 100,
+        });
+        st.store.upsert_account(a);
+
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(tick_with(&st, now, &default_jobs()), 1);
+        let id = st.store.tasks().remove(0).task.id;
+        st.store.finish_task(
+            &id,
+            cor3_common::TaskState::Done,
+            json!({"credits": 5000}),
+            vec![],
+            now + 5,
+        );
+        let got = st.store.tasks().remove(0);
+        assert_eq!(got.result["expectMet"]["met"], json!(false));
+        assert_eq!(got.result["expectMet"]["details"][0]["metric"], json!("credits"));
+        // 只记录：账号照旧 idle，工作流照常发
+        assert_eq!(st.store.account("seq1").unwrap().state, "idle");
+        assert!(st.store.stalled_workflows().is_empty());
     }
 
     #[test]
@@ -429,6 +581,7 @@ mod tests {
                 kind: TaskKind::Observe,
                 actions: vec![Action::ObserveStatus],
                 min_gap_secs: 0,
+                expect: None,
             },
             Job {
                 name: "keep-alive",
@@ -438,6 +591,7 @@ mod tests {
                     kind: "keep_alive".into(),
                 }],
                 min_gap_secs: 0,
+                expect: None,
             },
         ];
 
@@ -650,6 +804,7 @@ mod tests {
             kind: TaskKind::Market,
             actions: vec![Action::ObserveStatus],
             min_gap_secs: 0,
+            expect: None,
         }];
         assert_eq!(tick_with(&st, 30_000, &wf), 1, "未达标只告警，不许停发");
     }

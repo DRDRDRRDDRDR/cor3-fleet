@@ -258,7 +258,7 @@ fn unverified_playbook(actions: &[Action], allowed: &[String]) -> Option<String>
 /// 现在换成 `progress`（`[n/m]` 的分子），它真能从面板读到。
 ///
 /// `than` 只认 `"before"` 或数字，`op` 只认五个比较符，`eq` 只认数字。
-fn sanitize_expect(raw: &Value) -> Option<Value> {
+pub(crate) fn sanitize_expect(raw: &Value) -> Option<Value> {
     let clauses = raw
         .get("anyOf")
         .and_then(Value::as_array)
