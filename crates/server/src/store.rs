@@ -1535,19 +1535,34 @@ impl Store {
                     "exhausted": db.planner_calls >= db.planner_daily_limit.max(1),
                 },
             });
+            // 四种告警各算一遍，然后同一份数据出两个形状：
+            // 分组原样的四组数组（兼容老调用方）+ 合成好的 `alerts`（面板只看这个）。
+            // 分成两次算会把「同一份数据」这句话变成谎话——两处只要有一处口径漂了，
+            // 「四组合起来正好等于 alerts」就不再成立，而那正是这轮要钉住的东西。
+            let stalled = stalled_locked(db, STALL_STREAK);
+            let skipping = skipping_locked(db);
+            let unmet = unmet_locked(db);
+            let missing = missing_locked(db, reads_status, no_expect_by_design);
+            let alerts = alerts_from(&stalled, &skipping, &unmet, &missing);
             json!({
                 "paused": db.paused,
                 "policyVersion": db.policy.version,
                 "nodes": nodes,
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
-                "playbooks": playbook_rollup(db, now),
-                "expects": expect_rollup(db, now, reads_status, no_expect_by_design),
+                "playbooks": playbook_rollup(db, now, &skipping),
+                "expects": expect_rollup(
+                    db,
+                    now,
+                    reads_status,
+                    &unmet,
+                    &missing,
+                ),
                 "planner": planner,
-                "stalled": stalled_locked(db, STALL_STREAK)
-                    .iter()
-                    .map(Stalled::to_json)
-                    .collect::<Vec<_>>(),
+                "stalled": stalled.iter().map(Stalled::to_json).collect::<Vec<_>>(),
+                // 待处理清单：服务器排好序、合好并，面板只负责写成中文。
+                "alertsCount": alerts.len(),
+                "alerts": alerts,
                 "tasks": tasks,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
@@ -1777,7 +1792,10 @@ impl BookAcc {
 ///
 /// 数据源就是已结束任务的结果（`result.playbooks`），不另存新状态：
 /// 这样历史任务立刻就能统计进来，也不用担心新字段和旧状态文件对不上。
-fn playbook_rollup(db: &Db, now: i64) -> Value {
+///
+/// `skipping` 由调用方算好传进来：概览要拿同一份「连着几轮在跳」同时喂告警清单，
+/// 各算一遍会得到两个相等的数组，但没人能保证以后也相等。
+fn playbook_rollup(db: &Db, now: i64, skipping: &[SkippingBook]) -> Value {
     let day_start = today_start(now);
     let mut per: HashMap<String, BookAcc> = HashMap::new();
     let mut today_skipped: i64 = 0;
@@ -1863,7 +1881,7 @@ fn playbook_rollup(db: &Db, now: i64) -> Value {
     let books: Vec<Value> = rows.iter().map(|(name, acc)| acc.to_json(name)).collect();
     // 「连着几轮都在跳」与上面的累计是两回事：累计高可能只是跑得多，
     // 连续三轮才说明总管一直没把参数给对。这里一并给出去，面板直接点名。
-    let flagged: Vec<Value> = skipping_locked(db).iter().map(SkippingBook::to_json).collect();
+    let flagged: Vec<Value> = skipping.iter().map(SkippingBook::to_json).collect();
     json!({
         "todaySkipped": today_skipped,
         "totalSkipped": total_skipped,
@@ -1935,7 +1953,8 @@ fn expect_rollup(
     db: &Db,
     now: i64,
     reads_status: &std::collections::BTreeSet<String>,
-    no_expect_by_design: &std::collections::BTreeSet<String>,
+    unmet_rows: &[UnmetWorkflow],
+    missing_rows: &[MissingExpect],
 ) -> Value {
     let day_start = today_start(now);
     let mut today = ExpectTally::default();
@@ -2015,11 +2034,8 @@ fn expect_rollup(
         }
     };
 
-    let flagged: Vec<Value> = unmet_locked(db).iter().map(UnmetWorkflow::to_json).collect();
-    let missing: Vec<Value> = missing_locked(db, reads_status, no_expect_by_design)
-        .iter()
-        .map(MissingExpect::to_json)
-        .collect();
+    let flagged: Vec<Value> = unmet_rows.iter().map(UnmetWorkflow::to_json).collect();
+    let missing: Vec<Value> = missing_rows.iter().map(MissingExpect::to_json).collect();
     json!({
         "today": today.to_json(),
         "total": total.to_json(),
@@ -2530,6 +2546,135 @@ fn skipping_locked(db: &Db) -> Vec<SkippingBook> {
             .then_with(|| a.name.cmp(&b.name))
     });
     out
+}
+
+/// 告警的种类，也决定同一条 `since` 上谁排前面（同刻按这个顺序，别让顺序随哈希漂）。
+fn alert_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "stalled" => 0,
+        "skipping" => 1,
+        "unmet" => 2,
+        "missing" => 3,
+        _ => 9,
+    }
+}
+
+/// 四种告警合成一张清单：**按「拖了多久」升序**，最久的排最前。
+///
+/// 为什么要在服务器做：面板原来自己 merge 四个数组、自己排序，于是「现在有几条待处理」
+/// 只有面板知道。换个地方数（一个脚本、一条通知、手机上看一眼）就得把这套规则再写一遍，
+/// 而两份规则迟早会排得不一样——那时候「面板说有 3 条」和「接口说有 4 条」都算真话。
+///
+/// 只出结构、不出中文：`kind` 是枚举名，句子留在面板。以后加个通知渠道不用再翻译一遍。
+/// `entries` 是这条告警底下的原始几行（空转按工作流合并时会有多行，其余各一行），
+/// 面板要写「seq1 3 次、seq2 2 次」时不用回头去 `data.stalled` 里捞——那样又把规则拆成两份了。
+fn alerts_from(
+    stalled: &[Stalled],
+    skipping: &[SkippingBook],
+    unmet: &[UnmetWorkflow],
+    missing: &[MissingExpect],
+) -> Vec<Value> {
+    let mut alerts: Vec<Value> = vec![];
+
+    // 空转按**工作流**合并：同一份脚本在六个号上一起卡住，是同一件事，
+    // 拆成六条只会把带子撑满、把真正不同的那几个问题挤到看不见。
+    // 这是原来面板里的规则，搬到这儿来——合并规则只留一份。
+    let mut by_wf: std::collections::BTreeMap<&str, Vec<&Stalled>> = Default::default();
+    for s in stalled {
+        by_wf.entry(s.workflow.as_str()).or_default().push(s);
+    }
+    for (workflow, rows) in by_wf {
+        let mut accounts: Vec<String> = rows.iter().map(|r| r.account.clone()).collect();
+        accounts.sort();
+        alerts.push(json!({
+            "kind": "stalled",
+            "account": Value::Null,
+            "accounts": accounts,
+            "workflow": workflow,
+            "script": Value::Null,
+            // 「连着几次」取最严重的那条号；`since` 取最早的那条——
+            // 带子要回答的是「这件事拖了多久」，不是「最勤快的那个号拖了多久」。
+            "streak": rows.iter().map(|r| r.streak).max().unwrap_or(0),
+            "since": rows.iter().map(|r| r.since).min().unwrap_or(0),
+            "lastAt": rows.iter().map(|r| r.last_at).max().unwrap_or(0),
+            "entries": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        }));
+    }
+
+    // 跳过连的是**脚本**，不挂账号：同一份脚本在不同号上跳，根子是同一个参数没给对。
+    for b in skipping {
+        alerts.push(json!({
+            "kind": "skipping",
+            "account": Value::Null,
+            "accounts": b.accounts,
+            "workflow": Value::Null,
+            "script": b.name,
+            "streak": b.streak,
+            "since": b.since,
+            "lastAt": b.last_at,
+            "entries": [b.to_json()],
+        }));
+    }
+
+    for u in unmet {
+        alerts.push(json!({
+            "kind": "unmet",
+            "account": u.account,
+            "accounts": [u.account],
+            "workflow": u.workflow,
+            "script": Value::Null,
+            "streak": u.streak,
+            "since": u.since,
+            "lastAt": u.last_at,
+            "entries": [u.to_json()],
+        }));
+    }
+
+    for m in missing {
+        alerts.push(json!({
+            "kind": "missing",
+            "account": m.account,
+            "accounts": [m.account],
+            "workflow": m.workflow,
+            "script": Value::Null,
+            "streak": m.streak,
+            "since": m.since,
+            "lastAt": m.last_at,
+            "entries": [m.to_json()],
+        }));
+    }
+
+    // 排序：`since` 升序（拖得久的前面），同刻按种类、再按名字，
+    // 保证同一份状态每次读出来顺序都一样（否则面板每 10 秒重排一次，看着在跳）。
+    // `since == 0`（老数据没记起点）沉到最后，不冒充「刚发生」——和面板原来的
+    // `Number.MAX_SAFE_INTEGER` 一个意思，只是现在只在服务器说一次。
+    let sort_since = |v: &Value| match v["since"].as_i64().unwrap_or(0) {
+        0 => i64::MAX,
+        s => s,
+    };
+    alerts.sort_by(|a, b| {
+        sort_since(a)
+            .cmp(&sort_since(b))
+            .then_with(|| {
+                alert_kind_rank(a["kind"].as_str().unwrap_or(""))
+                    .cmp(&alert_kind_rank(b["kind"].as_str().unwrap_or("")))
+            })
+            .then_with(|| {
+                let label = |v: &Value| {
+                    v["workflow"]
+                        .as_str()
+                        .or_else(|| v["script"].as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                label(a).cmp(&label(b))
+            })
+            .then_with(|| {
+                let acc = |v: &Value| v["account"].as_str().unwrap_or("").to_string();
+                acc(a).cmp(&acc(b))
+            })
+    });
+    alerts
 }
 
 /// 判定任务里的 expect 是否达成。只做比较，不改变状态。
@@ -4050,6 +4195,145 @@ mod tests {
             .find(|x| x["workflow"] == "daily")
             .expect("缺预期要报 daily");
         check("缺预期", missing, 4_101);
+    }
+
+    /// 服务器把四种告警合成一张 `alerts` 清单，面板不再自己拼。
+    ///
+    /// 这一条钉三件事：①**四组加总正好等于它**——空转（按工作流去重后的条数）+ 跳过 +
+    /// 未达标 + 缺预期，一条不多一条不少；②按 `since` 升序，拖得久的排前面；
+    /// ③每条底下的 `entries` 就是原来那几行原样，面板写「哪个号几次」时不用回头再捞一遍。
+    /// 少任何一条，面板上的「待处理 N 条」就和接口对不上了，而两边都觉得自己是对的。
+    #[test]
+    fn alerts_are_exactly_the_four_groups_sorted_by_since() {
+        let s = tmp_store("alerts-merge");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        for i in 1..=3 {
+            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+        }
+        for i in 1..=3 {
+            settle_books(
+                &s,
+                &format!("seq1-auto-jobs-{i}"),
+                "seq1",
+                2_000 + i * 100,
+                &[("market-refresh", 2, 1)],
+            );
+        }
+        for i in 1..=3 {
+            expect_task(&s, &format!("seq1-refresh-markets-{i}"), "seq1", 9_000, 3_000 + i * 100);
+        }
+        for i in 1..=3 {
+            let id = format!("seq1-daily-{i}");
+            s.enqueue(task(&id, "seq1"), 4_000 + i * 100);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 4_001 + i * 100);
+        }
+
+        let ov = s.overview();
+        let alerts = ov["alerts"].as_array().unwrap();
+        assert_eq!(
+            ov["alertsCount"].as_i64().unwrap(),
+            alerts.len() as i64,
+            "计数和清单必须是同一个数，不能一个算分组前的、一个算分组后的"
+        );
+
+        // ① 四组加总：空转先按工作流去重（那是合并规则），其余三组一条对一条
+        let stalled_wfs: std::collections::BTreeSet<&str> = ov["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["workflow"].as_str().unwrap())
+            .collect();
+        let want = stalled_wfs.len()
+            + ov["playbooks"]["flagged"].as_array().unwrap().len()
+            + ov["expects"]["flagged"].as_array().unwrap().len()
+            + ov["expects"]["missing"].as_array().unwrap().len();
+        assert_eq!(alerts.len(), want, "四组合起来不等于 alerts：{alerts:?}");
+
+        // 四类都得在，种类名是给外面数数用的，不能写中文句子
+        for kind in ["stalled", "skipping", "unmet", "missing"] {
+            assert!(
+                alerts.iter().any(|a| a["kind"] == kind),
+                "少了 {kind} 这一类：{alerts:?}"
+            );
+        }
+        for a in alerts {
+            let kind = a["kind"].as_str().unwrap();
+            assert!(
+                ["stalled", "skipping", "unmet", "missing"].contains(&kind),
+                "生造的种类 {kind}"
+            );
+            assert!(
+                !a["entries"].as_array().map(Vec::is_empty).unwrap_or(true),
+                "告警底下没有原始行：{a}"
+            );
+            assert!(
+                a["since"].as_i64().unwrap_or(0) > 0,
+                "没有起点就排不了先后：{a}"
+            );
+        }
+
+        // ② 升序：拖得最久的在最前
+        let times: Vec<i64> = alerts.iter().map(|a| a["since"].as_i64().unwrap()).collect();
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]),
+            "没按 since 升序：{times:?}"
+        );
+
+        // ③ 空转那条：一个号一行 entries，streak 取最严重、since 取最早
+        let mon = alerts
+            .iter()
+            .find(|a| a["kind"] == "stalled" && a["workflow"] == "monitor")
+            .expect("空转要报 monitor");
+        assert_eq!(mon["accounts"], json!(["seq1"]));
+        assert_eq!(mon["streak"], 3);
+        assert_eq!(mon["entries"][0]["account"], "seq1");
+        assert_eq!(mon["entries"][0]["streak"], 3);
+        assert_eq!(mon["since"], 1_101);
+
+        // 跳过连的是脚本、不挂账号：`account` 是 null 而不是空串
+        // （空串会被面板写成「空号在跳」，null 才说得清「这是脚本级的」）
+        let skip = alerts
+            .iter()
+            .find(|a| a["kind"] == "skipping")
+            .expect("跳过要报 market-refresh");
+        assert_eq!(skip["script"], "market-refresh");
+        assert_eq!(skip["account"], Value::Null);
+        assert_eq!(skip["accounts"], json!(["seq1"]));
+    }
+
+    /// 同一份脚本在两个号上一起卡住，是同一件事——一条告警，不是两条。
+    ///
+    /// 六个号同时卡住时，六条一模一样的带子会把真正不同的问题挤出视野。
+    /// 合并时 `streak` 取最严重的那个号，`since` 取最早的那个号：
+    /// 带子要回答「这件事拖了多久」，不是「最勤快的那个号拖了多久」。
+    #[test]
+    fn a_stalled_workflow_is_one_alert_for_all_its_accounts() {
+        let s = tmp_store("alerts-stall-merge");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.upsert_account(account("seq2", "node-a", "automation"));
+        // seq2 先卡住（拖得更久），seq1 连着四条。
+        // 注意 `i` 从 0 起：写成 `1..=3` 再 `900 + i*50` 是 950/1000/1050，
+        // 起点就成了 951，跟注释里的「900 开始」差一截（这个坑上几轮踩过两次）。
+        for i in 0..3 {
+            settle(&s, &format!("seq2-monitor-{}", i + 1), "seq2", TaskState::Failed, 900 + i * 50);
+        }
+        for i in 1..=4 {
+            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+        }
+
+        let ov = s.overview();
+        let mon: Vec<&Value> = ov["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "stalled" && a["workflow"] == "monitor")
+            .collect();
+        assert_eq!(mon.len(), 1, "同一条工作流只该有一条告警：{mon:?}");
+        assert_eq!(mon[0]["accounts"], json!(["seq1", "seq2"]));
+        assert_eq!(mon[0]["streak"], 4, "连着几次取最严重的那个号");
+        assert_eq!(mon[0]["since"], 901, "起点取最早的那个号");
+        assert_eq!(mon[0]["lastAt"], 1_401);
     }
 
     // ---- 总管健康度 ----

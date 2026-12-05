@@ -161,56 +161,42 @@ async function load(){
     }
   }
 
-  // 告警带子：空转 / 脚本跳过 / 未达标 / 缺预期四种合成一条，
-  // **按「拖了多久」排序**——每条都带 since（这一串连续是什么时候开始的），最久的排最前。
-  // 只按 streak 排的话，「连着 3 次、一分钟前」和「连着 3 次、一整天前」在面板上一模一样，
-  // 四条同时亮就是一堵墙、没有先后。streak 说明「连着几次」，说明不了「拖了多久」。
-  const alerts = [];
-  const addAlert = (since, html) => alerts.push({ since: since || 0, html: html });
-
-  const stalled = data.stalled || [];
-  if(stalled.length){
-    const byWf = {};
-    stalled.forEach(s => { (byWf[s.workflow] = byWf[s.workflow] || []).push(s); });
-    Object.keys(byWf).sort().forEach(wf => {
-      const rows = byWf[wf];
-      const most = Math.max.apply(null, rows.map(r => r.streak || 0));
-      const oldest = Math.min.apply(null, rows.map(r => r.since || r.lastAt || 0));
-      addAlert(oldest, '<b>空转</b> ' + esc(wf) + '（' +
-        rows.map(r => esc(r.account) + ' ' + (r.streak||0) + ' 次').join('、') +
-        '）连续 ' + most + ' 次没成，已暂停下发，' + dragFor(oldest));
-    });
-  }
-  const flagged = (data.playbooks && data.playbooks.flagged) || [];
-  flagged.forEach(b => {
-    const why = b.noSteps ? '一步没跑' : ((b.skippedSteps||0) + ' 步全跳过');
-    addAlert(b.since || b.lastAt, '<b>跳过</b> ' + esc(b.name) + '（' +
-      esc((b.accounts||[]).join('、')) + ' 连续 ' + (b.streak||0) + ' 次在跳：' + why + '，' +
-      dragFor(b.since || b.lastAt) + '），多半是总管没把 ${参数} 填进 args');
-  });
-  // 未达标：任务成功、脚本真跑了，只是没达到任务自己声明的那条线。
-  // 它比跳过更安静——跳过至少会少记几步，未达标在结果里跟正常跑完一模一样。
-  const unmetFlag = (data.expects && data.expects.flagged) || [];
-  unmetFlag.forEach(f => {
-    const m = (f.metrics || []).length ? '（' + esc(f.metrics.join('、')) + '）' : '';
-    addAlert(f.since || f.lastAt, '<b>未达标</b> ' + esc(f.account) + ' 的 ' + esc(f.workflow) +
-      ' 连续 ' + (f.streak||0) + ' 条没达到预期' + m + '，' + dragFor(f.since || f.lastAt) +
-      '；任务没失败也没停发');
-  });
-  // 缺预期：比未达标更靠前的一步——任务连 `expect` 都没带。
-  // 未达标告警的前提是任务声明了预期；模型不写的话那条告警永远不响，
-  // 「未达标 0」看着跟「一切正常」一样。所以这条要说清「判得动却没声明」。
-  const missFlag = (data.expects && data.expects.missing) || [];
-  missFlag.forEach(f => {
-    const r = (f.reads || []).length ? '（' + esc(f.reads.join('、')) + ' 读得到数）' : '';
-    addAlert(f.since || f.lastAt, '<b>缺预期</b> ' + esc(f.account) + ' 的 ' + esc(f.workflow) +
-      ' 连续 ' + (f.streak||0) + ' 条没带 expect' + r + '，' + dragFor(f.since || f.lastAt) +
-      '；判定因此空转，看提示词第 7 条');
-  });
+  // 告警带子：四种（空转 / 脚本跳过 / 未达标 / 缺预期）已经在服务器合成一张 `alerts` 清单，
+  // 并且**按「拖了多久」排好序**（每条带 since，这一串连续是什么时候开始的，最久的排最前）。
+  // 面板不再自己 merge、不再自己 sort：合并与排序的规则只有服务器那一份，
+  // 否则「现在有几条待处理」会随着谁在哪儿数而变，两边迟早对不上。
+  // 这里只负责把结构写成中文——`kind` 是枚举名，句子是人话。
+  const alerts = data.alerts || [];
+  const alertHtml = a => {
+    const when = dragFor(a.since || a.lastAt);
+    const e0 = (a.entries || [])[0] || {};
+    if (a.kind === 'stalled') {
+      // 空转按工作流合并过：一条里可能有好几个号，各自的连续次数都写出来
+      return '<b>空转</b> ' + esc(a.workflow) + '（' +
+        (a.entries||[]).map(e => esc(e.account) + ' ' + (e.streak||0) + ' 次').join('、') +
+        '）连续 ' + (a.streak||0) + ' 次没成，已暂停下发，' + when;
+    }
+    if (a.kind === 'skipping') {
+      const why = e0.noSteps ? '一步没跑' : ((e0.skippedSteps||0) + ' 步全跳过');
+      return '<b>跳过</b> ' + esc(a.script) + '（' + esc((a.accounts||[]).join('、')) +
+        ' 连续 ' + (a.streak||0) + ' 次在跳：' + why + '，' + when + '），多半是总管没把 ${参数} 填进 args';
+    }
+    if (a.kind === 'unmet') {
+      const m = (e0.metrics || []).length ? '（' + esc(e0.metrics.join('、')) + '）' : '';
+      return '<b>未达标</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
+        ' 条没达到预期' + m + '，' + when + '；任务没失败也没停发';
+    }
+    if (a.kind === 'missing') {
+      const r = (e0.reads || []).length ? '（' + esc(e0.reads.join('、')) + ' 读得到数）' : '';
+      return '<b>缺预期</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
+        ' 条没带 expect' + r + '，' + when + '；判定因此空转，看提示词第 7 条';
+    }
+    // 不认识的种类照样列出来：宁可显示一个生名字，也别让「说是 4 条、只看见 3 条」
+    return '<b>' + esc(a.kind) + '</b> ' + esc(a.workflow || a.script || a.account || '') + '，' + when;
+  };
   if(alerts.length){
-    alerts.sort((a,b) => (a.since || Number.MAX_SAFE_INTEGER) - (b.since || Number.MAX_SAFE_INTEGER));
-    $('notice').innerHTML = '<b>待处理 ' + alerts.length + ' 条</b>（按拖了多久排，最久的在前）：' +
-      alerts.map(a => a.html).join(' &nbsp;|&nbsp; ');
+    $('notice').innerHTML = '<b>待处理 ' + (data.alertsCount || alerts.length) + ' 条</b>' +
+      '（按拖了多久排，最久的在前）：' + alerts.map(alertHtml).join(' &nbsp;|&nbsp; ');
     $('notice').style.display = 'block';
   } else {
     $('notice').style.display = 'none';
@@ -286,7 +272,10 @@ async function load(){
   const wfCell = (v, cls) => '<td'+(cls?' class="'+cls+'"':'')+'>'+(v===null||v===undefined?'—':v)+'</td>';
   const wfRows = wfs.map(w => {
     const accs = w.accounts || [];
-    const stopped = stalled.some(s => s.workflow === w.workflow);
+    // 「已停发」和上面横幅里的「空转」必须是同一件事：都从 `alerts` 里读，
+    // 不各自去原始那一组数组里再判断一遍（那样有一处口径漂了，面板就会自相矛盾——
+    // 横幅说这条工作流卡住了，表里却没有「已停发」）。
+    const stopped = alerts.some(a => a.kind === 'stalled' && a.workflow === w.workflow);
     let html = '<tr class="wf"><td><b>'+esc(w.workflow)+'</b>'+
       (stopped?' <span class="warn">已停发</span>':'')+(w.spinning?' <span class="bad">空转</span>':'')+'</td>'+
       '<td style="color:#8b949e">'+accs.length+' 个号</td>'+
@@ -312,6 +301,9 @@ async function load(){
   // 所以单独一张表，跳过比例高的排前面。
   const pb = data.playbooks || {};
   const books = pb.books || [];
+  // 「连着跳」的名单也从 `alerts` 里取，不回头读 `pb.flagged`：
+  // 横幅和表上这条红标必须是同一批脚本，否则会出现「横幅说有 1 个连着跳、表里一个红标都没有」。
+  const flagged = alerts.filter(a => a.kind === 'skipping');
   $('booksum').textContent = books.length
     ? ('共跳过 ' + (pb.totalSkipped||0) + ' 步（今天 ' + (pb.todaySkipped||0) + ' 步，' +
        (pb.skipping||0) + ' 个脚本在跳' +
@@ -332,7 +324,7 @@ async function load(){
         else a = '<span style="color:#8b949e" title="'+esc(txt)+'">args '+esc(short)+'</span>';
         return '<span class="mono">'+esc(r.taskId)+'</span> '+(r.skipped||0)+' 步 · '+ago(r.at)+'<br>'+a;
       }).join('<br>');
-      const hot = flagged.find(f => f.name === b.name);
+      const hot = flagged.find(f => f.script === b.name);
       let flag = b.noSteps ? ' <span class="bad">一步没跑</span>'
         : (b.skipping ? ' <span class="warn">在跳</span>' : '');
       if(hot) flag += ' <span class="bad">连续 ' + (hot.streak||0) + ' 次在跳</span>';
@@ -468,7 +460,7 @@ mod tests {
     /// 空转告警是给人看的，模板里那几块不能被人手滑删掉。
     #[test]
     fn page_shows_stall_notice() {
-        for needle in ["id=\"notice\"", "data.stalled", "<b>空转</b>", "已暂停下发"] {
+        for needle in ["id=\"notice\"", "data.alerts", "kind === 'stalled'", "<b>空转</b>", "已暂停下发"] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
     }
@@ -477,7 +469,7 @@ mod tests {
     #[test]
     fn page_shows_playbook_skip_notice() {
         for needle in [
-            "playbooks.flagged",
+            "kind === 'skipping'",
             "<b>跳过</b>",
             "次在跳",
             "参数} 填进 args",
@@ -486,24 +478,24 @@ mod tests {
         }
     }
 
-    /// 四种告警合成一条带子，**按「拖了多久」排**，最久的在最前。
-    ///
-    /// 这一条守的是「有先后」：只按 streak 排的话，四条同时亮看不出该先修哪条，
-    /// 而「三条一分钟前」和「三条一整天前」处理方式完全不同。所以每条都要用
-    /// 自己的 `since` 参与排序，缺 `since` 的老数据要沉到最后而不是冒充「刚发生」。
+    /// 四种告警合成一条带子、按「拖了多久」排——这件事**只在服务器做一遍**，
+    /// 面板只负责渲染。这里守的是「面板不再自己拼」：一旦有人在 JS 里又写一遍合并
+    /// 或排序，就会出现两套规则，而两套规则迟早排得不一样（「面板说 3 条、接口说 4 条」）。
     #[test]
-    fn page_sorts_alerts_by_how_long_they_have_been_dragging() {
+    fn page_renders_the_alerts_the_server_sorted() {
         for needle in [
-            "const alerts = []",
-            "addAlert(f.since || f.lastAt",
-            "addAlert(b.since || b.lastAt",
-            "alerts.sort(",
-            "Number.MAX_SAFE_INTEGER",
+            "const alerts = data.alerts || []",
+            "(data.alertsCount || alerts.length)",
             "function dragFor(",
-            "'拖了 '",
+            "const when = dragFor(a.since || a.lastAt)",
             "待处理 ",
+            "最久的在前",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 反证项：这三样是「面板自己算」的痕迹，重新出现就说明规则被拆回两份了
+        for banned in ["addAlert(", "alerts.sort(", "data.stalled", "playbooks.flagged"] {
+            assert!(!PAGE.contains(banned), "面板又在自己拼告警了：{banned}");
         }
         // 四种指标都要能说出「拖了多久」，不能只有一种带
         for kind in ["空转", "跳过", "未达标", "缺预期"] {
@@ -633,7 +625,7 @@ mod tests {
             "ex.adoption",
             "adop.judgeableRate",
             "判得动",
-            "data.expects && data.expects.flagged",
+            "kind === 'unmet'",
             "<b>未达标</b>",
             "没达到预期",
             "没采纳提示词",
@@ -654,7 +646,7 @@ mod tests {
     #[test]
     fn page_shows_expect_that_was_never_written() {
         for needle in [
-            "data.expects && data.expects.missing",
+            "kind === 'missing'",
             "<b>缺预期</b>",
             "没带 expect",
             "读得到数",

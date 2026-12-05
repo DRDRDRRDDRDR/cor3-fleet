@@ -52,15 +52,15 @@ docs/        交接文档：复盘与游戏知识
 | 连续未达标告警 | 完成：同一账号 × 同一工作流最近连续 3 条判定未达标就落 `expect.unmet`（每工作流每天一条），`overview.expects.flagged` 给账号、工作流、连续条数、没满足的指标；**只告警不停发**；`overview.expects.adoption` 给**两个**分母——`ended/checked/rate`（今天跑完的全部任务）与 `judgeable/judgeableRate`（其中跑完真有读数可比的，顶层动作或脚本展开后有 `observe_status`），面板概览一格「expect 采纳」用后者，低于 10% 标黄——回答「告警为什么没响」 |
 | 调度器带预期 | 完成：调度器建的六条工作流各有自己的 `expect`，只写在该「读得到数」的那几条上（`auto-jobs`、`valuable-seller` 判余额涨没涨；`monitor`/`keep-alive`/`refresh-markets`/`collect-all` 不写，回执里没有可判的数）。两条守卫：带 `expect` 的工作流动作里必须有 `observe_status`；调度器写的预期必须能过总管那套 `sanitize_expect`（两边入口不同，规则不许分叉） |
 | 缺预期告警 | 完成：采纳率只在面板上看得见，没人盯面板时「一批任务全都没带 expect」不留痕迹。同一账号 × 同一工作流最近连续 3 条「判得动却没带 `expect`」落一条 `expect.missing`（每账号 × 每工作流每天一条），`overview.expects.missing` 给账号、工作流、连续条数与「靠什么读到的数」（`reads`），面板黄条点名；**只告警**，不停发、不改状态、不进达标率分母。口径更窄：读不到数的任务既不计数也不打断；`monitor`/`keep-alive`/`refresh-markets`/`collect-all` 这些「按设计就不带预期」的整条跳过，名单从 `default_jobs()` 推导而不是手抄 |
-
 | 告警先后 | 完成：四种告警（空转 / 跳过 / 未达标 / 缺预期）每一条都带 `since`——这一串连续的**第一条**何时结束（恒 `<= lastAt`），与 `lastAt`（最近一次）分开给；面板把四条合成**一条**带子，按「拖了多久」排序，最久的排最前，每条写明「拖了 3 天 / 2 小时 / 30 分钟」，缺 `since` 的老数据沉到最后而不是冒充「刚发生」；`workflow.stalled` / `playbook.skipping` / `expect.unmet` / `expect.missing` 四个事件里也带上 `since`，事后回看才知道拖了多久 |
+| 告警清单 | 完成：`/api/admin/overview` 的 `alerts` 把四种告警合成**一张**清单（`kind` / `account` / `accounts` / `workflow` / `script` / `streak` / `since` / `lastAt` / `entries`），按 `since` 升序排好，`alertsCount` 给条数；空转按工作流合并成一条（`streak` 取最严重的号、`since` 取最早的号），跳过连的是脚本（`account` 为 `null` 而不是空串）。面板只渲染，不再自己 merge、不再自己 sort——「现在有几条待处理」换到哪儿数都是同一个数 |
 ## 测试
 
 ```bash
 cargo test
 ```
 
-198 项：动作与消息 6、脚本参数 4、参数快照 4、脚本校验 8、护栏 10、节点执行器 9、脚本目录扫描 6、回执暂存 1、节点配置示例 3、存储 61、总管解析 8、脚本库 6、调度器 14、面板 12、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、部署演练 6、端到端 2。
+200 项：动作与消息 6、脚本参数 4、参数快照 4、脚本校验 8、护栏 10、节点执行器 9、脚本目录扫描 6、回执暂存 1、节点配置示例 3、存储 63、总管解析 8、脚本库 6、调度器 14、面板 12、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、部署演练 6、端到端 2。
 
 `cargo test` 现在零告警。清理时顺手关掉了两条「看着像留着、其实是后门」的死代码：
 `BitBrowser::close`（唯一能关掉指纹浏览器环境的入口，没人调用，留着就等哪天有人顺手用）与
@@ -1008,13 +1008,43 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 四种告警现在有了先后（`since`），但「合成一条带子、排好序」这件事只在面板的 JS 里
-做过一遍——服务器给的仍是四组数组（`stalled` / `playbooks.flagged` / `expects.flagged` / `expects.missing`），
-想在外面数「现在有几条待处理」就得自己拼、自己排，还容易和面板排得不一样。
-下一步把这一层挪到服务器：`overview.alerts[]` 每条给 `kind`（`stalled` / `skipping` / `unmet` / `missing`）、
-`account`、`workflow`(或脚本名)、`streak`、`since`、`lastAt`，按 `since` 升序排好，另给 `alertsCount`；
-面板改成直接渲染它（不再自己 merge，规则只剩一份），再补一条测试钉住「四组合起来正好等于它、顺序是 since 升序」。
-不带文案：中文那句话留在面板，服务器只出结构——否则以后加个通知渠道还得再翻译一遍。
+- 2026-12-05 16:20 告警的合并与排序搬进服务器了：上一轮把四种告警排出先后之后，**「合成一条带子、
+  排好序」这件事还只在面板的 JS 里做过一遍**——服务器给的仍是四组数组，想在外面数「现在有几条待处理」
+  就得自己拼、自己排，两处规则迟早排得不一样，而那时候「面板说 3 条、接口说 4 条」都算真话。
+  这轮把这一层挪进 `Store::overview_with`：新增 `alerts[]`，每条给 `kind`（`stalled` / `skipping` /
+  `unmet` / `missing`）、`account`、`accounts`、`workflow`、`script`、`streak`、`since`、`lastAt`，
+  外加 `entries`（底下那几行原样）；按 `since` 升序，`alertsCount` 给条数。
+  空转按**工作流**合并成一条（原来面板里的规则，一起搬过来）：`streak` 取最严重的那个号、
+  `since` 取最早的那个号——带子要回答「这件事拖了多久」，不是「最勤快的那个号拖了多久」。
+  跳过连的是脚本、不挂账号，所以 `account` 是 `null` 而不是空串（空串会被写成「空号在跳」）。
+  **不带中文**：`kind` 是枚举名，句子留在面板——以后加个通知渠道不用再翻译一遍。
+  四组数组照旧留着（`stalled` / `playbooks.flagged` / `expects.flagged` / `expects.missing`），
+  兼容老调用方；但概览里这四组和 `alerts` 现在是**同一份数据算出来的**，不是各算一遍
+  （`playbook_rollup` 与 `expect_rollup` 改成收调用方算好的列表），否则「四组加总正好等于它」这句话
+  早晚不成立。面板那条带子从二十多行 merge 代码缩成一张 `alertHtml` 表；
+  工作流表的「已停发」与脚本表的「连续 N 次在跳」也改成从 `alerts` 派生，不再回头捞原始数组。
+  **桩里又炸出两个**：删掉 `const stalled` 之后，工作流表那句 `stalled.some(...)` 变成
+  `ReferenceError`（`node --check` 照旧查不出来）；删掉 `const flagged` 之后脚本表的汇总行同样炸。
+  两次都只有「假 DOM 里真跑一遍 `load()`」能发现——`node --check` 只算语法，这类「引用了一个
+  已经不存在的变量」在它眼里完全合法。这两处改完一起跑：`待处理 4 条`，顺序正是
+  `空转 monitor（seq1 3 次）拖了 3 天 → 跳过 market-refresh 拖了 2 小时 → 未达标 refresh-markets
+  拖了 30 分钟 → 缺预期 daily 拖了 3 分钟`。
+  新增两条测试：`alerts_are_exactly_the_four_groups_sorted_by_since`（四组加总等于它、`kind` 只有
+  那四种、`since` 升序、`alertsCount` 与清单同数、跳过那条 `account` 是 `null`）、
+  `a_stalled_workflow_is_one_alert_for_all_its_accounts`（两个号同一条工作流只出一条，
+  `accounts` 排好序、`streak` 取 4、`since` 取更早那个 901）；面板那条排序测试改成
+  `page_renders_the_alerts_the_server_sorted`，加了反证：`addAlert(` / `alerts.sort(` 一旦重新出现，
+  就说明规则又被拆回两份。
+  真实二进制冒烟（18499，12 条已结束任务、四类各三条，年龄 3 天 / 2 小时 / 30 分 / 3 分）：
+  `alertsCount=4`、四组加总也是 4、顺序即上面那串、无令牌 401；面板脚本过 `node --check`
+  并在桩里渲染出同一串；未开浏览器、未碰任何真账号。（200 项测试，零 warning）
+
+**下一轮打算：** 告警现在有了先后、也有了统一的清单，但面板上它们仍然挤在**一行**里
+（`A | B | C | D`），四条以上又变回一堵墙——只是这回顺序对了。下一步只动渲染：
+把带子改成每条**独占一行**（左边一枚 `kind` 徽标、中间一句处置、右边「拖了多久」），
+顺序直接用服务器给的 `alerts` 数组，不再在 JS 里做任何挑选。
+顺带把 `entries` 里的 `lastTask` 显示出来（悬停即可），否则「哪一条任务把它拖成这样的」
+还得去任务表里翻。
 另：`monitor` 的预期仍然是空的，它每十分钟读一次数，其实最适合做「余额有没有掉」的看门狗
 （`credits >= before`），但它同时也是这条链路的读数来源，先得在真号上确认一次读数异常
 会不会把整条工作流带停，再决定要不要写。
