@@ -2332,6 +2332,11 @@ pub struct Stalled {
     pub workflow: String,
     /// 最近连续失败的条数（撤销的不算，也不打断）。
     pub streak: i64,
+    /// 这一串连续里**最近**那条任务的 id。
+    ///
+    /// 面板的告警行悬停时要能说出「是哪条任务把它拖成这样的」——没有它就得回任务表里翻。
+    /// 另外三种告警（跳过 / 未达标 / 缺预期）早就有这个字段，空转是最后补上的一个。
+    pub last_task: String,
     pub last_at: i64,
     /// 这一串连续的**第一条**是什么时候结束的（面板按它排告警顺序，见 `UnmetWorkflow::since`）。
     pub since: i64,
@@ -2343,6 +2348,7 @@ impl Stalled {
             "account": self.account,
             "workflow": self.workflow,
             "streak": self.streak,
+            "lastTask": self.last_task,
             "lastAt": self.last_at,
             "since": self.since,
         })
@@ -2369,6 +2375,7 @@ fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
     for ((account, workflow), mut rows) in per {
         rows.sort_by_key(|t| (t.ended_at(), t.created_at));
         let mut n = 0;
+        let mut last_task = String::new();
         let mut last_at = 0;
         let mut since = 0;
         for t in rows.iter().rev() {
@@ -2380,10 +2387,11 @@ fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
             since = t.ended_at();
             if last_at == 0 {
                 last_at = t.ended_at();
+                last_task = t.task.id.clone();
             }
         }
         if n >= streak {
-            out.push(Stalled { account, workflow, streak: n, last_at, since });
+            out.push(Stalled { account, workflow, streak: n, last_task, last_at, since });
         }
     }
     out.sort_by(|a, b| {
@@ -4082,6 +4090,7 @@ mod tests {
             account: account.into(),
             workflow: workflow.into(),
             streak,
+            last_task: format!("{account}-{workflow}-9"),
             last_at: now - 1,
             since: now - 1_800,
         };
@@ -4271,6 +4280,15 @@ mod tests {
                 a["since"].as_i64().unwrap_or(0) > 0,
                 "没有起点就排不了先后：{a}"
             );
+            // 悬停时要能说出「是哪条任务把它拖成这样的」。四种都得有——
+            // 空转是最后补上的那个（它原来只有账号和工作流，没有任务 id）。
+            for e in a["entries"].as_array().unwrap() {
+                assert!(
+                    e["lastTask"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+                    "{} 的 entries 没有 lastTask，悬停就说不清是哪条任务：{e}",
+                    a["kind"]
+                );
+            }
         }
 
         // ② 升序：拖得最久的在最前
@@ -4290,6 +4308,8 @@ mod tests {
         assert_eq!(mon["entries"][0]["account"], "seq1");
         assert_eq!(mon["entries"][0]["streak"], 3);
         assert_eq!(mon["since"], 1_101);
+        // 最近那条失败任务（1100/1200/1300 里的最后一条）
+        assert_eq!(mon["entries"][0]["lastTask"], "seq1-monitor-3");
 
         // 跳过连的是脚本、不挂账号：`account` 是 null 而不是空串
         // （空串会被面板写成「空号在跳」，null 才说得清「这是脚本级的」）

@@ -23,7 +23,15 @@ button.mini{padding:2px 8px;font-size:11px}
 align-items:center;gap:12px}
 #banner button{background:var(--bad);border-color:var(--bad);color:#0d1117;font-weight:600}
 #notice{display:none;padding:9px 18px;background:#3a2c0c;color:#f0d68a;border-bottom:1px solid #d2992255;font-size:12px}
-#notice b{color:#ffd76e}
+#notice .head{margin-bottom:4px}
+#notice .head span{color:#ffd76e;font-weight:600}
+/* 一条一行：徽标（`b`）+ 一句处置 + 右边「拖了多久」。四条以上也不该挤成一堵墙。 */
+#notice .alert{display:flex;gap:10px;align-items:baseline;padding:3px 0;border-top:1px dashed #d2992233}
+#notice .alert:first-of-type{border-top:0}
+#notice b{flex:0 0 auto;min-width:52px;text-align:center;border-radius:999px;background:#5a3f0c;
+color:#ffd76e;font-size:11px;font-weight:600;padding:1px 7px}
+#notice .t{flex:1;min-width:0}
+#notice .when{flex:0 0 auto;color:#c9ab6a;font-size:11px;white-space:nowrap}
 #planner{display:none;padding:9px 18px;background:#3b1d10;color:#f2b58c;border-bottom:1px solid #db6d2855;font-size:12px}
 #planner b{color:#ffc48a}
 #planner code{font-family:ui-monospace,Consolas,monospace;background:#0007;padding:1px 5px;border-radius:4px;color:#ffd7b0}
@@ -167,36 +175,52 @@ async function load(){
   // 否则「现在有几条待处理」会随着谁在哪儿数而变，两边迟早对不上。
   // 这里只负责把结构写成中文——`kind` 是枚举名，句子是人话。
   const alerts = data.alerts || [];
-  const alertHtml = a => {
-    const when = dragFor(a.since || a.lastAt);
+  // 每条的**处置**（该去改什么）。句子在这儿，`kind` 是枚举名——服务器只出结构。
+  // 「拖了多久」不再夹在句子中间，统一挪到行尾右对齐：一列时间对齐了才扫得动。
+  const alertText = a => {
     const e0 = (a.entries || [])[0] || {};
     if (a.kind === 'stalled') {
       // 空转按工作流合并过：一条里可能有好几个号，各自的连续次数都写出来
       return '<b>空转</b> ' + esc(a.workflow) + '（' +
         (a.entries||[]).map(e => esc(e.account) + ' ' + (e.streak||0) + ' 次').join('、') +
-        '）连续 ' + (a.streak||0) + ' 次没成，已暂停下发，' + when;
+        '）连续 ' + (a.streak||0) + ' 次没成，已暂停下发';
     }
     if (a.kind === 'skipping') {
       const why = e0.noSteps ? '一步没跑' : ((e0.skippedSteps||0) + ' 步全跳过');
       return '<b>跳过</b> ' + esc(a.script) + '（' + esc((a.accounts||[]).join('、')) +
-        ' 连续 ' + (a.streak||0) + ' 次在跳：' + why + '，' + when + '），多半是总管没把 ${参数} 填进 args';
+        ' 连续 ' + (a.streak||0) + ' 次在跳：' + why + '），多半是总管没把 ${参数} 填进 args';
     }
     if (a.kind === 'unmet') {
       const m = (e0.metrics || []).length ? '（' + esc(e0.metrics.join('、')) + '）' : '';
       return '<b>未达标</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
-        ' 条没达到预期' + m + '，' + when + '；任务没失败也没停发';
+        ' 条没达到预期' + m + '；任务没失败也没停发';
     }
     if (a.kind === 'missing') {
       const r = (e0.reads || []).length ? '（' + esc(e0.reads.join('、')) + ' 读得到数）' : '';
       return '<b>缺预期</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
-        ' 条没带 expect' + r + '，' + when + '；判定因此空转，看提示词第 7 条';
+        ' 条没带 expect' + r + '；判定因此空转，看提示词第 7 条';
     }
     // 不认识的种类照样列出来：宁可显示一个生名字，也别让「说是 4 条、只看见 3 条」
-    return '<b>' + esc(a.kind) + '</b> ' + esc(a.workflow || a.script || a.account || '') + '，' + when;
+    return '<b>' + esc(a.kind) + '</b> ' + esc(a.workflow || a.script || a.account || '');
+  };
+  // 一行一条，顺序就是服务器给的 `alerts`（已按 `since` 排好），这里不挑、不排、不合并。
+  // 悬停给出这条告警底下最近那几条任务的 id——否则「是哪条任务把它拖成这样的」
+  // 还得回任务表里翻一遍。
+  const alertRow = a => {
+    // 只看 `since`：服务器把 `since == 0`（老数据没记起点）排到最后，这里也就说
+    // 「起点未记录」。别退回去用 `lastAt`——那会把一条排在最末的告警写成「拖了 10 秒」，
+    // 排序和文字两处口径就打架了。
+    const when = dragFor(a.since);
+    const tasks = (a.entries || []).map(e => e.lastTask).filter(Boolean);
+    const tip = tasks.length ? '最近的任务：' + tasks.join('、') : '';
+    return '<div class="alert"' + (tip ? ' title="' + esc(tip) + '"' : '') + '>' +
+      '<span class="t">' + alertText(a) + '</span>' +
+      '<span class="when">' + esc(when) + '</span></div>';
   };
   if(alerts.length){
-    $('notice').innerHTML = '<b>待处理 ' + (data.alertsCount || alerts.length) + ' 条</b>' +
-      '（按拖了多久排，最久的在前）：' + alerts.map(alertHtml).join(' &nbsp;|&nbsp; ');
+    $('notice').innerHTML = '<div class="head">待处理 <span>' +
+      (data.alertsCount || alerts.length) + ' 条</span>（按拖了多久排，最久的在前）</div>' +
+      alerts.map(alertRow).join('');
     $('notice').style.display = 'block';
   } else {
     $('notice').style.display = 'none';
@@ -487,7 +511,7 @@ mod tests {
             "const alerts = data.alerts || []",
             "(data.alertsCount || alerts.length)",
             "function dragFor(",
-            "const when = dragFor(a.since || a.lastAt)",
+            "const when = dragFor(a.since)",
             "待处理 ",
             "最久的在前",
         ] {
@@ -500,6 +524,28 @@ mod tests {
         // 四种指标都要能说出「拖了多久」，不能只有一种带
         for kind in ["空转", "跳过", "未达标", "缺预期"] {
             assert!(PAGE.contains(&format!("<b>{kind}</b>")), "告警里缺少「{kind}」这一类");
+        }
+    }
+
+    /// 四条以上不该挤成一堵墙：一条一行，左边一枚种类徽标、中间一句处置、右边「拖了多久」。
+    /// 排序仍是服务器给的顺序，这里只把结构写成人话。
+    #[test]
+    fn page_puts_each_alert_on_its_own_row() {
+        for needle in [
+            "const alertText = a =>",
+            "const alertRow = a =>",
+            "alerts.map(alertRow).join('')",
+            "class=\"alert\"",
+            "class=\"when\"",
+            "class=\"head\">待处理",
+            "最近的任务：",
+            "e.lastTask",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 反证：用 `|` 把几条串成一行、或还用旧函数名，说明又挤回一条了
+        for banned in ["&nbsp;|&nbsp;", "map(alertHtml)"] {
+            assert!(!PAGE.contains(banned), "告警又挤回一行了：{banned}");
         }
     }
 
