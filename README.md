@@ -1193,7 +1193,8 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 - `20d234b`（采纳率双分母）2026-12-05 11:35：3 次 `git push` 全是**零输出被 timeout 杀掉**
   （rc=124，75/75/90 秒，输出文件 0 字节）；第 3 次之后同一刻 `git ls-remote origin main` 变成
   `Recv failure: Connection was reset`——**整条链路不通**（读也断），**全程没有 401**，
-  所以和「凭据过期」不是同一个病。按规程未改 remote、未 force push、未动凭据文件，满 3 次即停。
+  所以和「凭据过期」不是同一个病。按规程未改 remote、未 force push、未动凭据文件，满 3 次即停；
+  收尾记录完再试 1 次（rc=128，`Recv failure: Connection was reset`），链路仍未恢复。
   本地与远端没有分叉（远端仍停在 `afe5a8c`），是一串线性领先的提交（60 条），
   网络恢复后 `git push origin main` 一次推上去即可，不需要 merge、不需要 rebase。
 
