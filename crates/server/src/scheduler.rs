@@ -234,7 +234,7 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
                 .find(|s| &s.account == alias && s.workflow == job.name)
             {
                 // 每天每账号每工作流只落一条事件，别把事件表刷满
-                if st.store.report_stall_once(alias, job.name, s.streak, now) {
+                if st.store.report_stall_once(s, now) {
                     tracing::warn!(
                         account = %alias,
                         workflow = job.name,

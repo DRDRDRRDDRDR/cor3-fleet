@@ -1195,13 +1195,16 @@ impl Store {
     ///
     /// 返回 true 表示这次真的写了。调度器每轮都会问一遍，去重直接回查事件表，
     /// 不另存状态：状态越少，重启和裁剪时越不容易对不上。
-    pub fn report_stall_once(&self, account: &str, workflow: &str, streak: i64, now: i64) -> bool {
+    /// 收整个 `&Stalled` 而不是几个散参数：四种告警的上报口形状一致，
+    /// 事件里也就都能带上 `since`（这一串从什么时候开始）。
+    pub fn report_stall_once(&self, s: &Stalled, now: i64) -> bool {
         self.with(|db| {
             let day_start = today_start(now);
             let already = db.events.iter().any(|e| {
                 e.kind == "workflow.stalled"
-                    && e.account_alias.as_deref() == Some(account)
-                    && e.details.get("workflow").and_then(Value::as_str) == Some(workflow)
+                    && e.account_alias.as_deref() == Some(s.account.as_str())
+                    && e.details.get("workflow").and_then(Value::as_str)
+                        == Some(s.workflow.as_str())
                     && e.at >= day_start
             });
             if already {
@@ -1213,8 +1216,13 @@ impl Store {
                 "scheduler",
                 "workflow.stalled",
                 None,
-                Some(account),
-                json!({"workflow": workflow, "streak": streak}),
+                Some(&s.account),
+                json!({
+                    "workflow": s.workflow,
+                    "streak": s.streak,
+                    "lastAt": s.last_at,
+                    "since": s.since,
+                }),
             );
             true
         })
@@ -1256,6 +1264,8 @@ impl Store {
                     "ranSteps": book.ran,
                     "skipRate": book.skip_rate(),
                     "lastTask": book.last_task,
+                    "lastAt": book.last_at,
+                    "since": book.since,
                     "accounts": book.accounts,
                 }),
             );
@@ -1300,6 +1310,7 @@ impl Store {
                     "streak": u.streak,
                     "metrics": u.metrics,
                     "lastTask": u.last_task,
+                    "since": u.since,
                 }),
             );
             true
@@ -1361,6 +1372,7 @@ impl Store {
                     "workflow": m.workflow,
                     "streak": m.streak,
                     "lastTask": m.last_task,
+                    "since": m.since,
                     "reads": m.reads,
                 }),
             );
@@ -2045,6 +2057,12 @@ pub struct UnmetWorkflow {
     pub streak: i64,
     pub last_task: String,
     pub last_at: i64,
+    /// 这一串连续的**第一条**是什么时候结束的。
+    ///
+    /// `last_at` 说「最近一次」，这个说「从什么时候开始」——面板的告警带子按它排序，
+    /// 四条同时亮的时候先看拖得最久的那条。只看 streak 的话，三条一分钟前和三条
+    /// 一整天前长得一模一样。
+    pub since: i64,
     /// 最近这条任务里没满足的指标名（去重、最多三个）。
     pub metrics: Vec<String>,
 }
@@ -2057,6 +2075,7 @@ impl UnmetWorkflow {
             "streak": self.streak,
             "lastTask": self.last_task,
             "lastAt": self.last_at,
+            "since": self.since,
             "metrics": self.metrics,
         })
     }
@@ -2090,11 +2109,14 @@ fn unmet_locked(db: &Db) -> Vec<UnmetWorkflow> {
         let mut metrics: Vec<String> = vec![];
         let mut last_task = String::new();
         let mut last_at = 0;
+        let mut since = 0;
         for t in rows.iter().rev() {
             let met = t.result["expectMet"].get("met").and_then(Value::as_bool);
             match met {
                 Some(false) => {
                     streak += 1;
+                    // 倒着走：每数一条就更新一次，走完留下的就是这一串里最早的那条
+                    since = t.ended_at();
                     if last_task.is_empty() {
                         last_task = t.task.id.clone();
                         last_at = t.ended_at();
@@ -2114,6 +2136,7 @@ fn unmet_locked(db: &Db) -> Vec<UnmetWorkflow> {
                 streak,
                 last_task,
                 last_at,
+                since,
                 metrics,
             });
         }
@@ -2143,6 +2166,8 @@ pub struct MissingExpect {
     pub streak: i64,
     pub last_task: String,
     pub last_at: i64,
+    /// 这一串连续的**第一条**是什么时候结束的（面板按它排告警顺序，见 `UnmetWorkflow::since`）。
+    pub since: i64,
     /// 这几条任务靠什么读数（`observe_status` 或脚本名，去重、最多三个）。
     /// 面板上写出来，才好判断「它明明读得到数」。
     pub reads: Vec<String>,
@@ -2156,6 +2181,7 @@ impl MissingExpect {
             "streak": self.streak,
             "lastTask": self.last_task,
             "lastAt": self.last_at,
+            "since": self.since,
             "reads": self.reads,
         })
     }
@@ -2197,6 +2223,7 @@ fn missing_locked(
         let mut streak = 0;
         let mut last_task = String::new();
         let mut last_at = 0;
+        let mut since = 0;
         let mut reads: Vec<String> = vec![];
         for t in rows.iter().rev() {
             // 带了预期就打断：这里看的是**任务自己声明了没有**，不是判没判得出来。
@@ -2206,6 +2233,7 @@ fn missing_locked(
                 break;
             }
             streak += 1;
+            since = t.ended_at();
             if last_task.is_empty() {
                 last_task = t.task.id.clone();
                 last_at = t.ended_at();
@@ -2219,6 +2247,7 @@ fn missing_locked(
                 streak,
                 last_task,
                 last_at,
+                since,
                 reads,
             });
         }
@@ -2288,6 +2317,8 @@ pub struct Stalled {
     /// 最近连续失败的条数（撤销的不算，也不打断）。
     pub streak: i64,
     pub last_at: i64,
+    /// 这一串连续的**第一条**是什么时候结束的（面板按它排告警顺序，见 `UnmetWorkflow::since`）。
+    pub since: i64,
 }
 
 impl Stalled {
@@ -2297,6 +2328,7 @@ impl Stalled {
             "workflow": self.workflow,
             "streak": self.streak,
             "lastAt": self.last_at,
+            "since": self.since,
         })
     }
 }
@@ -2322,17 +2354,20 @@ fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
         rows.sort_by_key(|t| (t.ended_at(), t.created_at));
         let mut n = 0;
         let mut last_at = 0;
+        let mut since = 0;
         for t in rows.iter().rev() {
             if t.state == TaskState::Done.as_str() {
                 break;
             }
             n += 1;
+            // 倒着走：走完留下的就是这一串里最早的那条
+            since = t.ended_at();
             if last_at == 0 {
                 last_at = t.ended_at();
             }
         }
         if n >= streak {
-            out.push(Stalled { account, workflow, streak: n, last_at });
+            out.push(Stalled { account, workflow, streak: n, last_at, since });
         }
     }
     out.sort_by(|a, b| {
@@ -2363,6 +2398,8 @@ pub struct SkippingBook {
     pub ran: i64,
     pub last_task: String,
     pub last_at: i64,
+    /// 这一串连续的**第一轮**是什么时候跑的（面板按它排告警顺序，见 `UnmetWorkflow::since`）。
+    pub since: i64,
     pub accounts: Vec<String>,
 }
 
@@ -2386,6 +2423,7 @@ impl SkippingBook {
             "noSteps": self.ran + self.skipped == 0,
             "lastTask": self.last_task,
             "lastAt": self.last_at,
+            "since": self.since,
             "accounts": self.accounts,
         })
     }
@@ -2453,12 +2491,14 @@ fn skipping_locked(db: &Db) -> Vec<SkippingBook> {
         let mut streak = 0;
         let mut skipped = 0;
         let mut ran = 0;
+        let mut since = 0;
         let mut accounts: Vec<String> = vec![];
         for r in runs.iter().rev() {
             if !r.bad() {
                 break;
             }
             streak += 1;
+            since = r.at;
             skipped += r.skipped;
             ran += r.ran;
             if !accounts.iter().any(|a| a == &r.account) {
@@ -2477,6 +2517,7 @@ fn skipping_locked(db: &Db) -> Vec<SkippingBook> {
             ran,
             last_task: last.task_id.clone(),
             last_at: last.at,
+            since,
             accounts,
         });
     }
@@ -2822,6 +2863,10 @@ mod tests {
         assert_eq!(u[0].streak, 3);
         assert_eq!(u[0].metrics, vec!["credits".to_string()]);
         assert_eq!(u[0].last_task, "seqU-refresh-markets-3");
+        // 「从什么时候开始」看的是这一串的第一条，不是最近那条——
+        // 面板靠它排告警顺序，写成 last_at 的话三条一分钟前和三条一整天前还是分不出来
+        assert_eq!(u[0].last_at, 301);
+        assert_eq!(u[0].since, 101);
     }
 
     /// 达标一条就清零：修好之后横幅要能自己消失，不能挂一辈子。
@@ -2841,6 +2886,7 @@ mod tests {
         let u = s.unmet_workflows();
         assert_eq!(u[0].streak, 3, "清零之后重新数，只数最近这三条");
         assert_eq!(u[0].last_task, "seqU-collect-all-6");
+        assert_eq!(u[0].since, 401, "切断了，since 也跟着往后挪，不能还指着第 1 条");
     }
 
     /// 判不出来（`met: null`）既不算数也不清零。
@@ -2966,12 +3012,14 @@ mod tests {
         assert_eq!(m[0].workflow, "daily");
         assert_eq!(m[0].streak, 3);
         assert_eq!(m[0].last_task, "seqM-daily-4");
+        assert_eq!(m[0].since, 101, "三条连续的起点是 -1，中间那条判不动的既不算也不打断");
         assert_eq!(m[0].reads, vec!["observe_status".to_string()], "面板要写清它读得到数");
 
         // 概览里也得看得见，否则只有日志知道
         let ex = s.overview_with(&empty, &empty)["expects"].clone();
         assert_eq!(ex["missingCount"], 1, "{ex}");
         assert_eq!(ex["missing"][0]["workflow"], "daily");
+        assert_eq!(ex["missing"][0]["since"], 101, "面板按它排告警顺序");
         assert_eq!(ex["missingStreak"], 3);
         // 缺预期 ≠ 未达标：这几条连判定都没做过
         assert_eq!(ex["today"]["checked"], 0, "没带 expect 的不进达标率分母");
@@ -3703,6 +3751,7 @@ mod tests {
         assert_eq!(hot[0].skipped, 4, "连着三条一共跳了 4 步");
         assert_eq!(hot[0].ran, 5);
         assert_eq!(hot[0].last_task, "seq1-auto-jobs-3");
+        assert_eq!(hot[0].since, 1_001, "这一串从第一条任务（-1）结束时就开始了");
         assert_eq!(hot[0].accounts, vec!["seq1".to_string()]);
     }
 
@@ -3722,6 +3771,7 @@ mod tests {
         settle_books(&s, "seq1-a-6", "seq1", 1_500, &[("market-refresh", 2, 1)]);
         let hot = s.skipping_books();
         assert_eq!(hot[0].streak, 3, "只数最近这三条，不把前面那两条也算上");
+        assert_eq!(hot[0].since, 1_301, "-4 干净跑完后重新起算");
     }
 
     #[test]
@@ -3840,6 +3890,7 @@ mod tests {
         assert_eq!(stalled[0].workflow, "monitor");
         assert_eq!(stalled[0].streak, 3);
         assert_eq!(stalled[0].last_at, 1_201);
+        assert_eq!(stalled[0].since, 1_001, "从第一条失败结束时就开始了");
 
         // 同样的口径进 overview，面板直接用，不另算一遍
         let ov = s.overview();
@@ -3882,23 +3933,123 @@ mod tests {
     fn stall_event_is_written_once_per_day_per_workflow() {
         let s = tmp_store("stall-event");
         let now = 1_700_000_000;
-        assert!(s.report_stall_once("seq1", "monitor", 3, now));
+        let st = |account: &str, workflow: &str, streak: i64| Stalled {
+            account: account.into(),
+            workflow: workflow.into(),
+            streak,
+            last_at: now - 1,
+            since: now - 1_800,
+        };
+        assert!(s.report_stall_once(&st("seq1", "monitor", 3), now));
         assert!(
-            !s.report_stall_once("seq1", "monitor", 4, now + 600),
+            !s.report_stall_once(&st("seq1", "monitor", 4), now + 600),
             "同一天同一工作流只报一次，别刷满事件表"
         );
         assert!(
-            s.report_stall_once("seq2", "monitor", 3, now),
+            s.report_stall_once(&st("seq2", "monitor", 3), now),
             "别的账号另算一条"
         );
         assert!(
-            s.report_stall_once("seq1", "collect-all", 3, now),
+            s.report_stall_once(&st("seq1", "collect-all", 3), now),
             "同一账号的别的工作流另算"
         );
         assert!(
-            s.report_stall_once("seq1", "monitor", 3, now + 90_000),
+            s.report_stall_once(&st("seq1", "monitor", 3), now + 90_000),
             "第二天可以再报"
         );
+
+        // 事件里要留下「从什么时候开始」，否则事后回看只知道连着几条、不知道拖了多久
+        let ev = s
+            .overview()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "workflow.stalled")
+            .cloned()
+            .expect("应当有一条 workflow.stalled");
+        assert_eq!(ev["details"]["since"], 1_700_000_000 - 1_800);
+        assert_eq!(ev["details"]["lastAt"], 1_700_000_000 - 1);
+    }
+
+    /// 四种告警条目都要带 `since`（这一串连续从什么时候开始），面板靠它排「先看哪条」。
+    ///
+    /// 只给 `streak` 的话，「三条一分钟前」和「三条一整天前」在面板上长得一模一样，
+    /// 四条同时亮就是一面墙。这里四种一起量一遍：既要对，也要 `since <= lastAt`。
+    #[test]
+    fn every_flagged_item_says_when_its_run_started() {
+        let s = tmp_store("flagged-since");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        // 空转：三条失败
+        for i in 1..=3 {
+            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+        }
+        // 脚本跳过：三条都在跳
+        for i in 1..=3 {
+            settle_books(
+                &s,
+                &format!("seq1-auto-jobs-{i}"),
+                "seq1",
+                2_000 + i * 100,
+                &[("market-refresh", 2, 1)],
+            );
+        }
+        // 未达标：三条都没到线
+        for i in 1..=3 {
+            expect_task(&s, &format!("seq1-refresh-markets-{i}"), "seq1", 9_000, 3_000 + i * 100);
+        }
+        // 缺预期：三条判得动却没带
+        for i in 1..=3 {
+            let id = format!("seq1-daily-{i}");
+            s.enqueue(task(&id, "seq1"), 4_000 + i * 100);
+            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 4_001 + i * 100);
+        }
+
+        let ov = s.overview();
+        let check = |what: &str, item: &Value, since: i64| {
+            assert_eq!(item["since"], since, "{what} 的 since 不对：{item}");
+            assert!(
+                item["since"].as_i64().unwrap_or(i64::MAX)
+                    <= item["lastAt"].as_i64().unwrap_or(0),
+                "{what} 的起点不能晚于最近一次：{item}"
+            );
+            assert!(
+                item["since"].as_i64().unwrap_or(0) > 0,
+                "{what} 竟没有起点：{item}"
+            );
+        };
+
+        let stalled = ov["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["workflow"] == "monitor")
+            .expect("空转要报 monitor");
+        check("空转", stalled, 1_101);
+
+        let skip = ov["playbooks"]["flagged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "market-refresh")
+            .expect("跳过要报 market-refresh");
+        check("跳过", skip, 2_101);
+
+        let unmet = ov["expects"]["flagged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["workflow"] == "refresh-markets")
+            .expect("未达标要报 refresh-markets");
+        check("未达标", unmet, 3_101);
+
+        let missing = ov["expects"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["workflow"] == "daily")
+            .expect("缺预期要报 daily");
+        check("缺预期", missing, 4_101);
     }
 
     // ---- 总管健康度 ----

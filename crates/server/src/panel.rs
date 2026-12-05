@@ -105,6 +105,14 @@ function saveToken(){ localStorage.setItem('cor3_admin', $('token').value.trim()
 function esc(v){ return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function ago(t){ if(!t) return '—'; const d = Math.max(0, Math.floor(Date.now()/1000 - t));
   return d < 60 ? d+' 秒前' : (d<3600 ? Math.floor(d/60)+' 分前' : Math.floor(d/3600)+' 小时前'); }
+// 「拖了多久」：和 ago 分开，因为告警带子要说的是持续时长（「拖了 3 小时」），
+// 不是「发生在什么时候」（「3 小时前」）。跨天要能说出「天」，否则放了一整夜的告警还是「20 小时前」。
+function dragged(t){ if(!t) return ''; const d = Math.max(0, Math.floor(Date.now()/1000 - t));
+  return d < 60 ? d+' 秒' : (d<3600 ? Math.floor(d/60)+' 分钟' :
+    (d<86400 ? Math.floor(d/3600)+' 小时' : Math.floor(d/86400)+' 天')); }
+// 名字不能叫 dur：`load()` 里已经有一个 `const dur = s => ...`（工作流平均耗时，按秒），
+// 同一个函数作用域里先声明后使用会 TDZ 报错——本轮就是这么在桩里炸出来的。
+function dragFor(t){ const d = dragged(t); return d ? '拖了 ' + d : '起点未记录'; }
 function sc(s){ return (s==='blocked'||s==='failed'||s==='unknown') ? 'bad' : ((s==='running'||s==='done') ? 'ok' : ''); }
 function showImg(p){
   $('lightimg').src = '/api/evidence?token='+encodeURIComponent(token())+'&path='+encodeURIComponent(p);
@@ -153,52 +161,56 @@ async function load(){
     }
   }
 
-  // 空转告警：调度器已经停发这些工作流，这里说清是哪条、哪个号、连续几次。
-  // 脚本跳过走同一条带子（黄色，都是「看着在跑其实没干活」），排在空转后面：
-  // 空转是任务失败、跳过是任务成功但没执行，后者更安静，所以更不能没人看见。
+  // 告警带子：空转 / 脚本跳过 / 未达标 / 缺预期四种合成一条，
+  // **按「拖了多久」排序**——每条都带 since（这一串连续是什么时候开始的），最久的排最前。
+  // 只按 streak 排的话，「连着 3 次、一分钟前」和「连着 3 次、一整天前」在面板上一模一样，
+  // 四条同时亮就是一堵墙、没有先后。streak 说明「连着几次」，说明不了「拖了多久」。
+  const alerts = [];
+  const addAlert = (since, html) => alerts.push({ since: since || 0, html: html });
+
   const stalled = data.stalled || [];
-  const flagged = (data.playbooks && data.playbooks.flagged) || [];
-  const notices = [];
   if(stalled.length){
     const byWf = {};
     stalled.forEach(s => { (byWf[s.workflow] = byWf[s.workflow] || []).push(s); });
-    notices.push('<b>空转告警</b>：' + Object.keys(byWf).sort().map(wf => {
+    Object.keys(byWf).sort().forEach(wf => {
       const rows = byWf[wf];
       const most = Math.max.apply(null, rows.map(r => r.streak || 0));
-      return '<b>' + esc(wf) + '</b>（' + rows.map(r => esc(r.account) + ' ' + (r.streak||0) + ' 次').join('、') +
-        '）连续 ' + most + ' 次没成，已暂停下发，修好后再等一轮';
-    }).join(' · '));
+      const oldest = Math.min.apply(null, rows.map(r => r.since || r.lastAt || 0));
+      addAlert(oldest, '<b>空转</b> ' + esc(wf) + '（' +
+        rows.map(r => esc(r.account) + ' ' + (r.streak||0) + ' 次').join('、') +
+        '）连续 ' + most + ' 次没成，已暂停下发，' + dragFor(oldest));
+    });
   }
-  if(flagged.length){
-    notices.push('<b>脚本跳过告警</b>：' + flagged.map(b => {
-      const why = b.noSteps ? '一步没跑' : ((b.skippedSteps||0) + ' 步全跳过');
-      return '<b>' + esc(b.name) + '</b>（' + esc((b.accounts||[]).join('、')) + ' 连续 ' +
-        (b.streak||0) + ' 次在跳：' + why + '）';
-    }).join(' · ') + '，多半是总管没把 ${参数} 填进 args');
-  }
+  const flagged = (data.playbooks && data.playbooks.flagged) || [];
+  flagged.forEach(b => {
+    const why = b.noSteps ? '一步没跑' : ((b.skippedSteps||0) + ' 步全跳过');
+    addAlert(b.since || b.lastAt, '<b>跳过</b> ' + esc(b.name) + '（' +
+      esc((b.accounts||[]).join('、')) + ' 连续 ' + (b.streak||0) + ' 次在跳：' + why + '，' +
+      dragFor(b.since || b.lastAt) + '），多半是总管没把 ${参数} 填进 args');
+  });
   // 未达标：任务成功、脚本真跑了，只是没达到任务自己声明的那条线。
   // 它比跳过更安静——跳过至少会少记几步，未达标在结果里跟正常跑完一模一样。
   const unmetFlag = (data.expects && data.expects.flagged) || [];
-  if(unmetFlag.length){
-    notices.push('<b>未达标告警</b>：' + unmetFlag.map(f => {
-      const m = (f.metrics || []).length ? '（' + esc(f.metrics.join('、')) + '）' : '';
-      return '<b>' + esc(f.account) + '</b> 的 ' + esc(f.workflow) + ' 连续 ' + (f.streak||0) +
-        ' 条没达到预期' + m;
-    }).join(' · ') + '，任务没失败也没停发，看是这条工作流不产出，还是预期本身写错了');
-  }
+  unmetFlag.forEach(f => {
+    const m = (f.metrics || []).length ? '（' + esc(f.metrics.join('、')) + '）' : '';
+    addAlert(f.since || f.lastAt, '<b>未达标</b> ' + esc(f.account) + ' 的 ' + esc(f.workflow) +
+      ' 连续 ' + (f.streak||0) + ' 条没达到预期' + m + '，' + dragFor(f.since || f.lastAt) +
+      '；任务没失败也没停发');
+  });
   // 缺预期：比未达标更靠前的一步——任务连 `expect` 都没带。
   // 未达标告警的前提是任务声明了预期；模型不写的话那条告警永远不响，
   // 「未达标 0」看着跟「一切正常」一样。所以这条要说清「判得动却没声明」。
   const missFlag = (data.expects && data.expects.missing) || [];
-  if(missFlag.length){
-    notices.push('<b>缺预期告警</b>：' + missFlag.map(f => {
-      const r = (f.reads || []).length ? '（' + esc(f.reads.join('、')) + ' 读得到数）' : '';
-      return '<b>' + esc(f.account) + '</b> 的 ' + esc(f.workflow) + ' 连续 ' + (f.streak||0) +
-        ' 条没带 expect' + r;
-    }).join(' · ') + '，expect 判定因此一直是空转的，多半是提示词第 7 条没被采纳');
-  }
-  if(notices.length){
-    $('notice').innerHTML = notices.join(' &nbsp;|&nbsp; ');
+  missFlag.forEach(f => {
+    const r = (f.reads || []).length ? '（' + esc(f.reads.join('、')) + ' 读得到数）' : '';
+    addAlert(f.since || f.lastAt, '<b>缺预期</b> ' + esc(f.account) + ' 的 ' + esc(f.workflow) +
+      ' 连续 ' + (f.streak||0) + ' 条没带 expect' + r + '，' + dragFor(f.since || f.lastAt) +
+      '；判定因此空转，看提示词第 7 条');
+  });
+  if(alerts.length){
+    alerts.sort((a,b) => (a.since || Number.MAX_SAFE_INTEGER) - (b.since || Number.MAX_SAFE_INTEGER));
+    $('notice').innerHTML = '<b>待处理 ' + alerts.length + ' 条</b>（按拖了多久排，最久的在前）：' +
+      alerts.map(a => a.html).join(' &nbsp;|&nbsp; ');
     $('notice').style.display = 'block';
   } else {
     $('notice').style.display = 'none';
@@ -456,7 +468,7 @@ mod tests {
     /// 空转告警是给人看的，模板里那几块不能被人手滑删掉。
     #[test]
     fn page_shows_stall_notice() {
-        for needle in ["id=\"notice\"", "data.stalled", "空转告警", "已停发"] {
+        for needle in ["id=\"notice\"", "data.stalled", "<b>空转</b>", "已暂停下发"] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
     }
@@ -466,12 +478,36 @@ mod tests {
     fn page_shows_playbook_skip_notice() {
         for needle in [
             "playbooks.flagged",
-            "脚本跳过告警",
-            "连续 ",
+            "<b>跳过</b>",
             "次在跳",
             "参数} 填进 args",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+    }
+
+    /// 四种告警合成一条带子，**按「拖了多久」排**，最久的在最前。
+    ///
+    /// 这一条守的是「有先后」：只按 streak 排的话，四条同时亮看不出该先修哪条，
+    /// 而「三条一分钟前」和「三条一整天前」处理方式完全不同。所以每条都要用
+    /// 自己的 `since` 参与排序，缺 `since` 的老数据要沉到最后而不是冒充「刚发生」。
+    #[test]
+    fn page_sorts_alerts_by_how_long_they_have_been_dragging() {
+        for needle in [
+            "const alerts = []",
+            "addAlert(f.since || f.lastAt",
+            "addAlert(b.since || b.lastAt",
+            "alerts.sort(",
+            "Number.MAX_SAFE_INTEGER",
+            "function dragFor(",
+            "'拖了 '",
+            "待处理 ",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 四种指标都要能说出「拖了多久」，不能只有一种带
+        for kind in ["空转", "跳过", "未达标", "缺预期"] {
+            assert!(PAGE.contains(&format!("<b>{kind}</b>")), "告警里缺少「{kind}」这一类");
         }
     }
 
@@ -598,16 +634,16 @@ mod tests {
             "adop.judgeableRate",
             "判得动",
             "data.expects && data.expects.flagged",
-            "未达标告警",
+            "<b>未达标</b>",
             "没达到预期",
             "没采纳提示词",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
-        // 和跳过一样，横幅不能把未达标说成失败
+        // 和跳过一样，横幅不能把未达标说成失败——它得明说「任务没失败也没停发」
         assert!(
-            !PAGE.contains("未达标告警</b>：这条任务失败"),
-            "未达标不是任务失败"
+            PAGE.contains("任务没失败也没停发"),
+            "未达标不是任务失败，横幅上要写清"
         );
     }
 
@@ -619,17 +655,17 @@ mod tests {
     fn page_shows_expect_that_was_never_written() {
         for needle in [
             "data.expects && data.expects.missing",
-            "缺预期告警",
+            "<b>缺预期</b>",
             "没带 expect",
             "读得到数",
             "提示词第 7 条",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
-        // 缺预期不是失败，也不是「没达到」——它连判定都没做过
+        // 缺预期不是失败，也不是「没达到」——它连判定都没做过，所以要说「判定因此空转」
         assert!(
-            !PAGE.contains("缺预期告警</b>：这条任务失败"),
-            "缺预期不是任务失败"
+            PAGE.contains("判定因此空转"),
+            "缺预期的后果是判定空转，不是任务失败"
         );
     }
 
