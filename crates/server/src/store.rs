@@ -1361,7 +1361,21 @@ impl Store {
         })
     }
 
+    /// 面板与 `/api/admin/overview` 的那一份快照。
+    ///
+    /// 不带脚本信息：`judgeable` 只看任务顶层动作。真实入口用 `overview_with`，
+    /// 把脚本目录里「展开后能读数」的脚本名一起传进来——那是存储层拿不到的东西
+    /// （`Store` 不认识文件路径，也不该在持锁期间读盘）。
     pub fn overview(&self) -> Value {
+        self.overview_with(&std::collections::BTreeSet::new())
+    }
+
+    /// 同上，但把「哪些脚本展开后能读数」一起交给 `expect_rollup`。
+    ///
+    /// 传空集合时行为和 `overview()` 完全一样：`playbook` 动作按判不动算。
+    /// 宁可在没有脚本信息时低估分母，也不按名字猜——猜错的那条会被当成「判得动却没带预期」，
+    /// 反而把面板上那格比例压得更低，指向一个不存在的问题。
+    pub fn overview_with(&self, reads_status: &std::collections::BTreeSet<String>) -> Value {
         self.with(|db| {
             let now = chrono::Utc::now().timestamp();
             let nodes: Vec<Value> = {
@@ -1449,7 +1463,7 @@ impl Store {
                 "accounts": accounts,
                 "workflows": workflow_rollup(db),
                 "playbooks": playbook_rollup(db, now),
-                "expects": expect_rollup(db, now),
+                "expects": expect_rollup(db, now, reads_status),
                 "planner": planner,
                 "stalled": stalled_locked(db, STALL_STREAK)
                     .iter()
@@ -1812,6 +1826,22 @@ impl ExpectTally {
     }
 }
 
+/// 这条任务跑完会不会有可比读数：顶层有没有 `observe_status`，或者调的脚本展开后有没有。
+///
+/// 只看顶层动作会漏掉 `{"do":"playbook","name":"market-refresh"}` 这类任务——
+/// 它跑起来真读了一次余额，只是那一步藏在脚本文件里。`reads_status` 由调用方
+/// （`crate::playbooks_reading_status` 读服务器本机脚本目录）给出，存储层自己不去读盘。
+///
+/// 脚本名不在集合里（文件缺失、解析不了、或者那份脚本确实不读数）都按判不动算：
+/// 分母宁可偏小，也不虚高。
+fn task_reads_status(task: &Task, reads_status: &std::collections::BTreeSet<String>) -> bool {
+    task.actions.iter().any(|a| match a {
+        Action::ObserveStatus => true,
+        Action::Playbook { name, .. } => reads_status.contains(name),
+        _ => false,
+    })
+}
+
 /// expect 判定的汇总：今天 / 累计各达标几条，最近哪几条没达标。
 ///
 /// 判定本身只写进单条任务的 `result.expectMet`，**不改任务状态**——「余额没涨」不是任务失败，
@@ -1822,14 +1852,14 @@ impl ExpectTally {
 ///
 /// 所以这里数一遍，并把最近没达标的几条点名（带上没满足的那条子句）：
 /// 数字进概览，点名进悬停——只记录的东西，得有人能看见才算记录。
-fn expect_rollup(db: &Db, now: i64) -> Value {
+fn expect_rollup(db: &Db, now: i64, reads_status: &std::collections::BTreeSet<String>) -> Value {
     let day_start = today_start(now);
     let mut today = ExpectTally::default();
     let mut total = ExpectTally::default();
     let mut unmet: Vec<Value> = vec![];
     // 今天已结束的任务总数：采纳率的分母。没带 expect 的也数——要看的正是「有多少没带」
     let mut ended = 0i64;
-    // 其中「本来就判得动」的那些：动作里有 `observe_status`，回执里才会有余额/名望可比较。
+    // 其中「本来就判得动」的那些：跑完有余额/名望/进度可比（`task_reads_status`）。
     // monitor（只读数、没有前后可比）、keep-alive（成功标准是「没被踢」）这类结构上不可能带预期，
     // 把它们算进分母，那个比例天生偏低、永远够不到 10%。
     let mut judgeable = 0i64;
@@ -1841,7 +1871,7 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
         let at = t.ended_at();
         if at >= day_start {
             ended += 1;
-            if t.task.actions.iter().any(|a| matches!(a, Action::ObserveStatus)) {
+            if task_reads_status(&t.task, reads_status) {
                 judgeable += 1;
             }
         }
@@ -1890,8 +1920,8 @@ fn expect_rollup(db: &Db, now: i64) -> Value {
     // - `ended`：今天跑完的全部任务。这是最老实的口径，但里面九成是 monitor / keep-alive
     //   这类结构上不可能带预期的任务（一个自己就是读数那一步，一个的成功标准是「没被踢」），
     //   于是这个比例天生个位数，面板上「<10% 标黄」那条线永远亮着，亮得没意义。
-    // - `judgeable`：其中动作里有 `observe_status` 的那些——回执里才有余额/名望/进度可比，
-    //   它们才是「本来就判得动」的。`judgeableRate` 才是提示词该被问责的那个数。
+    // - `judgeable`：其中跑完真有余额/名望/进度可比的（`task_reads_status`：顶层或脚本里
+    //   有 `observe_status`），它们才是「本来就判得动」的。`judgeableRate` 才是提示词该被问责的那个数。
     // 两个都留着：只留后者会掩盖「一半任务压根不产生可比读数」这件事。
     let rate = |num: i64, den: i64| -> Value {
         if den == 0 {
@@ -2754,6 +2784,64 @@ mod tests {
         assert_eq!(ad["checked"], 1);
         assert_eq!(ad["rate"], 25, "1/4——被保活稀释后的那个数");
         assert_eq!(ad["judgeableRate"], 50, "1/2——判得动的任务里一半带了 expect");
+    }
+
+    /// `judgeable` 不许只看顶层动作。`{"do":"playbook","name":"market-refresh"}` 跑起来
+    /// 确实读了一次余额，只是那一步藏在脚本文件里，服务器看不见——以前一律算判不动，
+    /// 分母偏小，比例就没法用来问责提示词。
+    #[test]
+    fn judgeable_follows_playbook_steps_not_just_top_level_actions() {
+        let s = tmp_store("judgeable-playbook-steps");
+        s.upsert_account(account("seqP", "node-a", "automation"));
+        let now = chrono::Local::now().timestamp();
+        let base = today_start(now) + 60;
+
+        fn book(name: &str) -> Vec<Action> {
+            vec![Action::Playbook {
+                name: name.into(),
+                args: json!({}),
+            }]
+        }
+
+        // 1) 顶层读数（老口径就认得）
+        s.enqueue(task("seqP-monitor-1", "seqP"), base);
+        s.finish_task(
+            "seqP-monitor-1",
+            TaskState::Done,
+            json!({"credits": 1}),
+            vec![],
+            base + 1,
+        );
+        // 2) 脚本里读数：名字在集合里
+        let mut t = task("seqP-market-refresh-1", "seqP");
+        t.actions = book("market-refresh");
+        s.enqueue(t, base + 2);
+        s.finish_task(
+            "seqP-market-refresh-1",
+            TaskState::Done,
+            json!({"credits": 2}),
+            vec![],
+            base + 3,
+        );
+        // 3) 脚本不读数：keep-alive 只触发保活
+        let mut t = task("seqP-keep-alive-1", "seqP");
+        t.actions = book("keep-alive");
+        s.enqueue(t, base + 4);
+        s.finish_task("seqP-keep-alive-1", TaskState::Done, json!({}), vec![], base + 5);
+
+        let mut reads = std::collections::BTreeSet::new();
+        reads.insert("market-refresh".to_string());
+
+        let ex = s.overview_with(&reads)["expects"].clone();
+        let ad = &ex["adoption"];
+        assert_eq!(ad["ended"], 3);
+        assert_eq!(ad["judgeable"], 2, "顶层一条 + 脚本里读数一条：{ex}");
+        // 不带脚本信息时退回只看顶层：宁可低估，也不按名字猜
+        assert_eq!(
+            s.overview()["expects"]["adoption"]["judgeable"],
+            1,
+            "没有脚本信息时只能数得清顶层那些"
+        );
     }
 
     #[test]

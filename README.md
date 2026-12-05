@@ -49,7 +49,7 @@ docs/        交接文档：复盘与游戏知识
 | 脚本连续跳过告警 | 完成：同一份脚本**连着 3 条任务**都在跳（或一步没跑）就落一条 `playbook.skipping` 事件（每脚本每天一条，去重照 `workflow.stalled`），`overview.playbooks.flagged` 给脚本名、连续条数、这几条一共跳了几步、覆盖哪些账号；面板黄色横幅点名脚本与「多半是总管没把 `${参数}` 填进 args」，脚本表里标红「连续 N 次在跳」；**只告警不改状态**——跳过不是失败 |
 | 跳过的原因 | 完成：节点把每份脚本**实际收到的 args 快照**写进回执 `playbooks[].args`（`cor3_common::args_snapshot`：key 排序、字符串 64 字符/数组 4 项/对象 16 键封顶、密钥键与令牌形状的值打码），服务器落库前再压一次并带进 `recentSkips`；面板「最近跳过」直接写出这一轮的参数，并分开说「参数未记录（老回执）」/「没给 args」/具体值 |
 | expect 判定 | 完成：任务可带 `expect`，回执落库时按 `anyOf` 与**这条任务开始前**的读数比较，写进 `result.expectMet`（`true`/`false`/`null` + 每条的当时值与基数）；不达标只记录、不改任务状态；总管提示词允许模型带 `expect`，落库前过白名单（认不出的指标整条丢掉）；三种指标都必须是节点真读得到的（`credits` / `renown` / `progress`，最后一个来自面板 `[n/m]`）；`overview.expects` 按今天/累计数达标、未达标、无法判定，面板概览给数字、任务表标「达标 / 未达标 / 无法判定」 |
-| 连续未达标告警 | 完成：同一账号 × 同一工作流最近连续 3 条判定未达标就落 `expect.unmet`（每工作流每天一条），`overview.expects.flagged` 给账号、工作流、连续条数、没满足的指标；**只告警不停发**；`overview.expects.adoption` 给**两个**分母——`ended/checked/rate`（今天跑完的全部任务）与 `judgeable/judgeableRate`（其中动作里有 `observe_status`、本来就判得动的那些），面板概览一格「expect 采纳」用后者，低于 10% 标黄——回答「告警为什么没响」 |
+| 连续未达标告警 | 完成：同一账号 × 同一工作流最近连续 3 条判定未达标就落 `expect.unmet`（每工作流每天一条），`overview.expects.flagged` 给账号、工作流、连续条数、没满足的指标；**只告警不停发**；`overview.expects.adoption` 给**两个**分母——`ended/checked/rate`（今天跑完的全部任务）与 `judgeable/judgeableRate`（其中跑完真有读数可比的，顶层动作或脚本展开后有 `observe_status`），面板概览一格「expect 采纳」用后者，低于 10% 标黄——回答「告警为什么没响」 |
 | 调度器带预期 | 完成：调度器建的六条工作流各有自己的 `expect`，只写在该「读得到数」的那几条上（`auto-jobs`、`valuable-seller` 判余额涨没涨；`monitor`/`keep-alive`/`refresh-markets`/`collect-all` 不写，回执里没有可判的数）。两条守卫：带 `expect` 的工作流动作里必须有 `observe_status`；调度器写的预期必须能过总管那套 `sanitize_expect`（两边入口不同，规则不许分叉） |
 
 ## 测试
@@ -58,7 +58,7 @@ docs/        交接文档：复盘与游戏知识
 cargo test
 ```
 
-186 项：动作与消息 6、脚本参数 4、参数快照 4、脚本校验 8、护栏 10、节点执行器 9、脚本目录扫描 6、回执暂存 1、节点配置示例 3、存储 55、总管解析 8、脚本库 5、调度器 11、面板 10、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、部署演练 6、端到端 2。
+188 项：动作与消息 6、脚本参数 4、参数快照 4、脚本校验 8、护栏 10、节点执行器 9、脚本目录扫描 6、回执暂存 1、节点配置示例 3、存储 56、总管解析 8、脚本库 6、调度器 11、面板 10、网关配置 7、日志 21、日志接口 5、日期参数 1、行尾守卫 2、硬规矩守卫 2、部署演练 6、端到端 2。
 
 `cargo test` 现在零告警。清理时顺手关掉了两条「看着像留着、其实是后门」的死代码：
 `BitBrowser::close`（唯一能关掉指纹浏览器环境的入口，没人调用，留着就等哪天有人顺手用）与
@@ -128,6 +128,9 @@ README 与 `docs/GATEWAY.md` 必须写清预算口径，另有一项扫全仓文
 `expect_adoption_counts_all_finished_tasks` 守着采纳率的分母（含不带 expect 的任务），
 `expect_adoption_also_counts_the_judgeable_denominator` 守着第二个分母：动作里没有 `observe_status`
 的任务只进全量分母、不进「判得动」那个（4 条跑完、2 条判得动、1 条带 expect → `rate` 25%、`judgeableRate` 50%），
+`judgeable_follows_playbook_steps_not_just_top_level_actions` 守着「脚本里的那一步也算判得动」，
+`playbooks_reading_status_reads_steps_not_names` 守着它按**文件内容**判而不是按名字猜
+（真实脚本目录里 `valuable-sell.json` 只截图，必须算判不动）；
 节点那三项 `status_from_panel_*` 守着 `progress` 的来源：真实回包里 `"24"` 是字符串也要认、
 没读到 `[n/m]` 时**不许写 0**、没有余额就整条读数作废（否则会记出一笔「余额归零」的假账）。
 
@@ -645,14 +648,21 @@ stdout 原样，文件过滤掉 SGR 转义（`ESC [ … 终止字节`）。转�
 表现为 `unknown`）——这两类**结构上不可能带预期**。拿它们当分母，比例天生个位数，
 面板上「<10% 标黄」那条线永远亮着，亮得没意义。
 
-`judgeable` 只数动作里有 `observe_status` 的：回执里才有余额/名望/进度可比，它们本来就判得动。
+`judgeable` 只数跑完真有余额/名望/进度可比的：**任务顶层动作**里或者**它调的脚本展开后**有
+`observe_status`，它们本来就判得动。
 `judgeableRate` 才是提示词该被问责的那个数，面板概览那一格用的就是它，低于 10% 标黄。
 
 两个都留着：只留后者会掩盖「一半任务压根不产生可比读数」这件事——那说明工作流本身要改，
 不是提示词要改。悬停里同时写着这两个数。
 
-（口径的边界：只看**任务顶层动作**。`playbook` 里的 `observe_status` 服务器读不到脚本目录，
-所以按「判不动」算——这是偏保守的算法，宁可把分母算小一点。）
+脚本那一半是服务器现读 `COR3_PLAYBOOKS` 目录算的（`playbooks_reading_status`：同一套 `parse_playbook`，
+只看**文件内容**有没有 `observe_status`，不按名字猜——`valuable-sell.json` 只截图、不读余额，
+按名字猜就会把它算成能读数）。`/api/admin/overview` 每次请求读一遍那十来个 JSON；
+`Store::overview()` 这个不带脚本信息的版本仍然可用，行为是「`playbook` 一律算判不动」，
+宁可分母偏小，也不虚高。
+
+（口径的边界：服务器读的是自己那台机器的脚本目录，节点跑的是它自己那份。两边不一致就会偏，
+所以脚本库必须整目录随仓库部署——`docs/DEPLOY.md` 的核对清单里就是这么要求的。）
 
 `cor3-node --check` 不受影响；这次改动只让「说成功却没达标」从**看不见**变成**会自己吭声**。
 
@@ -957,14 +967,33 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
 
-**下一轮打算：** 采纳率现在有两个分母，但「判得动」这个口径只看任务顶层动作——`playbook` 里
-藏的 `observe_status` 服务器看不见，于是那类任务被算成判不动，分母偏小。下一步让服务器在派任务时
-把脚本展开后的动作形状记一份（或者干脆按 `workflow` 名查一张静态表：哪条工作流会读余额），
-让 `judgeable` 不用猜。另外 `monitor` 的预期仍然是空的——它每十分钟读一次数，其实最适合做
-「余额有没有掉」的看门狗（`credits >= before`），但它同时也是这条链路的读数来源，
-先得在真号上确认一次读数异常会不会把整条工作流带停，再决定要不要写。
+**下一轮打算：** 采纳率的分母这轮补完了（脚本展开后也算），但它现在**只在面板上看得见**——
+没人盯面板的时候，「一批任务全都没带预期」不会留下任何痕迹，也不会有告警。
+下一步让它在 `overview` 之外也吭一声：同一工作流连续 3 条「判得动却没带 expect」时落一条
+`expect.missing` 事件（每工作流每天一条，跟 `expect.unmet` 同一套去重），并在面板黄条里点名——
+这样「提示词退化了」和「工作流本来就判不动」才分得开。另：`monitor` 的预期仍然是空的，
+它每十分钟读一次数，其实最适合做「余额有没有掉」的看门狗（`credits >= before`），
+但它同时也是这条链路的读数来源，先得在真号上确认一次读数异常会不会把整条工作流带停，再决定要不要写。
 真号上还欠两句：`valuable-seller` 卖完余额是否**当场**到账、`collect-all` 收远征给不给余额——
 都在 `## 还没做` 里记着。
+
+- 2026-12-05 12:20 采纳率的分母不再靠猜：上一轮写明了「`playbook` 里的 `observe_status` 服务器
+  看不见，按判不动算」，于是 `{"do":"playbook","name":"market-refresh"}` 这类任务——它跑起来真读了一次
+  `status`，只是那一步藏在脚本文件里——被算成判不动，分母偏小，面板上那格比例也就没法用来问责提示词。
+  这轮让服务器自己把脚本展开一遍：`playbooks_reading_status(&playbook_dir)` 走和总管列清单同一条
+  `parse_playbook`，只回答「这份脚本展开后有没有 `observe_status`」，`/api/admin/overview` 每次请求现读；
+  `expect_rollup` 的 `judgeable` 改成 `task_reads_status`——顶层有 `observe_status`，**或者**它调的脚本在
+  那个集合里。`Store::overview()`（不带脚本信息）保留原口径给测试与内部调用，行为是「`playbook` 一律判不动」。
+  关键的一条是**按文件内容判、不按名字猜**：仓库里 `valuable-sell.json` 的步骤是
+  `ext_trigger → wait → observe_shot`，压根不读余额（猜名字的人一定会把它算成能读数），
+  而 `market-refresh.json` / `status-snapshot.json` / `daily-ops.json` / `expedition-collect.json` 有。
+  非 `.json`、解析不了、目录不存在一律当「不读数」；`pending` 的细版脚本照样算（判定跟「能不能派」是两件事，
+  人手工下发时它真会读数）。
+  两条测试钉住：`playbooks_reading_status_reads_steps_not_names`（真实脚本目录，含 `valuable-sell` 的反例）
+  与 `judgeable_follows_playbook_steps_not_just_top_level_actions`（4 条任务：顶层读数 / 脚本读数 /
+  保活脚本 / 无脚本信息时退回旧口径 1 条）。真实二进制冒烟（18497，最小状态文件 + 4 条已结束任务）：
+  `{"ended":4,"judgeable":2}`——正好是 `monitor` 与 `market-refresh`，`keep-alive` 与 `valuable-sell` 不含在内；
+  无令牌仍 401；未开浏览器、未碰任何真账号。（188 项测试，零 warning）
 
 - 2026-12-05 11:20 采纳率换分母：上一轮给调度器也写了 expect，可面板上那格「expect 采纳」一直亮黄，
   量了才知道问题在分母不在分子——今天跑完的任务里九成是 `monitor`（自己就是读数那一步）和

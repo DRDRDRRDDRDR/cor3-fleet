@@ -331,7 +331,11 @@ async fn overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     if !admin_ok(&st, &headers) {
         return unauthorized();
     }
-    Json(st.store.overview()).into_response()
+    // 顺手把脚本目录读一遍：`judgeable` 要知道哪些脚本展开后会 `observe_status`，
+    // 否则 `{"do":"playbook"}` 这类任务一律被算成判不动。十个 JSON 的小目录，
+    // 面板几秒一次的开销可以忽略；缓存反而会在脚本库更新后给出过期答案。
+    let reads_status = crate::playbooks_reading_status(&st.playbook_dir);
+    Json(st.store.overview_with(&reads_status)).into_response()
 }
 
 // ---------------------------------------------------------------------------

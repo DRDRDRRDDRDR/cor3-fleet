@@ -93,6 +93,14 @@ pub fn playbook_pending_in(dir: &Path) -> Vec<(String, Vec<String>)> {
 /// 扫一遍目录，返回 `(脚本名, 待核实函数名)`。解析不了的文件直接跳过——
 /// 它们跑起来也不会成功，`cor3-node --check` 会逐条点名，不必在这里重复报一遍。
 fn read_playbooks(dir: &Path) -> Vec<(String, Vec<String>)> {
+    read_playbook_files(dir)
+        .into_iter()
+        .map(|(name, book)| (name, book.pending))
+        .collect()
+}
+
+/// 扫一遍目录，返回 `(脚本名, 解析好的脚本)`。解析不了的文件照样跳过（理由同上）。
+fn read_playbook_files(dir: &Path) -> Vec<(String, cor3_common::PlaybookFile)> {
     let mut out = vec![];
     let policy = cor3_common::GuardPolicy::default();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -116,9 +124,35 @@ fn read_playbooks(dir: &Path) -> Vec<(String, Vec<String>)> {
         let Ok(book) = cor3_common::parse_playbook(&raw, &policy) else {
             continue;
         };
-        out.push((stem.to_string(), book.pending));
+        out.push((stem.to_string(), book));
     }
     out
+}
+
+/// 脚本库里「展开后能读到余额/名望」的那些脚本名。
+///
+/// 「expect 采纳」的分母 `judgeable` 原本只看任务**顶层**动作有没有 `observe_status`，
+/// 于是 `{"do":"playbook","name":"market-refresh"}` 这种任务被一律算成「判不动」——
+/// 它跑起来明明读了一次余额，只是那一步藏在脚本文件里，服务器看不见。
+/// 分母因此偏小，面板上那个比例就没法用来问责提示词。
+///
+/// 这里把脚本目录读一遍（和 `playbook_names_in` 同一套解析、同一条 `parse_playbook`），
+/// 只回答一个问题：这份脚本展开后有没有 `observe_status`。判断的依据是**文件内容**，
+/// 不是名字——`valuable-sell.json` 就没有 `observe_status`（它只截图），
+/// 而 `market-refresh.json` 有；按名字猜会在这种地方猜错。
+///
+/// 口径的边界：这里读的是服务器本机的脚本目录，节点上跑的是它自己那份。
+/// 两边不一致时结论会偏——所以脚本库必须随仓库一起部署（`docs/DEPLOY.md` 里要求整目录同步）。
+pub fn playbooks_reading_status(dir: &Path) -> std::collections::BTreeSet<String> {
+    read_playbook_files(dir)
+        .into_iter()
+        .filter(|(_, book)| {
+            book.steps
+                .iter()
+                .any(|a| matches!(a, cor3_common::Action::ObserveStatus))
+        })
+        .map(|(name, _)| name)
+        .collect()
 }
 
 pub fn hash_token(token: &str) -> String {
@@ -135,7 +169,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::{playbook_names_in, playbook_pending_in};
+    use super::{playbook_names_in, playbook_pending_in, playbooks_reading_status};
     use cor3_common::GuardPolicy;
     use std::path::Path;
 
@@ -198,8 +232,34 @@ mod tests {
         }
     }
 
-    /// 「待现场核实」的脚本不许出现在总管的清单里。
+    /// 「哪份脚本展开后会读数」必须按**文件内容**答，不能按名字猜。
     ///
+    /// 这条同时钉住了两件真实存在的事：`valuable-sell.json` 只截图、不读余额
+    /// （按名字猜「卖货当然要知道赚了多少」就会猜错），而三份带 `pending` 的细版脚本
+    /// 里是有 `observe_status` 的——判定跟「能不能派」是两件事，人手工下发时照样会跑。
+    #[test]
+    fn playbooks_reading_status_reads_steps_not_names() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let reads = playbooks_reading_status(&dir);
+        assert!(reads.contains("market-refresh"), "{reads:?}");
+        assert!(reads.contains("status-snapshot"), "{reads:?}");
+        assert!(reads.contains("daily-ops"), "{reads:?}");
+        assert!(!reads.contains("keep-alive"), "保活只触发扩展，不读数：{reads:?}");
+        assert!(
+            !reads.contains("valuable-sell"),
+            "这份脚本只有 ext_trigger/wait/observe_shot，猜名字会把它算成能读数：{reads:?}"
+        );
+        assert!(
+            reads.contains("valuable-sell-steps"),
+            "pending 不影响「会不会读数」：{reads:?}"
+        );
+        assert!(
+            playbooks_reading_status(&dir.join("missing-dir")).is_empty(),
+            "目录不存在时给空集合，不 panic"
+        );
+    }
+
+    /// 「待现场核实」的脚本不许出现在总管的清单里。
     /// 它们语法没问题、能跑，但里面的 `__cor3*` 函数名没在真实环境核对过：
     /// 派出去只会得到一堆 unknown，然后那条工作流被空转停发——
     /// 表现是「系统自己把自己关了」，查起来极难。所以宁可不派。
