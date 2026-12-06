@@ -2567,6 +2567,133 @@ fn alert_kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// 三种「账号 × 工作流」告警（空转 / 未达标 / 缺预期）共用的那几列。
+///
+/// 抽成 trait 只有一个目的：**合并规则只写一遍**。原来空转在 `alerts_from` 里自己摞了一组
+/// `BTreeMap` 去合并，另两种各一条 `for` 循环原样塞进去——于是「六个号同一条工作流」
+/// 在空转那里是一行，在未达标和缺预期那里是六行几乎一样的话，带子从横墙变成了竖墙。
+trait WorkflowAlert {
+    fn account(&self) -> &str;
+    fn workflow(&self) -> &str;
+    fn streak(&self) -> i64;
+    fn since(&self) -> i64;
+    fn last_at(&self) -> i64;
+    fn to_json(&self) -> Value;
+}
+
+impl WorkflowAlert for Stalled {
+    fn account(&self) -> &str {
+        &self.account
+    }
+    fn workflow(&self) -> &str {
+        &self.workflow
+    }
+    fn streak(&self) -> i64 {
+        self.streak
+    }
+    fn since(&self) -> i64 {
+        self.since
+    }
+    fn last_at(&self) -> i64 {
+        self.last_at
+    }
+    fn to_json(&self) -> Value {
+        Stalled::to_json(self)
+    }
+}
+
+impl WorkflowAlert for UnmetWorkflow {
+    fn account(&self) -> &str {
+        &self.account
+    }
+    fn workflow(&self) -> &str {
+        &self.workflow
+    }
+    fn streak(&self) -> i64 {
+        self.streak
+    }
+    fn since(&self) -> i64 {
+        self.since
+    }
+    fn last_at(&self) -> i64 {
+        self.last_at
+    }
+    fn to_json(&self) -> Value {
+        UnmetWorkflow::to_json(self)
+    }
+}
+
+impl WorkflowAlert for MissingExpect {
+    fn account(&self) -> &str {
+        &self.account
+    }
+    fn workflow(&self) -> &str {
+        &self.workflow
+    }
+    fn streak(&self) -> i64 {
+        self.streak
+    }
+    fn since(&self) -> i64 {
+        self.since
+    }
+    fn last_at(&self) -> i64 {
+        self.last_at
+    }
+    fn to_json(&self) -> Value {
+        MissingExpect::to_json(self)
+    }
+}
+
+/// 合并后的「起点」取这些值里**最早的非零那个**。
+///
+/// 不能直接 `min()`：`since == 0` 是「老数据没记起点」，`min()` 会把一条
+/// 「拖了 3 天」的告警因为同组里有个零而写成「起点未记录」，还沉到最后——
+/// 合并本来是为了让最久的那条浮上来，结果一合并反而把它藏起来了。
+fn earliest_since(values: impl Iterator<Item = i64>) -> i64 {
+    let mut out = 0;
+    for s in values {
+        if s <= 0 {
+            continue;
+        }
+        if out == 0 || s < out {
+            out = s;
+        }
+    }
+    out
+}
+
+/// 把同一条工作流上各账号的告警合成一条。
+///
+/// `streak` 取最严重的那个号（这件事有多坏），`since` 取最早的那个号（这件事拖了多久），
+/// `lastAt` 取最近的那个号（最后一次发生是什么时候）——三个数回答三个不同的问题，
+/// 各取自己那一头；一起取「最严重的那个号」会把「拖了多久」说小。
+fn merge_by_workflow<T: WorkflowAlert>(rows: &[T], kind: &str) -> Vec<Value> {
+    let mut by_wf: std::collections::BTreeMap<&str, Vec<&T>> = Default::default();
+    for r in rows {
+        by_wf.entry(r.workflow()).or_default().push(r);
+    }
+    by_wf.into_iter()
+        .map(|(workflow, rows)| {
+            let mut accounts: Vec<String> = rows.iter().map(|r| r.account().to_string()).collect();
+            accounts.sort();
+            accounts.dedup();
+            json!({
+                "kind": kind,
+                // 合并后的告警不属于某一个号：空串会被面板写成「空号」，
+                // 账号清单在 `accounts` 里，完整明细在 `entries` 里。
+                "account": Value::Null,
+                "accounts": accounts,
+                "workflow": workflow,
+                "script": Value::Null,
+                "streak": rows.iter().map(|r| r.streak()).max().unwrap_or(0),
+                "since": earliest_since(rows.iter().map(|r| r.since())),
+                "lastAt": rows.iter().map(|r| r.last_at()).max().unwrap_or(0),
+                "entries": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
 /// 四种告警合成一张清单：**按「拖了多久」升序**，最久的排最前。
 ///
 /// 为什么要在服务器做：面板原来自己 merge 四个数组、自己排序，于是「现在有几条待处理」
@@ -2574,8 +2701,9 @@ fn alert_kind_rank(kind: &str) -> u8 {
 /// 而两份规则迟早会排得不一样——那时候「面板说有 3 条」和「接口说有 4 条」都算真话。
 ///
 /// 只出结构、不出中文：`kind` 是枚举名，句子留在面板。以后加个通知渠道不用再翻译一遍。
-/// `entries` 是这条告警底下的原始几行（空转按工作流合并时会有多行，其余各一行），
-/// 面板要写「seq1 3 次、seq2 2 次」时不用回头去 `data.stalled` 里捞——那样又把规则拆成两份了。
+/// `entries` 是这条告警底下的原始几行：三种「账号 × 工作流」告警合并后会有多行，
+/// 跳过一个脚本只挂一行；面板要写「seq1 3 次、seq2 2 次」时不用回头去 `data.stalled`
+/// 里捞——那样又把规则拆成两份了。
 fn alerts_from(
     stalled: &[Stalled],
     skipping: &[SkippingBook],
@@ -2584,30 +2712,9 @@ fn alerts_from(
 ) -> Vec<Value> {
     let mut alerts: Vec<Value> = vec![];
 
-    // 空转按**工作流**合并：同一份脚本在六个号上一起卡住，是同一件事，
-    // 拆成六条只会把带子撑满、把真正不同的那几个问题挤到看不见。
-    // 这是原来面板里的规则，搬到这儿来——合并规则只留一份。
-    let mut by_wf: std::collections::BTreeMap<&str, Vec<&Stalled>> = Default::default();
-    for s in stalled {
-        by_wf.entry(s.workflow.as_str()).or_default().push(s);
-    }
-    for (workflow, rows) in by_wf {
-        let mut accounts: Vec<String> = rows.iter().map(|r| r.account.clone()).collect();
-        accounts.sort();
-        alerts.push(json!({
-            "kind": "stalled",
-            "account": Value::Null,
-            "accounts": accounts,
-            "workflow": workflow,
-            "script": Value::Null,
-            // 「连着几次」取最严重的那条号；`since` 取最早的那条——
-            // 带子要回答的是「这件事拖了多久」，不是「最勤快的那个号拖了多久」。
-            "streak": rows.iter().map(|r| r.streak).max().unwrap_or(0),
-            "since": rows.iter().map(|r| r.since).min().unwrap_or(0),
-            "lastAt": rows.iter().map(|r| r.last_at).max().unwrap_or(0),
-            "entries": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
-        }));
-    }
+    // 三组都按**工作流**合并：同一份工作流在六个号上一起卡住/一起没达标/一起没带预期，
+    // 是同一件事，拆成六条只会把带子撑满、把真正不同的那几个问题挤到看不见。
+    alerts.extend(merge_by_workflow(stalled, "stalled"));
 
     // 跳过连的是**脚本**，不挂账号：同一份脚本在不同号上跳，根子是同一个参数没给对。
     for b in skipping {
@@ -2624,33 +2731,8 @@ fn alerts_from(
         }));
     }
 
-    for u in unmet {
-        alerts.push(json!({
-            "kind": "unmet",
-            "account": u.account,
-            "accounts": [u.account],
-            "workflow": u.workflow,
-            "script": Value::Null,
-            "streak": u.streak,
-            "since": u.since,
-            "lastAt": u.last_at,
-            "entries": [u.to_json()],
-        }));
-    }
-
-    for m in missing {
-        alerts.push(json!({
-            "kind": "missing",
-            "account": m.account,
-            "accounts": [m.account],
-            "workflow": m.workflow,
-            "script": Value::Null,
-            "streak": m.streak,
-            "since": m.since,
-            "lastAt": m.last_at,
-            "entries": [m.to_json()],
-        }));
-    }
+    alerts.extend(merge_by_workflow(unmet, "unmet"));
+    alerts.extend(merge_by_workflow(missing, "missing"));
 
     // 排序：`since` 升序（拖得久的前面），同刻按种类、再按名字，
     // 保证同一份状态每次读出来顺序都一样（否则面板每 10 秒重排一次，看着在跳）。
@@ -4246,17 +4328,19 @@ mod tests {
             "计数和清单必须是同一个数，不能一个算分组前的、一个算分组后的"
         );
 
-        // ① 四组加总：空转先按工作流去重（那是合并规则），其余三组一条对一条
-        let stalled_wfs: std::collections::BTreeSet<&str> = ov["stalled"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x["workflow"].as_str().unwrap())
-            .collect();
-        let want = stalled_wfs.len()
+        // ① 四组加总：三种「账号 × 工作流」告警先按工作流去重（那是合并规则），跳过一条对一条
+        let distinct = |rows: &Value, field: &str| -> usize {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x[field].as_str().unwrap_or("").to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        let want = distinct(&ov["stalled"], "workflow")
             + ov["playbooks"]["flagged"].as_array().unwrap().len()
-            + ov["expects"]["flagged"].as_array().unwrap().len()
-            + ov["expects"]["missing"].as_array().unwrap().len();
+            + distinct(&ov["expects"]["flagged"], "workflow")
+            + distinct(&ov["expects"]["missing"], "workflow");
         assert_eq!(alerts.len(), want, "四组合起来不等于 alerts：{alerts:?}");
 
         // 四类都得在，种类名是给外面数数用的，不能写中文句子
@@ -4356,7 +4440,107 @@ mod tests {
         assert_eq!(mon[0]["lastAt"], 1_401);
     }
 
-    // ---- 总管健康度 ----
+    /// 「未达标」也按工作流合并：六个号同一条工作流全都没达到预期，就是**一行**。
+    ///
+    /// 上一轮只把空转按工作流合并过，未达标与缺预期仍是「账号 × 工作流」一条，
+    /// 于是六个号一起退化时带子变成六行几乎一样的话——横墙换成了竖墙。
+    /// 合并规则必须与空转完全一致：`accounts` 排好序、`streak` 取最严重的号、
+    /// `since` 取最早的号；底下 `entries` 一行一个号，明细不丢。
+    #[test]
+    fn unmet_is_one_alert_per_workflow_and_lists_every_account() {
+        let s = tmp_store("alerts-unmet-merge");
+        let accounts = ["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"];
+        for a in accounts {
+            s.upsert_account(account(a, "node-a", "automation"));
+        }
+        // 每个号连着三条未达标；seq6 四条（最严重），seq2 起点最早（100 结束 → 101）
+        for (i, a) in accounts.iter().enumerate() {
+            let base = if *a == "seq2" { 100 } else { 1_000 + i as i64 * 100 };
+            for n in 1..=3 {
+                expect_task(&s, &format!("{a}-daily-{n}"), a, 9_000, base + n * 10);
+            }
+        }
+        expect_task(&s, "seq6-daily-4", "seq6", 9_000, 2_000);
+
+        let ov = s.overview();
+        let daily: Vec<&Value> = ov["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "unmet" && a["workflow"] == "daily")
+            .collect();
+        assert_eq!(daily.len(), 1, "六个号同一条工作流只该有一条告警：{daily:?}");
+        assert_eq!(
+            daily[0]["accounts"],
+            json!(["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"]),
+            "账号清单要排好序、一个都不能少"
+        );
+        assert_eq!(daily[0]["streak"], 4, "连着几条取最严重的那个号");
+        assert_eq!(daily[0]["since"], 111, "起点取最早的那个号（seq2 的第一条结束于 111）");
+        assert_eq!(daily[0]["lastAt"], 2_001, "最近一次取最晚的那个号");
+        assert_eq!(daily[0]["entries"].as_array().unwrap().len(), 6, "明细一行一个号");
+        // 六行原样留着，面板要写「哪个号几次」时不用回头捞
+        assert!(daily[0]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["account"] == "seq6" && e["streak"] == 4));
+        // 合并后的告警不属于某一个号
+        assert_eq!(daily[0]["account"], Value::Null);
+        // 原来的四组数组照旧逐号一行（合并不动它们，只动 `alerts`）
+        assert_eq!(ov["expects"]["flagged"].as_array().unwrap().len(), 6);
+    }
+
+    /// 「缺预期」同上：六个号都没带 expect，是一件事，不是六件。
+    ///
+    /// 这一条同时钉住「合并之后 `since` 不许被 0 拖走」：其中一条老数据没记起点，
+    /// 合并后的起点仍取那条**最早的真起点**，否则拖了三天的告警会被写成「起点未记录」
+    /// 并沉到带子最末——合并反而把它藏起来了。
+    #[test]
+    fn missing_expect_is_one_alert_per_workflow_too() {
+        let s = tmp_store("alerts-missing-merge");
+        let accounts = ["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"];
+        for a in accounts {
+            s.upsert_account(account(a, "node-a", "automation"));
+        }
+        for (i, a) in accounts.iter().enumerate() {
+            let base = if *a == "seq4" { 100 } else { 1_000 + i as i64 * 100 };
+            for n in 1..=3 {
+                // 故意不带 expect：`task()` 的动作里有 `observe_status`，所以判得动
+                let id = format!("{a}-daily-{n}");
+                s.enqueue(task(&id, a), base + n * 10);
+                s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + n * 10 + 1);
+            }
+        }
+
+        let ov = s.overview();
+        let daily: Vec<&Value> = ov["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "missing" && a["workflow"] == "daily")
+            .collect();
+        assert_eq!(daily.len(), 1, "六个号同一条工作流只该有一条告警：{daily:?}");
+        assert_eq!(
+            daily[0]["accounts"],
+            json!(["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"])
+        );
+        assert_eq!(daily[0]["streak"], 3);
+        // seq4 的 base 是 100，三条结束于 111 / 121 / 131；`since` 是这一串的**第一条**，
+        // 所以是 111——不是最近那条 131。写成 131 就把「拖了多久」说小了 20 秒。
+        assert_eq!(daily[0]["since"], 111, "起点取最早的那个号的第一条（seq4 结束于 111）");
+        assert_eq!(daily[0]["entries"].as_array().unwrap().len(), 6);
+        assert_eq!(daily[0]["account"], Value::Null);
+
+        // 起点兜底：其中一个号没有起点时，合并结果仍要有真起点，不许变成 0
+        assert_eq!(
+            earliest_since([0, 50, 0, 70].into_iter()),
+            50,
+            "零是「没记起点」，不能把同组里真正的起点一起拖成零"
+        );
+        assert_eq!(earliest_since([0, 0].into_iter()), 0, "全都没记起点才给零");
+    }
+
 
     /// 新装的第一份状态必须拿到默认额度（48），不能是 0。
     ///

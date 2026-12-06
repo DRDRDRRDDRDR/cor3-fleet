@@ -175,6 +175,15 @@ async function load(){
   // 否则「现在有几条待处理」会随着谁在哪儿数而变，两边迟早对不上。
   // 这里只负责把结构写成中文——`kind` 是枚举名，句子是人话。
   const alerts = data.alerts || [];
+  // 合并后的告警不属于某一个号：`account` 是 null，账号清单在 `accounts` 里。
+  // 两个号以内直接列名字；再多就列前两个 + 一共几个号——六个号的名字全写出来，
+  // 那条「什么时候该动手」的信息会被一串 ID 淹掉，完整清单在 `entries` 与悬停里。
+  const whoText = a => {
+    const as = a.accounts || [];
+    if (!as.length) return '某个号';
+    if (as.length <= 2) return as.join('、');
+    return as.slice(0, 2).join('、') + ' 等 ' + as.length + ' 个号';
+  };
   // 每条的**处置**（该去改什么）。句子在这儿，`kind` 是枚举名——服务器只出结构。
   // 「拖了多久」不再夹在句子中间，统一挪到行尾右对齐：一列时间对齐了才扫得动。
   const alertText = a => {
@@ -192,13 +201,13 @@ async function load(){
     }
     if (a.kind === 'unmet') {
       const m = (e0.metrics || []).length ? '（' + esc(e0.metrics.join('、')) + '）' : '';
-      return '<b>未达标</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
-        ' 条没达到预期' + m + '；任务没失败也没停发';
+      return '<b>未达标</b> ' + esc(a.workflow) + '（' + esc(whoText(a)) + '）连续 ' +
+        (a.streak||0) + ' 条没达到预期' + m + '；任务没失败也没停发';
     }
     if (a.kind === 'missing') {
       const r = (e0.reads || []).length ? '（' + esc(e0.reads.join('、')) + ' 读得到数）' : '';
-      return '<b>缺预期</b> ' + esc(a.account) + ' 的 ' + esc(a.workflow) + ' 连续 ' + (a.streak||0) +
-        ' 条没带 expect' + r + '；判定因此空转，看提示词第 7 条';
+      return '<b>缺预期</b> ' + esc(a.workflow) + '（' + esc(whoText(a)) + '）连续 ' +
+        (a.streak||0) + ' 条没带 expect' + r + '；判定因此空转，看提示词第 7 条';
     }
     // 不认识的种类照样列出来：宁可显示一个生名字，也别让「说是 4 条、只看见 3 条」
     return '<b>' + esc(a.kind) + '</b> ' + esc(a.workflow || a.script || a.account || '');
@@ -675,9 +684,17 @@ mod tests {
             "<b>未达标</b>",
             "没达到预期",
             "没采纳提示词",
+            // 服务器把同一条工作流的六个号合并成一条，面板写「daily（seq1、seq2 等 6 个号）」，
+            // 不能再回头用 `a.account`——合并后它是 null，会写成「null 的 daily」
+            "const whoText = a =>",
+            "esc(whoText(a))",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
+        assert!(
+            !PAGE.contains("esc(a.account) + ' 的 '"),
+            "合并后的告警不再属于某个号，别再按单个账号写这句话"
+        );
         // 和跳过一样，横幅不能把未达标说成失败——它得明说「任务没失败也没停发」
         assert!(
             PAGE.contains("任务没失败也没停发"),
@@ -697,6 +714,7 @@ mod tests {
             "没带 expect",
             "读得到数",
             "提示词第 7 条",
+            "esc(whoText(a))",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
