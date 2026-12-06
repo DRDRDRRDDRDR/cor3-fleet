@@ -104,6 +104,17 @@ pub struct TaskRow {
     pub finished_at: Option<i64>,
     #[serde(default)]
     pub node_id: Option<String>,
+    /// 这条任务**开始时**的余额，给 `expect.than: "before"` 当基准。
+    ///
+    /// 不能拿账号的 `last_status.credits` 代替：那是**上一次任务结束时**的读数，
+    /// 两条任务之间可能隔了几小时、中间跑过别的活。用它会把这个任务之前赚的钱
+    /// 算进这个任务头上——`valuable-seller` 跑完看到余额涨了，涨的却是上一个
+    /// `auto-jobs` 的收益，于是「卖货有效」被误判成立。
+    ///
+    /// 任务开始时账号可能还没被读过（新号第一次），那就是 `None`；
+    /// `eval_expect` 遇到 `None` 会记 `met: null`（判不出来），不会瞎判。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_credits: Option<i64>,
 }
 
 impl TaskRow {
@@ -814,6 +825,9 @@ impl Store {
                 started_at: None,
                 finished_at: None,
                 node_id: None,
+                // 入队时不快照：排队期间账号可能还在跑别的任务，
+                // 真正的「开始时余额」要在 `claim_for_node` 转 running 那一刻取。
+                before_credits: None,
             };
             db.tasks.insert(task.id.clone(), row.clone());
             row
@@ -860,6 +874,15 @@ impl Store {
                     row.started_at = Some(now);
                     row.attempts += 1;
                     row.node_id = Some(node_id.to_string());
+                    // 快照「此刻」的余额当 expect 的基准。取账号当前的 last_status：
+                    // 一条任务开始前，账号刚跑完的上一条任务已经把最新读数写进去了，
+                    // 所以这就是本任务真正的起点。排队期间账号若还在跑别的活，
+                    // 那些收益不该算到这条任务头上——这也是为什么不在 enqueue 时取。
+                    row.before_credits = db
+                        .accounts
+                        .get(&c.task.account)
+                        .and_then(|a| a.last_status.as_ref())
+                        .map(|s| s.credits);
                 }
                 if let Some(a) = db.accounts.get_mut(&c.task.account) {
                     a.state = "running".into();
@@ -893,11 +916,24 @@ impl Store {
             // 之后再读拿到的就是「刚写进去的新值」——`{"op":">","than":"before"}` 会变成自己跟自己比，
             // 于是一条「余额没涨」的任务也被判成达标。这个坑只有在 `finish_task` 里走一遍才看得见，
             // 直接测 `eval_expect` 是测不出来的（它拿到的前值是外面给的）。
+            //
+            // **优先用任务自己的快照**（`claim_for_node` 转 running 时取的），
+            // 只有老任务没有这个字段时才退回账号的 `last_status`。
+            // 两者的区别是真实的：`last_status` 是「上一条任务结束时」的数，
+            // 两条任务之间隔了几小时、中间可能跑过别的活；拿它当基准会把别人赚的钱
+            // 算到这条任务头上（`valuable-seller` 跑完看到余额涨了，涨的却是上一个
+            // `auto-jobs` 的收益）。老任务没快照是因为那时候还没有这个字段，
+            // 退回旧口径至少不比以前更差。
             let before_credits = db
-                .accounts
-                .get(&account)
-                .and_then(|a| a.last_status.as_ref())
-                .map(|s| s.credits);
+                .tasks
+                .get(task_id)
+                .and_then(|t| t.before_credits)
+                .or_else(|| {
+                    db.accounts
+                        .get(&account)
+                        .and_then(|a| a.last_status.as_ref())
+                        .map(|s| s.credits)
+                });
 
             // 账本：observe_status 的回执里若带 credits 与 renown，记一笔
             if let Some(c) = result.get("credits").and_then(Value::as_i64) {
@@ -3024,6 +3060,105 @@ mod tests {
         assert_eq!(got("t3")["expectMet"]["met"], false, "5200 → 5100 是跌了");
         // 前值不许被「这条任务自己写进去的余额」顶掉：涨的那条要能看到 5000 这个基数
         assert_eq!(got("t2")["expectMet"]["details"][0]["than"], json!(5000.0));
+    }
+
+    /// `than: "before"` 取的是**本任务开始那一刻**的余额，不是账号上一次任务的读数。
+    ///
+    /// 两者的差别是真的：`valuable-seller` 每 6 小时跑一次，跑之前 5 小时里
+    /// `auto-jobs` 可能已经赚了 3000 CR。若拿「上一条任务的读数」当基准，
+    /// 卖货这条会因为余额比 5 小时前高而判成达标——**涨的钱根本不是卖货赚的**，
+    /// 但账面上看起来「卖货有效」。
+    ///
+    /// 这个 bug 之前没暴露，是因为生产快照里从来没有带 expect 的任务
+    /// （节点一直没起，调度器派的任务没跑过）。但只要跑起来，第一条 `valuable-seller` 就会撞上。
+    #[test]
+    fn before_credits_is_snapshotted_when_the_task_starts() {
+        let s = tmp_store("expect-snapshot");
+        s.upsert_account(account("seqS", "node-a", "automation"));
+
+        // 先跑一条 auto-jobs，把余额从 0 拉到 10000。
+        // 注意必须走 claim_for_node：`last_status` 只在 finish_task 里写，
+        // 而 finish_task 要求任务已经被领着跑过（否则 started_at 为空，
+        // 账本那边的口径也不对）。
+        let mut warm = task("seqS-auto-jobs-1", "seqS");
+        warm.kind = TaskKind::Daily;
+        s.enqueue(warm, 100);
+        assert!(s.claim_for_node("node-a", 100, 60).is_some(), "预热任务要能领走");
+        s.finish_task(
+            "seqS-auto-jobs-1",
+            TaskState::Done,
+            json!({"credits": 10000}),
+            vec![],
+            101,
+        );
+        assert_eq!(
+            s.account("seqS").and_then(|a| a.last_status).map(|s| s.credits),
+            Some(10000),
+            "预热之后账号读数应当是 10000，否则下面的快照取不到东西"
+        );
+
+        // 再跑一条 valuable-seller：开始时余额已经是 10000
+        let mut sell = task("seqS-valuable-seller-1", "seqS");
+        sell.kind = TaskKind::Market;
+        sell.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]}));
+        s.enqueue(sell, 200);
+        let claimed = s.claim_for_node("node-a", 200, 60);
+        assert!(claimed.is_some(), "第二条任务要能被领走");
+        // 卖完只涨了 50（自己赚的），余额 10050
+        s.finish_task(
+            "seqS-valuable-seller-1",
+            TaskState::Done,
+            json!({"credits": 10050}),
+            vec![],
+            201,
+        );
+
+        let row = s
+            .tasks()
+            .into_iter()
+            .find(|r| r.task.id == "seqS-valuable-seller-1")
+            .expect("找不到卖货任务");
+        // 基准必须是 10000（本任务开始时），而不是 0 或别的什么
+        assert_eq!(
+            row.before_credits,
+            Some(10000),
+            "开始时余额快照错了：应取 claim 那一刻账号的读数"
+        );
+        assert_eq!(
+            row.result["expectMet"]["details"][0]["than"],
+            json!(10000.0),
+            "判定用的基准必须是 10000"
+        );
+        assert_eq!(
+            row.result["expectMet"]["met"],
+            true,
+            "10000 → 10050 是自己赚的 50，应当达标"
+        );
+
+        // 反证：这条任务自己一分没赚（余额仍是 10000），基准若取错成 0 就会误判达标
+        let mut idle = task("seqS-valuable-seller-2", "seqS");
+        idle.kind = TaskKind::Market;
+        idle.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]}));
+        s.enqueue(idle, 300);
+        s.claim_for_node("node-a", 300, 60);
+        s.finish_task(
+            "seqS-valuable-seller-2",
+            TaskState::Done,
+            json!({"credits": 10050}),
+            vec![],
+            301,
+        );
+        let row2 = s
+            .tasks()
+            .into_iter()
+            .find(|r| r.task.id == "seqS-valuable-seller-2")
+            .expect("找不到第二条卖货任务");
+        assert_eq!(row2.before_credits, Some(10050));
+        assert_eq!(
+            row2.result["expectMet"]["met"],
+            false,
+            "余额没动就是没达标，不许因为「比很久以前高」而误判"
+        );
     }
 
     /// 判定结果以前只躺在单条任务的 result 里，面板把 result 截到 90 字符就看不见了。

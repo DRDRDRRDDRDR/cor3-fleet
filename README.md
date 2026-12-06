@@ -335,6 +335,19 @@ curl -X POST http://127.0.0.1:27070/api/admin/tasks \
 3. **节点在线与否决定风险**：`node-b` 在线时，调度器派的 `collect-all` / `refresh-markets`
    会**真的写账号**。没盯着的时候宁可先 `paused=true`。
 
+### expect 的 `than: "before"` 现在有明确口径
+
+判定基准是**本任务开始那一刻**的余额（`TaskRow.before_credits`，在 `claim_for_node`
+转 `running` 时快照），不是账号上一次任务的读数。
+
+这两者差得很远：`valuable-seller` 每 6 小时跑一次，中间的 `auto-jobs` 可能已经赚了几千 CR。
+拿旧读数当基准，卖货会因为「余额比几小时前高」被判达标，而涨的钱其实与卖货无关。
+**看账本时别只看 `met`**：一条 `met: true` 只说明「余额比本任务开始时多了」，
+不说明「是这件事赚的」。真要归因，得对着 `delta` 与同期别的任务一起看。
+
+老任务（`e595768` 之前入队的）没有这个字段，判定会退回旧口径——退回去至少不比以前差，
+但那些任务的 `met` 可信度低，别用它们下结论。
+
 ## 构建
 
 需要 Rust 1.80 以上。本机是 `x86_64-pc-windows-gnu` 工具链，如果出现 `dlltool could not create import library`，说明缺少 binutils 的 `as.exe`：把 mingw binutils 的 `as.exe` 与 `ld.exe` 放进 PATH 即可。
@@ -1106,6 +1119,28 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 ## 进度
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
+
+- 2026-12-07 03:20 **修掉 `expect` 基准取错的真 bug：`than: "before"` 一直拿「上一次任务的读数」当基准**。
+  原来 `finish_task` 里 `before_credits` 取的是账号的 `last_status.credits`——
+  那是**上一条任务结束时**的数，两条任务之间可能隔几小时、中间跑过别的活。
+  后果是真实的：`valuable-seller` 每 6 小时跑一次，跑之前那 5 小时里 `auto-jobs`
+  可能已经赚了 3000 CR；拿 5 小时前的数当基准，卖货这条会因为「余额比那时高」
+  判成达标——**涨的钱根本不是卖货赚的**，但账面上看起来「卖货有效」。
+  修法：`TaskRow` 加 `before_credits`，在 `claim_for_node` 把任务转 `running` 的那一刻
+  快照账号当前读数（那时候上一条任务正好写完结果，就是本任务真正的起点）。
+  `finish_task` 优先用这个快照，只有老任务没有这个字段时才退回 `last_status`。
+  为什么不在 `enqueue` 时取：排队期间账号可能还在跑别的活，那些收益同样不该算进来。
+  **这个 bug 之前没暴露**，是因为生产快照里从来没有带 `expect` 的任务——
+  节点一直没起，调度器派的任务一条都没跑过。只要跑起来，第一条 `valuable-seller` 就会撞上。
+  新增 `before_credits_is_snapshotted_when_the_task_starts`：造「先跑 auto-jobs 把余额拉到
+  10000，再跑卖货只涨 50」的场景，钉住基准必须是 10000 而不是 0；
+  并反证「余额一分没动时不许判达标」。
+  测试 212 → **213**，零 warning。反证过：把 `claim` 里的快照去掉，新测试立刻变红
+  （`left: None, right: Some(10000)`）。
+  真机冒烟（临时服务器 18560 + 真节点连 seq1）：预热读一次 `credits=21047`，
+  再跑一条带 `credits > before` 但只读不写余额的任务 →
+  `beforeCredits=21047`、`than: 21047`、`met: false`，**正确判为未达标**
+  （不是之前那种 `null` 判不出来，也不是误判达标）。未写任何账号。
 
 - 2026-12-07 02:00 **让「收远征给不给余额」这个问题以后能被回答**。这个问题悬了很久，
   上一轮才发现真正原因不是没人去看，而是**看了也没数据**：调度器的 `collect-all` job
