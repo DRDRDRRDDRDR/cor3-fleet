@@ -588,6 +588,11 @@ impl Executor {
                 }
             }
             Action::HelperCall { func, args } => {
+                // 少传参数不会报错：拼出来的 WS 消息只是缺一段，服务端收到畸形帧静默丢弃，
+                // 页面函数照样返回 true。所以在这里再挡一次——总管直接下发的任务
+                // 不经过脚本解析，这条是它唯一的防线。
+                Action::check_helper_args(func, args)
+                    .map_err(|e| anyhow!("{e}"))?;
                 let list = match args {
                     Value::Null => "[]".to_string(),
                     Value::Array(a) => serde_json::to_string(a)?,

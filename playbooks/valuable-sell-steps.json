@@ -1,5 +1,5 @@
 {
-  "note": "动作细版卖货：先扫值钱文件与日志、取可卖清单、再批量卖，前后各一个余额读数。四个函数名来自旧项目交接文档，未在当前版本核对；确认前不要放进总管清单。这一步会真的卖东西，第一次核对请先用只读的 status-snapshot 确认页面在游戏里，再手工下发一次。",
+  "note": "动作细版卖货：先扫值钱文件与日志、取可卖清单、再批量卖，前后各一个余额读数。四个函数名与参数形状已在 2026-12-06 于 seq1 真号页面只读核对：__cor3ValuableFileSearch(serverId) / __cor3ValuableLogSearch(serverId) / __cor3ValuableGetSellableItems(marketId) / __cor3ValuableSellItems(marketId, items)。**参数形状修过一次**：老版本这四个全按无参调用，serverId / marketId / items 全是 undefined，卖货一步都发不出去。marketId 是类型定义 ID（六号同为 019d3ea4-85bd-7389-904d-8f7c85841134）；serverId 是账号自己的服务器 ID、items 是要卖的条目数组，这两个随账号变，用 ${serverId} / ${items} 占位，调用方不给就整步跳过。仍留在 pending：函数名已核，但**会真的卖东西**，执行效果没验过，没人看着不能自己跑。",
   "pending": [
     "__cor3ValuableFileSearch",
     "__cor3ValuableLogSearch",
@@ -8,13 +8,13 @@
   ],
   "steps": [
     { "do": "observe_status" },
-    { "do": "helper_call", "fn": "__cor3ValuableFileSearch" },
+    { "do": "helper_call", "fn": "__cor3ValuableFileSearch", "args": ["${serverId}"] },
     { "do": "wait", "ms": 3000 },
-    { "do": "helper_call", "fn": "__cor3ValuableLogSearch" },
+    { "do": "helper_call", "fn": "__cor3ValuableLogSearch", "args": ["${serverId}"] },
     { "do": "wait", "ms": 3000 },
-    { "do": "helper_call", "fn": "__cor3ValuableGetSellableItems" },
+    { "do": "helper_call", "fn": "__cor3ValuableGetSellableItems", "args": ["019d3ea4-85bd-7389-904d-8f7c85841134"] },
     { "do": "observe_shot", "tag": "sellable-before" },
-    { "do": "helper_call", "fn": "__cor3ValuableSellItems" },
+    { "do": "helper_call", "fn": "__cor3ValuableSellItems", "args": ["019d3ea4-85bd-7389-904d-8f7c85841134", "${items}"] },
     { "do": "wait", "ms": 10000 },
     { "do": "observe_status" },
     { "do": "observe_shot", "tag": "sellable-after" }

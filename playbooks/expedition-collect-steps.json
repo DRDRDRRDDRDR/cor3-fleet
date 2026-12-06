@@ -1,5 +1,5 @@
 {
-  "note": "动作细版远征收取：先请求远征与佣兵，等一会儿再一键收取，前后各一个余额读数。三个函数名来自旧项目交接文档，未在当前版本核对；请求那两个分开调用，是为了在回执里看出到底是远征没刷新出来还是佣兵没刷新出来。",
+  "note": "动作细版远征收取：先请求远征与佣兵，等一会儿再按远征 ID 收取，前后各一个余额读数。三个函数名与参数形状已在 2026-12-06 于 seq1 真号页面只读核对：__cor3RequestExpeditions() 无参 / __cor3RequestMercenaries(marketId, callback) 两个都可省（内部有兜底 marketId）/ __cor3CollectAll(expeditionId) **必须给远征 ID**——它按 ID 收，不是「收全部」，名字有误导性，传 null 会被拼成字符串 \"null\" 发出去。所以远征 ID 用 ${expeditionId} 占位，调用方不给就整步跳过。请求那两个分开调用，是为了在回执里看出到底是远征没刷新出来还是佣兵没刷新出来。注意：**上一版脚本把 __cor3CollectAll 写成无参调用，等于每轮都发一条畸形 WS 消息然后静默失败**，这次一并修掉。",
   "pending": [
     "__cor3RequestExpeditions",
     "__cor3RequestMercenaries",
@@ -9,9 +9,9 @@
     { "do": "observe_status" },
     { "do": "helper_call", "fn": "__cor3RequestExpeditions" },
     { "do": "wait", "ms": 3000 },
-    { "do": "helper_call", "fn": "__cor3RequestMercenaries" },
+    { "do": "helper_call", "fn": "__cor3RequestMercenaries", "args": ["019d3ea4-85bd-7389-904d-8f7c85841134"] },
     { "do": "wait", "ms": 8000 },
-    { "do": "helper_call", "fn": "__cor3CollectAll" },
+    { "do": "helper_call", "fn": "__cor3CollectAll", "args": ["${expeditionId}"] },
     { "do": "wait", "ms": 5000 },
     { "do": "observe_status" },
     { "do": "observe_shot", "tag": "collect-after" }

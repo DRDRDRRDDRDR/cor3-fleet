@@ -96,6 +96,67 @@ impl Action {
         "keep_alive",
     ];
 
+    /// `helper_call` 的必需参数个数（按位置）。
+    ///
+    /// **为什么要有这张表**：这些函数的签名是 `(marketId, jobId)` 这种**按位置**传参的，
+    /// 少传一个不会抛错——拼出来的 WS 消息只是缺一段，服务端收到一条畸形帧就静默丢弃，
+    /// 页面函数照样返回 `true`，于是任务记成 done、账本上什么都没发生。
+    /// 2026-12-06 核对真实签名时就是这么发现的：`__cor3AutoJobTake` 原本只传 `["${jobId}"]`，
+    /// 单号被塞进 `marketId` 的位置，`jobId` 是 `undefined`——跑了多久都看不出来。
+    ///
+    /// 表里只写**必需**的个数，可选参数不列。名字不在这张表里的（扩展将来新增的）
+    /// 不拦，只在脚本解析时按已知签名校验，避免把新函数堵死。
+    pub const HELPER_MIN_ARGS: [(&'static str, usize); 9] = [
+        ("__cor3AutoJobGetMarketOptions", 1),
+        ("__cor3AutoJobTake", 2),
+        ("__cor3AutoJobComplete", 2),
+        ("__cor3ValuableFileSearch", 1),
+        ("__cor3ValuableLogSearch", 1),
+        ("__cor3ValuableGetSellableItems", 1),
+        ("__cor3ValuableSellItems", 2),
+        ("__cor3RequestMercenaries", 1),
+        ("__cor3CollectAll", 1),
+    ];
+
+    /// 这个函数至少要有几个位置参数；不认识的名字返回 `None`。
+    pub fn helper_min_args(func: &str) -> Option<usize> {
+        Self::HELPER_MIN_ARGS
+            .iter()
+            .find(|(n, _)| *n == func)
+            .map(|(_, n)| *n)
+    }
+
+    /// 按位置数一下 `args` 给了几个。`null` 算零个，单个非数组值算一个。
+    ///
+    /// 与执行器里 `Promise.resolve(window[f](...list))` 的拼装规则保持一致：
+    /// 它把 `null` 拼成 `[]`、数组展开、其它值包成 `[x]`。这里必须按同一套规则数，
+    /// 否则「校验说够了、执行时其实是空的」这种错位比不校验更糟。
+    pub fn helper_arg_count(args: &Value) -> usize {
+        match args {
+            Value::Null => 0,
+            Value::Array(a) => a.len(),
+            _ => 1,
+        }
+    }
+
+    /// 校验一条 `helper_call` 的参数够不够，返回给写脚本的人看的错误。
+    ///
+    /// 只在**参数已经填完**之后调用（`fill_args` 之后）：占位符还没填时步数会被整步跳过，
+    /// 那种情况由执行器自己处理，不该在这里报错。
+    pub fn check_helper_args(func: &str, args: &Value) -> Result<(), String> {
+        let Some(need) = Self::helper_min_args(func) else {
+            return Ok(());
+        };
+        let got = Self::helper_arg_count(args);
+        if got < need {
+            return Err(format!(
+                "{func} 需要 {need} 个位置参数（真实签名如此），这条只给了 {got} 个：\
+                 少传不会报错，只会发出一条畸形 WS 消息然后静默什么都不做"
+            ));
+        }
+        Ok(())
+    }
+
     /// 只观察、不改变游戏状态的动作。
     pub fn is_observation(&self) -> bool {
         matches!(
@@ -766,6 +827,11 @@ fn validate_steps(value: Value, policy: &GuardPolicy) -> Result<Vec<Action>, Str
                 "第 {i} 步又调用脚本 {inner}：脚本不许套脚本（执行器没有递归上限）"
             ));
         }
+        // 参数个数按**声明**数：占位符也算给了一个，因为 `fill_args` 会在调用时填上；
+        // 没填上的步骤会被整步跳过，那是另一种情况，不该在这里报。
+        if let Action::HelperCall { func, args } = step {
+            Action::check_helper_args(func, args).map_err(|e| format!("第 {i} 步：{e}"))?;
+        }
         check_action(step, policy).map_err(|e| format!("第 {i} 步：{e}"))?;
     }
     Ok(steps)
@@ -1081,17 +1147,22 @@ mod tests {
 
     #[test]
     fn playbook_accepts_real_shaped_script() {
+        // 参数形状按 2026-12-06 核对到的真实签名：`__cor3AutoJobTake(marketId, jobId)`。
+        // 老版本这里写的是单参 `["${jobId}"]`——那是错的，单号会被塞进 marketId 的位置。
         let raw = r#"[
             {"do":"observe_status"},
             {"do":"ext_trigger","kind":"refresh_markets"},
             {"do":"wait","ms":20000},
-            {"do":"helper_call","fn":"__cor3AutoJobTake","args":["${jobId}"]}
+            {"do":"helper_call","fn":"__cor3AutoJobTake","args":["019d3ea4-85bd-7389-904d-8f7c85841134","${jobId}"]}
         ]"#;
         let steps = validate_playbook(raw, &policy()).expect("合法脚本不该被拒");
         assert_eq!(steps.len(), 4);
         // 解析出来的就是执行器要跑的东西，参数占位原样留着等调用方填
         match &steps[3] {
-            Action::HelperCall { args, .. } => assert_eq!(args, &serde_json::json!(["${jobId}"])),
+            Action::HelperCall { args, .. } => assert_eq!(
+                args,
+                &serde_json::json!(["019d3ea4-85bd-7389-904d-8f7c85841134", "${jobId}"])
+            ),
             other => panic!("动作变了：{other:?}"),
         }
     }
@@ -1149,10 +1220,11 @@ mod tests {
     /// 对象形式：备注与待核实清单都要读出来，`--check` 与服务器靠它决定「派不派」。
     #[test]
     fn annotated_playbook_carries_note_and_pending() {
+        // 参数按真实签名给够两个：这条测的是 note/pending 的解析，不该被参数校验绊住
         let raw = r#"{
             "note": "  函数名来自旧交接文档，没在当前版本上验过  ",
             "pending": ["__cor3ValuableSellItems","__cor3ValuableSellItems"],
-            "steps": [{"do":"helper_call","fn":"__cor3ValuableSellItems","args":[]}]
+            "steps": [{"do":"helper_call","fn":"__cor3ValuableSellItems","args":["019d3ea4-85bd-7389-904d-8f7c85841134","${items}"]}]
         }"#;
         let f = parse_playbook(raw, &policy()).expect("对象形式该能解析");
         assert_eq!(f.steps.len(), 1);
@@ -1262,5 +1334,67 @@ mod tests {
     fn args_snapshot_of_missing_args_is_empty_object() {
         assert_eq!(args_snapshot(&Value::Null), json!({}));
         assert_eq!(args_snapshot(&json!({})), json!({}));
+    }
+
+    /// 位置参数数不对必须当场拒，不能发一条畸形 WS 消息然后静默无事发生。
+    ///
+    /// 这是 2026-12-06 在真号页面上核对签名时才发现的：`__cor3AutoJobTake(marketId, jobId)`
+    /// 原来只传了 `["${jobId}"]`，单号被塞进 `marketId` 的位置、`jobId` 是 `undefined`，
+    /// 拼出来的帧服务端直接丢弃，页面函数还照样返回 `true`——任务记成 done，账本上一个数都没动。
+    #[test]
+    fn helper_call_rejects_too_few_positional_args() {
+        // 两个必需参数，只给一个：拒
+        let err = Action::check_helper_args("__cor3AutoJobTake", &json!(["JOB-1"])).unwrap_err();
+        assert!(err.contains("需要 2 个位置参数"), "{err}");
+        assert!(err.contains("畸形 WS"), "要说清后果，否则看的人以为只是风格问题：{err}");
+        // 给够两个：过
+        assert!(Action::check_helper_args("__cor3AutoJobTake", &json!(["M", "JOB-1"])).is_ok());
+        // null / 缺失 = 零个
+        assert!(Action::check_helper_args("__cor3AutoJobTake", &Value::Null).is_err());
+        // 单个非数组值按一个算，与执行器 `[{}]` 的拼法一致
+        assert!(Action::check_helper_args("__cor3AutoJobGetMarketOptions", &json!("M")).is_ok());
+        assert!(Action::check_helper_args("__cor3ValuableSellItems", &json!("M")).is_err());
+        // 不认识的函数不拦：扩展将来加新函数时，别把它堵死
+        assert!(Action::check_helper_args("__cor3SomethingNew", &Value::Null).is_ok());
+        // 无参函数不在这张表里，也就不拦
+        assert!(Action::check_helper_args("__cor3RequestExpeditions", &Value::Null).is_ok());
+    }
+
+    /// 脚本在**解析阶段**就要拦参数不够的 `helper_call`，不能等到真跑。
+    ///
+    /// `--check` 与节点执行器走的是同一个 `validate_playbook`，所以这条绿了，
+    /// 部署时 `--check` 也会当场点名，而不是等六个号跑一轮才发现什么都没发生。
+    #[test]
+    fn playbook_parse_rejects_helper_call_with_missing_args() {
+        let bad = r#"{"steps":[
+            {"do":"observe_status"},
+            {"do":"helper_call","fn":"__cor3AutoJobTake","args":["${jobId}"]}
+        ]}"#;
+        let err = parse_playbook(bad, &GuardPolicy::default()).unwrap_err();
+        assert!(err.contains("第 1 步"), "要指出是第几步：{err}");
+        assert!(err.contains("需要 2 个位置参数"), "{err}");
+
+        // 给够两个（含占位符）就过：占位符在解析时算「给了一个」，执行时才决定填不填
+        let good = r#"{"steps":[
+            {"do":"observe_status"},
+            {"do":"helper_call","fn":"__cor3AutoJobTake","args":["019d3ea4-85bd-7389-904d-8f7c85841134","${jobId}"]}
+        ]}"#;
+        assert!(parse_playbook(good, &GuardPolicy::default()).is_ok());
+    }
+
+    /// 仓库里那三份 `-steps` 脚本的参数形状必须与真实签名对得上。
+    ///
+    /// 这条钉的是**已经核过的事实**：2026-12-06 在 seq1 真号页面读出的签名是
+    /// `__cor3AutoJobTake(marketId, jobId)` 这类两参形式。谁把它们改回单参、
+    /// 或者把 `marketId` 换成一个不像 ID 的东西，这里会先失败。
+    #[test]
+    fn repo_step_scripts_pass_helper_arg_check() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        for name in ["market-refresh-steps", "valuable-sell-steps", "expedition-collect-steps"] {
+            let raw = std::fs::read_to_string(dir.join(format!("{name}.json")))
+                .unwrap_or_else(|e| panic!("读不到 {name}.json：{e}"));
+            parse_playbook(&raw, &GuardPolicy::default())
+                .unwrap_or_else(|e| panic!("{name}.json 不合规：{e}"));
+        }
     }
 }

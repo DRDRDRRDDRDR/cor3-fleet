@@ -77,23 +77,54 @@ curl -X POST http://<服务器>:8421/api/admin/tasks \
 
 ## 函数名清单
 
-下面这些名字来自旧项目的交接文档，**没有在当前游戏版本上逐个验证**：
+下面这些名字**已于 2026-12-06 在 seq1 真号页面上核对过**：11 个名字全部存在，签名与参数如下。
+（认证方式：CDP 连 `os.cor3.gg`，`Object.keys(window).filter(k=>k.startsWith('__cor3'))` 导出 94 个名字，
+再 `String(fn)` 读每个函数的形参表。）
 
-| 函数 | 用在哪个脚本 |
-|---|---|
-| `__cor3RefreshAllMarketsSequential` | `market-refresh-steps` |
-| `__cor3AutoJobGetMarketOptions` | `market-refresh-steps` |
-| `__cor3AutoJobTake`（参数按位置传单号） | `market-refresh-steps` |
-| `__cor3AutoJobComplete`（同上） | `market-refresh-steps` |
-| `__cor3ValuableFileSearch` | `valuable-sell-steps` |
-| `__cor3ValuableLogSearch` | `valuable-sell-steps` |
-| `__cor3ValuableGetSellableItems` | `valuable-sell-steps` |
-| `__cor3ValuableSellItems` | `valuable-sell-steps` |
-| `__cor3RequestExpeditions` | `expedition-collect-steps` |
-| `__cor3RequestMercenaries` | `expedition-collect-steps` |
-| `__cor3CollectAll` | `expedition-collect-steps` |
+| 函数 | 真实签名 | 用在哪个脚本 |
+|---|---|---|
+| `__cor3RefreshAllMarketsSequential` | `(callback, opts)` 都可省 | `market-refresh-steps` |
+| `__cor3AutoJobGetMarketOptions` | `(marketId)` **必需** | `market-refresh-steps` |
+| `__cor3AutoJobTake` | `(marketId, jobId)` **两个都必需** | `market-refresh-steps` |
+| `__cor3AutoJobComplete` | `(marketId, jobId)` **两个都必需** | `market-refresh-steps` |
+| `__cor3ValuableFileSearch` | `(serverId)` **必需** | `valuable-sell-steps` |
+| `__cor3ValuableLogSearch` | `(serverId)` **必需** | `valuable-sell-steps` |
+| `__cor3ValuableGetSellableItems` | `(marketId)` **必需** | `valuable-sell-steps` |
+| `__cor3ValuableSellItems` | `(marketId, items)` **两个都必需** | `valuable-sell-steps` |
+| `__cor3CollectAll` | `(expeditionId)` **必需** | `expedition-collect-steps` |
+| `__cor3RequestExpeditions` | `()` 无参 | `expedition-collect-steps` |
+| `__cor3RequestMercenaries` | `(marketId, callback)` 都有内部兜底 | `expedition-collect-steps` |
 
-某个名字对不上，改对应 JSON 里的 `fn` 即可，不用改代码。函数名不存在时，`helper_call` 会在页面里报错，任务按 `unknown` 结束，不会被当成成功。
+### 核对时发现的三个真 bug（已修）
+
+名字是对的，**参数形状几乎全错**——而少传参数不会报错：拼出来的 WS 消息只是缺一段，
+服务端收到畸形帧静默丢弃，页面函数照样返回 `true`。于是任务记成 `done`，账本上一个数都没动。
+
+1. `__cor3AutoJobTake` / `__cor3AutoJobComplete` 原本只传 `["${jobId}"]`：
+   单号被塞进 `marketId` 的位置，`jobId` 是 `undefined`。
+2. `__cor3ValuableFileSearch` / `__cor3ValuableLogSearch` / `__cor3ValuableGetSellableItems` /
+   `__cor3ValuableSellItems` 原本全按无参调用：`serverId`、`marketId`、`items` 全是 `undefined`。
+3. `__cor3CollectAll` 原本无参调用，但它是 `(expeditionId)`——**按 ID 收，不是「收全部」**，
+   名字有误导性；传 `null` 会被拼成字符串 `"null"` 发出去。
+
+`marketId` 是**类型定义 ID**，六个号同为 `019d3ea4-85bd-7389-904d-8f7c85841134`（2026-12-06 实测 seq1/seq3 一致）；
+`serverId`、`items`、`expeditionId` 随账号/时刻变，脚本里用 `${serverId}` 之类占位，调用方不给就整步跳过。
+
+### 为什么核对了名字还是留在 `pending`
+
+**核对的是「名字与形状」，没核对「执行效果」。** 这三份脚本里有接单、卖货、收取这类写操作，
+README 的硬约束是不对真实账号执行写操作。参数对不对可以只读地看一眼页面函数就断定，
+但「这单接下去之后账本真的动了」必须真跑一次才知道。所以 `pending` 保留，
+总管仍然不派——解禁条件从「名字没核」变成「**执行效果没验**」，要人在真号上手工下发一次确认。
+
+### 新增的硬拦截
+
+`Action::HELPER_MIN_ARGS` 记下这 9 个函数的必需位置参数个数，
+`check_helper_args` 在**两处**拦：
+- 脚本解析（`validate_playbook`）——`--check` 与节点执行器共用，部署时当场点名；
+- 节点执行 `helper_call`——总管直接下发的任务不经过脚本解析，这是它唯一的防线。
+
+不认识的新函数不拦，免得扩展加了函数反而被堵死。
 
 ## 改完怎么确认没写坏
 
