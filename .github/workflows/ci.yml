@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    # 为什么三个平台：本地开发机是 Windows（指纹浏览器只跑 Windows），
+    # 但服务器可能被部署到 Linux。只测一边，另一边的编译问题要等到部署那天才发现。
+    strategy:
+      fail-fast: false      # 一个平台挂了其它照样跑完，一次看到全部问题
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    name: test / ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 格式检查
+        # 只查不改。格式不一致就红。
+        # 注意：本机（国内镜像）装不上 rustfmt，这一步只在 CI 里跑，
+        # 本地加代码后请手动 `cargo fmt` 再提交。
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        # warning 升级成 error：这个仓库的规矩是零 warning，本地靠自觉，CI 兜底。
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 跑测试
+        run: cargo test --all
+
+      - name: Release 构建
+        # 测试通过不代表 release profile 能编（LTO / strip 只在 release 生效）。
+        # Windows 上还要 binutils（mingw 工具链的 ld/dlltool），runner 自带。
+        run: cargo build --release -p cor3-server -p cor3-node
+
+      - name: 冒烟 —— server 起得来且 healthz 通
+        shell: bash
+        env:
+          EXE: ${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        # 不需要真账号就能验的：server 能监听、healthz 返回 ok。
+        # 真游戏操作验不了（要指纹浏览器 + 真环境），这里只证明"不是个坏二进制"。
+        run: |
+          set -u
+          mkdir -p smoke && cd smoke
+          export COR3_LISTEN=127.0.0.1:8421
+          export COR3_ADMIN_TOKEN=ci-token-not-a-secret
+          export COR3_REGISTER_CODE=ci-code-not-a-secret
+          export COR3_PLANNER=off
+          export COR3_SCHEDULER=off
+          export COR3_LOG_DIR=off
+          ../target/release/cor3-server${EXE} > srv.log 2>&1 &
+          SRV=$!
+          OK=0
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 2 http://127.0.0.1:8421/healthz > /dev/null 2>&1; then
+              echo "healthz OK（第 ${i} 秒）"
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          cat srv.log || true
+          kill $SRV 2>/dev/null || true
+          test $OK -eq 1 || { echo "server 30 秒内没起来"; exit 1; }
+
+      - name: 冒烟 —— node 缺配置时明确报错
+        shell: bash
+        env:
+          EXE: ${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        run: |
+          set +e
+          OUT=$(./target/release/cor3-node${EXE} --check /nonexistent-node.json 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ $RC -eq 0 ]; then
+            echo "给了不存在的配置却返回 0——应当明确报错"
+            exit 1
+          fi
+          echo "node 正确报错（rc=$RC）"
