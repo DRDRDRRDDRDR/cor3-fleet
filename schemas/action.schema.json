@@ -23,6 +23,7 @@
     },
     { "type": "object", "required": ["do"], "properties": { "do": { "const": "ui_click" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "selector", "text"], "properties": { "do": { "const": "ui_type" }, "selector": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": false },
+    { "type": "object", "required": ["do", "key"], "properties": { "do": { "const": "ui_press_key" }, "key": { "enum": ["Enter", "Tab", "Escape", "Space"] } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "fn"], "properties": { "do": { "const": "helper_call" }, "fn": { "type": "string", "pattern": "^__cor3" }, "args": {} }, "additionalProperties": false },
     {
       "type": "object",

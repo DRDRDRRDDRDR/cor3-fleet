@@ -546,6 +546,19 @@ impl Executor {
                 }
                 Ok(format!("type {} chars into {selector}", text.chars().count()))
             }
+            Action::UiPressKey { key } => {
+                // 走 CDP 的真实按键事件，不用 DOM 合成——2026-12-07 实测：
+                // 游戏内界面（尤其浏览器地址栏）只认真实键盘，DOM 派发的
+                // KeyboardEvent 会被它自己的状态机忽略。
+                match key.as_str() {
+                    "Enter" => cdp.press_enter().await?,
+                    "Tab" => cdp.press_tab().await?,
+                    "Escape" => cdp.press_escape().await?,
+                    "Space" => cdp.press_space().await?,
+                    other => return Err(anyhow!("不认识的按键 {other}")),
+                }
+                Ok(format!("press {key}"))
+            }
             Action::ExtTrigger { kind } => {
                 // 只走扩展已经写好的工作流，不在页面里即兴拼逻辑。
                 match kind.as_str() {

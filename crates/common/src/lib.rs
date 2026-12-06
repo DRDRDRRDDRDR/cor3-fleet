@@ -45,6 +45,16 @@ pub enum Action {
     },
     /// 在输入框里输入文字。先聚焦，再逐字符发送按键。
     UiType { selector: String, text: String },
+    /// 按下单个键（`Enter`、`Tab`、`Escape` 等白名单内的名字）。
+    ///
+    /// 为什么单独一个动作：`ui_type` 只负责「打字」，而很多界面需要打完再提交
+    /// （比如游戏内浏览器的地址栏，输入网址后要回车才会导航）。
+    /// 把它塞进 `ui_type` 会让「打了一半」这种失败状态更难表达，
+    /// 拆开之后脚本里能明确写「先输入、截图确认、再回车」。
+    ///
+    /// `key` 是封闭集合（见 `Action::PRESS_KEYS`），不接受任意按键名——
+    /// 避免有人写出 `F12`、`F5` 之类会刷新或打开调试器的键。
+    UiPressKey { key: String },
     /// 调用浏览器扩展提供的函数。
     HelperCall {
         #[serde(rename = "fn")]
@@ -80,6 +90,7 @@ impl Action {
             Action::TerminalCmd { .. } => "terminal_cmd",
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
+        Action::UiPressKey { .. } => "ui_press_key",
             Action::HelperCall { .. } => "helper_call",
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
@@ -95,6 +106,13 @@ impl Action {
         "refresh_markets",
         "keep_alive",
     ];
+
+    /// `ui_press_key` 允许按的键（封闭清单）。
+    ///
+    /// 刻意不含 `F5`/`F12`/`F11`：刷新会丢登录态（G10 已经在禁导航），
+    /// 调试器不该被脚本打开。也不含 `Backspace`——2026-12-07 实测游戏内浏览器的
+    /// 地址栏只吃字符输入，删除键完全没反应，放进来只会让人以为能用。
+    pub const PRESS_KEYS: [&'static str; 4] = ["Enter", "Tab", "Escape", "Space"];
 
     /// `helper_call` 的必需参数个数（按位置）。
     ///
@@ -185,6 +203,7 @@ impl Action {
             Action::UiType { selector, text } => {
                 format!("ui_type:{selector}:{}", text.chars().take(32).collect::<String>())
             }
+            Action::UiPressKey { key } => format!("ui_press_key:{key}"),
             Action::HelperCall { func, .. } => format!("helper_call:{func}"),
             Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),
@@ -642,6 +661,12 @@ pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String>
             return Err(format!("未知的扩展工作流：{kind}"));
         }
         Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
+        Action::UiPressKey { key } if !Action::PRESS_KEYS.contains(&key.as_str()) => {
+            return Err(format!(
+                "不允许按这个键：{key}（只认 {}）",
+                Action::PRESS_KEYS.join(" / ")
+            ));
+        }
         _ => {}
     }
     Ok(())
@@ -1017,6 +1042,32 @@ mod tests {
         assert!(p.denied_terminal("status").is_none());
         assert!(p.denied_terminal("connect 1.2.3.4").is_none());
         assert!(p.denied_terminal("whatever-new-command").is_none());
+    }
+
+    /// `ui_press_key` 只能按封闭清单里的键。
+    ///
+    /// 这是登录态的防线：`F5` 刷新会让游戏重走授权（G10 已经在禁导航），
+    /// `F12` 不该被脚本打开调试器。也不放 `Backspace`——
+    /// 2026-12-07 实测游戏内浏览器地址栏只吃字符输入，删除键完全没反应，
+    /// 放清单里只会让人以为能用。
+    #[test]
+    fn ui_press_key_is_a_closed_set() {
+        let p = GuardPolicy::default();
+        for k in ["Enter", "Tab", "Escape", "Space"] {
+            assert!(
+                check_action(&Action::UiPressKey { key: k.into() }, &p).is_ok(),
+                "{k} 应当允许"
+            );
+        }
+        for k in ["F5", "F12", "F11", "Backspace", "Delete", "enter", "", "Control+W"] {
+            assert!(
+                check_action(&Action::UiPressKey { key: k.into() }, &p).is_err(),
+                "{k} 不该被允许（刷新/调试器/删除键都是坑，大小写也不放宽）"
+            );
+        }
+        // 错误信息要把可选值列出来，否则写脚本的人只能试
+        let err = check_action(&Action::UiPressKey { key: "F5".into() }, &p).unwrap_err();
+        assert!(err.contains("Enter"), "错误信息里应当列出可选键：{err}");
     }
 
     #[test]

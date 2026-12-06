@@ -64,6 +64,7 @@ fn action_catalog() -> Value {
         {"do":"terminal_cmd","cmd":"除 restore 外的任何终端命令"},
         {"do":"ui_click","selector":"或 text"},
         {"do":"ui_type","selector":"...","text":"..."},
+        {"do":"ui_press_key","key":"Enter|Tab|Escape|Space"},
         {"do":"helper_call","fn":"__cor3 开头的函数名","args":{}},
         {"do":"playbook","name":"仓库里已审核的脚本名","args":{"参数名":"脚本里 ${参数名} 的取值；不给就跳过对应步骤"}},
         {"do":"wait","ms":0}

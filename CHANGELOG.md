@@ -5,6 +5,24 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 05:20 **新增 `ui_press_key` 动作 + 把游戏内界面操作写成手册**。
+  本轮本来要做 seq2 从 3.01 升 3.02 的脚本，但侦察下来发现**有一半步骤没法验证**，
+  于是把确定的部分固化成能力与文档，不确定的部分明确标出来。
+  - 侦察确认（seq2 真号，只读）：`TabBarItem-BROWSER` 能开浏览器；
+    `AddressBarInput` 能聚焦；**DOM 写入无效**（原生 setter / execCommand 都只改隐藏 input，
+    显示层不动）；**必须走 CDP 真实键盘**（`Input.dispatchKeyEvent` 逐字符），实测能拼出
+    `corietech.corie`；**地址栏清不掉**（Ctrl+A、连按 20 次退格，显示层零反应）。
+  - 新增 `Action::UiPressKey`，封闭清单 `Enter / Tab / Escape / Space`。
+    刻意不含 `F5`/`F12`（刷新会丢登录态、调试器不该被脚本打开），
+    也不含 `Backspace`（地址栏不吃删除键，放进来只会误以为能用）。
+    `cdp.rs` 补 `press_tab/press_escape/press_space`，与 `press_enter` 共用一个 `press_key_raw`。
+  - **升级脚本没有进 `playbooks/`**：`pending` 机制只接受 `__cor3*` 函数名
+    （表达的是「扩展函数没核实」），表达不了「界面流程没验证」——硬塞会被 `check_pending` 拒掉。
+    写出来试过，被仓库守卫测试当场拦下，这正好证明守卫在干活。
+    改成 `docs/UI-GUIDE.md`：把已验证的三步与未验证的三步（回车、固件页面选择器、安装确认）
+    分开写清，等人确认后再落成正式脚本。
+  测试 216 → **217**，零 warning。
+
 - 2026-12-07 04:40 **`observe_page` 新增 `ui_components`：先能「看见」该点什么，才谈得上点**。
   上一轮把游戏内点击打通了（页面全 DOM、`data-component-name` 语义选择器、完整事件序列），
   但那是**我知道怎么点**；系统自己并不知道页面上有哪些可点的东西——

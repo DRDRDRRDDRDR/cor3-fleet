@@ -182,6 +182,7 @@ docs/        部署、网关、复盘、游戏知识
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) —— 从零到六个号的完整部署演练
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) —— 网关口径与故障切换演练
 - [`docs/RUNTIME.md`](docs/RUNTIME.md) —— 运行时行为：自动刷怎么跑、面板、协议、两条硬规矩
+- [`docs/UI-GUIDE.md`](docs/UI-GUIDE.md) —— 游戏内界面操作手册：怎么定位组件、怎么点、怎么输入
 - [`playbooks/README.md`](playbooks/README.md) —— 怎么加脚本、怎么核实待核实的函数
 - [`CHANGELOG.md`](CHANGELOG.md) —— 每一轮的改动与踩坑记录
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) —— 推送与网络运维时的故障记录

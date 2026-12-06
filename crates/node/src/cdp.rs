@@ -309,14 +309,47 @@ impl Cdp {
     }
 
     pub async fn press_enter(&mut self) -> Result<()> {
+        self.press_key_raw("Enter", "Enter", 13, Some("\r")).await
+    }
+
+    pub async fn press_tab(&mut self) -> Result<()> {
+        self.press_key_raw("Tab", "Tab", 9, None).await
+    }
+
+    pub async fn press_escape(&mut self) -> Result<()> {
+        self.press_key_raw("Escape", "Escape", 27, None).await
+    }
+
+    pub async fn press_space(&mut self) -> Result<()> {
+        self.press_key_raw(" ", "Space", 32, Some(" ")).await
+    }
+
+    /// 派发一次完整按键（keyDown + keyUp）。
+    ///
+    /// `text` 只有会产生字符的键才给（Enter 给 `\r`、空格给空格）；
+    /// Tab/Escape 这类控制键不给 `text`，否则浏览器会把它当成可输入字符。
+    async fn press_key_raw(
+        &mut self,
+        key: &str,
+        code: &str,
+        vk: u32,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let mut down = json!({
+            "type": "keyDown", "key": key, "code": code,
+            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
+        });
+        if let Some(t) = text {
+            down["text"] = json!(t);
+            down["unmodifiedText"] = json!(t);
+        }
+        self.rpc("Input.dispatchKeyEvent", down).await?;
         self.rpc(
             "Input.dispatchKeyEvent",
-            json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"nativeVirtualKeyCode":13,"text":"\r"}),
-        )
-        .await?;
-        self.rpc(
-            "Input.dispatchKeyEvent",
-            json!({"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"nativeVirtualKeyCode":13}),
+            json!({
+                "type": "keyUp", "key": key, "code": code,
+                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
+            }),
         )
         .await?;
         Ok(())
