@@ -283,6 +283,31 @@ git checkout -- .
   页面里确实有 `cor3_access_token`（1819 字符 JWT），但直接拿它调接口回 `Invalid access token`，
   `/api/users/me` 回 400。说明那个 token 不是这个接口要的，验收通道仍未打通。
 
+### 三个 blocked 账号的真正原因（2026-12-06 总管自己诊断出来的）
+
+接通网关后跑第一轮总管，它拒给 seq1/seq2/seq3 排任务，理由是：
+
+> 三者最近一次监视任务都是 `observe_shot` 在第 1 步报「调试命令 Page.captureScreenshot 超时（20 秒）」，
+> 页面状态未知，需要先恢复可视化观察通道再排任务。
+
+这是**观察通道坏了**，不是游戏坏了。三个号都在 A 机，而 `node-a` 当时 `online=false`
+（`lastSeen` 停在 12-06 20:06）；`node-b` 是在线的。所以：
+
+- 要恢复这三个号，得先把 **A 机的 cor3-node 进程拉起来**，再确认 `Page.captureScreenshot` 能出图；
+- 在此之前给它们排任何任务都没有意义——看不到页面就无法判断结果。
+
+顺带一提：`Page.captureScreenshot` 超时 20 秒很可能是 BitBrowser 窗口被最小化/后台限流导致，
+恢复节点后值得单独查一次，别默认「重启就好」。
+
+### 接网关之后要盯的三件事
+
+1. **预算闸**：`COR3_PLANNER_DAILY_LIMIT` 默认 48 次/天，按「一次总管运行」计数。
+   网关层的 `max_budget` 需要 PostgreSQL 才生效（见第 825 行附近），所以真正管钱的是这个闸。
+2. **调度器与总管并存**：`COR3_SCHEDULER` 与 `COR3_PLANNER` 是两条独立的路，
+   同时开会各派各的。第一次试点时先 `pause` 调度器，只看总管产出，确认口径再放开。
+3. **节点在线与否决定风险**：`node-b` 在线时，调度器派的 `collect-all` / `refresh-markets`
+   会**真的写账号**。没盯着的时候宁可先 `paused=true`。
+
 ## 构建
 
 需要 Rust 1.80 以上。本机是 `x86_64-pc-windows-gnu` 工具链，如果出现 `dlltool could not create import library`，说明缺少 binutils 的 `as.exe`：把 mingw binutils 的 `as.exe` 与 `ld.exe` 放进 PATH 即可。
@@ -818,8 +843,27 @@ curl -s -H "Authorization: Bearer $COR3_GATEWAY_TOKEN" http://127.0.0.1:4000/v1/
 
 ## 网关：换的是上游，不是模型
 
+**当前接的是本机聚合中转**（`providers-hub` 的 openai-gateway，`127.0.0.1:18736/v1`，234 个模型）。
+`gateway/.env` 里 `COR3_UPSTREAM_BASE` 指向它，模型用 `aggregate/deepseek-v4-1-flash`。
+
+**名字要分两处看**（踩过）：
+
+| 字段 | 例子 | 含义 |
+|---|---|---|
+| `model_name` | `deepseek-v4-1-flash` | 网关对**外**暴露的名字。服务器 `COR3_MODEL` 用它，换上游时不用改 |
+| `litellm_params.model` | `openai/aggregate/deepseek-v4-1-flash` | 网关发给**上游**的名字，必须与上游 `/v1/models` 逐字一致 |
+
+聚合中转里的名字带 `aggregate/` 前缀，所以后者比前者多一截。写成 `openai/deepseek-v4-1-flash`
+（少了前缀）上游会找不到模型，请求直接失败——这不是 router 的问题，是名字对不上。
+
+**中文 Windows 上有个启动坑**：LiteLLM 用系统默认编码读 YAML，而这里默认是 GBK，
+`config.yaml` 里全是中文注释 → `UnicodeDecodeError: 'gbk' codec can't decode`，进程起来就崩。
+**启动前必须设 `PYTHONUTF8=1`**（`$env:PYTHONUTF8="1"`），否则怎么改配置都起不来。
+
 `gateway/config.yaml` 里 `deepseek-v4-1-flash` 被登记了**两次**，两条的 `model_name` 逐字相同，
 只有 `api_base` / `api_key` 指向不同上游（`COR3_UPSTREAM_BASE` 与 `COR3_UPSTREAM_BASE_FALLBACK`）。
+接聚合中转时两条都指向同一个地址——那不是为了容灾，是保留结构、等第二个上游；
+真要容灾就把 `COR3_UPSTREAM_BASE_FALLBACK` 换成另一个渠道。
 LiteLLM 的 router 把它当成同一个模型的两个 deployment：平时按 `simple-shuffle` 分流；
 一条超时、5xx、429 时按 `num_retries: 1` 换个 deployment 重试一次；
 同一条连续失败到 `allowed_fails: 2` 就打发去冷却（`cooldown_time: 30` 秒），冷却期内只打另一条，到点放回来试探。
@@ -1035,6 +1079,30 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 ## 进度
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
+
+- 2026-12-06 23:05 **网关接上了——这是「卡了很久」的那件事的终点**。前情：`gateway/.env` 里
+  一直是 `https://placeholder.invalid/v1` + `sk-place…`，LiteLLM 根本起不来，总管（planner）
+  因此从来没真正跑过一轮（`COR3_PLANNER=off`）。
+  这轮把上游换成**本机聚合中转**（`providers-hub` 的 openai-gateway，`127.0.0.1:18736/v1`，
+  234 个模型），模型用 `aggregate/deepseek-v4-1-flash`（实测回「通了」）。
+  **两处名字要分清**：`model_name` 是网关对外暴露的名字（服务器 `COR3_MODEL` 用它，换上游不用改）；
+  `model` 是发给上游的名字，必须与上游 `/v1/models` 逐字一致，所以写 `openai/aggregate/...`。
+  顺手修掉两个必然失败的老坑：①LiteLLM 在中文 Windows 上用 **GBK** 读 `config.yaml`，
+  文件里全是中文注释 → `UnicodeDecodeError`，启动即崩；加 `PYTHONUTF8=1` 解决。
+  ②`glm-5-3` 那条备选指向 `openai/glm-5-3`，上游没有这个裸名，请求必然 502，改成 `aggregate/glm-5-3`。
+  网关验证四项全过：无 key 401 / 白名单只有 `deepseek-v4-1-flash` 与 `glm-5-3` /
+  chat 真回「通了」/ 白名单外的模型 400。
+  **总管第一次真正跑通**：`POST /api/planner/run` → 200，`elapsedMs=12851`，`lastOkAt` 打上时间戳，
+  预算 `used=1`。它**正确拒绝**给三个 blocked 账号排任务，理由写得很准（「三者最近一次监视任务都是
+  `observe_shot` 在第 1 步报『调试命令 Page.captureScreenshot 超时（20 秒）』，需要先恢复可视化观察通道」），
+  并且明确把 Quest 303 / Echoes of Planetside 记为 `unknown` 不猜——这正是提示词第 7 条要的行为。
+  **顺手补了个真漏洞**：`.gitignore` 里 `.env` 只匹配裸文件名，`gateway/.env.bak-*` 挡不住，
+  而备份里是明文密钥。补 `.env.bak*` / `*.env.bak*`，并用真实文件验证规则生效。
+  **两次密钥进对话的事故**：排查 `.credentials.yaml` 时命令写错，把整份文件（含 TRAE、WorkBuddy、
+  CodeBuddy、CodeArts 等账号的 access/refresh token）打进了会话；随后复核 `.env` 时打码逻辑失效，
+  又把 providers-hub 的本地网关 key 明文打了一次。后者只监听 `127.0.0.1`（`gatewayAllowLan: false`），
+  影响面限本机，但已暴露在会话记录里。**用户需要自己决定是否轮换这批凭据**——我不能替他判断哪些还在用。
+  未提交任何密钥；`gateway/.env` 与备份都在仓库外。（206 项测试仍全绿，本轮只动配置与文档）
 
 - 2026-12-06 22:20 把三个 `-steps` 脚本的 `__cor3*` 参数形状核对了，修掉三个静默失败：
   用 CDP 直连三个真号环境（只读，不点不写），导出 94 个 `__cor3*` 名字，再逐个 `String(fn)` 读形参表。
