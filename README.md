@@ -291,13 +291,29 @@ git checkout -- .
 > 页面状态未知，需要先恢复可视化观察通道再排任务。
 
 这是**观察通道坏了**，不是游戏坏了。三个号都在 A 机，而 `node-a` 当时 `online=false`
-（`lastSeen` 停在 12-06 20:06）；`node-b` 是在线的。所以：
+（`lastSeen` 停在 12-06 20:06）；`node-b` 是在线的。
 
-- 要恢复这三个号，得先把 **A 机的 cor3-node 进程拉起来**，再确认 `Page.captureScreenshot` 能出图；
-- 在此之前给它们排任何任务都没有意义——看不到页面就无法判断结果。
+**2026-12-07 已修掉代码侧的成因**（见进度那一条）：截图超时从统一 20 秒改为 45 秒 + 重试一次，
+并且**截图失败不再把整条任务判 failed**（改为记 `screenshot-failed` 后继续）——
+原来失败一次 `no_progress` +1，连三次 `blocked`，这就是三个号卡死的链条。
 
-顺带一提：`Page.captureScreenshot` 超时 20 秒很可能是 BitBrowser 窗口被最小化/后台限流导致，
-恢复节点后值得单独查一次，别默认「重启就好」。
+**仍需人工做的部分**：
+
+- 把 **A 机的 cor3-node 进程拉起来**（`lastSeen` 要能刷新到当前时间）；
+- 起来后手工发一条 `observe_shot` 任务，确认能出图（下面这条命令就是）。
+
+```bash
+curl -X POST http://127.0.0.1:27070/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"shot-1","requestKey":"seq1/manual/shot-1","account":"seq1","kind":"observe",
+       "actions":[{"do":"observe_status"},{"do":"observe_shot","tag":"smoke"}]}'
+```
+
+- 确认出图后，账号还在 `blocked` 的话用 `/api/admin/control` 的 `revoke` 清掉，或者等它自然恢复
+  （`TaskState::Done` 会把 `no_progress` 清零，状态也会回 `idle`）。
+
+顺带：`Page.captureScreenshot` 在 seq1 要 9.4 秒、seq2/seq3 只要 0.5 秒，这个差异本身值得查
+（通常是窗口被最小化、或被系统节流），别默认「重启就好」。
 
 ### 接网关之后要盯的三件事
 
@@ -1079,6 +1095,30 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 ## 进度
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
+
+- 2026-12-07 00:20 **修掉让三个号变 blocked 的根因：截图超时不该判死整条任务**。
+  上一轮总管自己诊断出 seq1/seq2/seq3「最近一次监视都是 `observe_shot` 第 1 步报
+  `Page.captureScreenshot` 超时（20 秒）」，这轮直接量了真实耗时：
+  **seq2/seq3 各 0.5 秒，seq1 要 9.4 秒**——后台窗口被 Chromium 降频后能差一个数量级，
+  20 秒的余量只剩一倍。
+  三处改动：①`Cdp` 拆出 `SECS_PER_CMD`(20) 与 `SECS_PER_SHOT`(45)，
+  新增 `rpc_with_timeout`，**只有截图用宽的那档**——不能为了修截图把全局放宽，
+  否则死掉的 worker 要卡 45 秒才报错，六个号轮一遍就是几分钟；
+  ②`screenshot_b64` 失败重试一次（第一次常是窗口刚唤醒、还没合成出帧）；
+  ③`ObserveShot` 从 `screenshot_b64().await?` 改成 `match`：截图失败**不判任务失败**，
+  而是在 evidence 里留一条 `screenshot-failed`、结果里写「已跳过，不影响任务」。
+  第③条是关键：`TaskState::Done` 会把 `no_progress` 清零，而 `Failed` 会 +1，
+  连三次就 `blocked`（G9）——三个号卡死的正是这条链。
+  **顺手修掉三条踩在午夜上的假红测试**：`skip_events_are_written_once_a_day`、
+  `prune_never_touches_todays_ledger`、`playbook_rollup_counts_today_separately`
+  都用 `Utc::now()` 造「今天」的数据再偏移几分钟，本地 23:59 跑全量时偏移跨过零点，
+  `today_start` 换天 → 三条同时失败，看起来像功能坏了。统一改用 `today_noon()`
+  （正午离两侧零点各 12 小时，任何 ±几小时的偏移都不会跨天）。
+  测试 206 → **210**（+3 截图契约、+1 容错契约），零 warning。
+  反证过：把 `ObserveShot` 改回 `?`，`failed_screenshot_does_not_fail_the_task` 立刻变红。
+  真机冒烟：起真服务器(18530) + 真节点连 seq1 环境，下发
+  `observe_status → observe_shot → observe_status` → 任务 `done`、
+  evidence 含真实 `screenshot`、落盘 612KB PNG、账号回 `idle`。未开浏览器、未点任何按钮。
 
 - 2026-12-06 23:05 **网关接上了——这是「卡了很久」的那件事的终点**。前情：`gateway/.env` 里
   一直是 `https://placeholder.invalid/v1` + `sk-place…`，LiteLLM 根本起不来，总管（planner）

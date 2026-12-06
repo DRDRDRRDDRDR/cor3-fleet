@@ -2864,6 +2864,24 @@ mod tests {
         Store::open(p).unwrap()
     }
 
+    /// 「今天正午」的时间戳，给所有「今天是哪天」相关的测试当锚点。
+    ///
+    /// **为什么不用 `Utc::now()`**：`today_start` 按**本地**零点切分自然天。
+    /// 测试若用「现在」当锚点，再偏移 ±10 分钟造数据，在本地午夜前后就会跨天——
+    /// 2026-12-06 23:59 跑全量时，`skip_events_are_written_once_a_day`、
+    /// `prune_never_touches_todays_ledger`、`playbook_rollup_counts_today_separately`
+    /// 三条同时假红，看起来像功能坏了，其实只是测试自己踩在零点上。
+    /// 正午离两侧零点各 12 小时，任何 ±几小时的偏移都不会跨天。
+    fn today_noon() -> i64 {
+        use chrono::TimeZone;
+        let today = chrono::Local::now().date_naive();
+        chrono::Local
+            .from_local_datetime(&today.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .expect("本地时间正午必然存在")
+            .timestamp()
+    }
+
     fn task(id: &str, alias: &str) -> Task {
         Task {
             id: id.into(),
@@ -3602,7 +3620,9 @@ mod tests {
     #[test]
     fn prune_never_touches_todays_ledger() {
         let s = tmp_store("prune-ledger");
-        let now = chrono::Utc::now().timestamp();
+        // 用今天正午当锚点：`now - 60` 与 `now` 必须都在「今天」，
+        // 否则午夜前后跑这条会把两笔都算成昨天，`todayDelta` 变成 0。
+        let now = today_noon();
         let old = now - 40 * 86_400;
 
         // 老账号：40 天前的读数，早该被裁掉
@@ -3953,7 +3973,9 @@ mod tests {
     fn playbook_rollup_counts_today_separately() {
         let s = tmp_store("book-today");
         s.upsert_account(account("seq1", "node-a", "automation"));
-        let now = chrono::Utc::now().timestamp();
+        // 正午锚点：`now - 30` 仍是今天，`now - 3 天` 明确是过去。
+        // 用 `Utc::now()` 时这条在本地 00:00–00:00:30 会假红——那 2 步会掉进昨天。
+        let now = today_noon();
         let old = now - 3 * 86_400;
 
         settle_books(&s, "seq1-a-1", "seq1", old, &[("market-refresh", 1, 1)]);
@@ -4072,7 +4094,10 @@ mod tests {
             );
         }
         let hot = s.skipping_books();
-        let now = chrono::Utc::now().timestamp();
+        // 用「今天正午」当锚点，不用 `Utc::now()`：原来写实时时钟时，
+        // 这条测试会在本地午夜前 10 分钟随机变红——`now + 600` 跨过零点，
+        // `today_start` 换了一天，于是「同一天只落一条」的第二次调用合法地返回 true。
+        let now = today_noon();
 
         assert!(s.report_skipping_once(&hot[0], now));
         assert!(

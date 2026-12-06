@@ -419,25 +419,43 @@ impl Executor {
                     .unwrap_or_else(|| "未解析到余额".into()))
             }
             Action::ObserveShot { tag } => {
-                let b64 = cdp.screenshot_b64().await?;
+                // 截图是**观察**动作，不是写操作。它失败不该把整条任务判死——
+                // 一旦判死，连续三次就把账号推进 blocked（三个号现在就是这个状态）。
+                // 所以：失败只记一条 evidence 说明原因，任务继续往下走；
+                // 上层看到 evidence 里的 `screenshot-failed` 就知道这一步没成。
                 let name = format!(
                     "{}-{}.png",
                     chrono::Utc::now().format("%H%M%S"),
                     tag.clone().unwrap_or_else(|| "shot".into())
                 );
-                let path = dir.join(&name);
-                if let Ok(bytes) = base64_decode(&b64) {
-                    std::fs::write(&path, bytes).ok();
+                match cdp.screenshot_b64().await {
+                    Ok(b64) => {
+                        let path = dir.join(&name);
+                        if let Ok(bytes) = base64_decode(&b64) {
+                            std::fs::write(&path, bytes).ok();
+                        }
+                        let p = path.to_string_lossy().to_string();
+                        evidence.push(Evidence {
+                            kind: "screenshot".into(),
+                            path: Some(p.clone()),
+                            // 同时带上内容，服务器侧落盘；节点本地那份只是备份
+                            inline: Some(b64),
+                            at: chrono::Utc::now().timestamp(),
+                        });
+                        Ok(p)
+                    }
+                    Err(e) => {
+                        let why = format!("{e}");
+                        evidence.push(Evidence {
+                            kind: "screenshot-failed".into(),
+                            path: None,
+                            inline: Some(format!("{name}: {why}")),
+                            at: chrono::Utc::now().timestamp(),
+                        });
+                        // 任务不算失败，但结果里要说清这一步没成
+                        Ok(format!("截图失败（已跳过，不影响任务）：{why}"))
+                    }
                 }
-                let p = path.to_string_lossy().to_string();
-                evidence.push(Evidence {
-                    kind: "screenshot".into(),
-                    path: Some(p.clone()),
-                    // 同时带上内容，服务器侧落盘；节点本地那份只是备份
-                    inline: Some(b64),
-                    at: chrono::Utc::now().timestamp(),
-                });
-                Ok(p)
             }
             Action::ObservePage { fields } => {
                 let mut out = serde_json::Map::new();
@@ -942,6 +960,45 @@ mod tests {
         let (c, r) = parse_status(text).unwrap();
         assert_eq!(c, 17620);
         assert!((r - 10.395).abs() < 0.001);
+    }
+
+    /// 截图失败**不许**把整条任务判死。
+    ///
+    /// 这是一个真事故的成因：2026-12-06 三个号全 `blocked`，根因是 `observe_shot`
+    /// 在 `Page.captureScreenshot` 超时后直接 `?` 抛出，任务记 `failed`；
+    /// 连续三次后 `no_progress >= max_no_progress`，账号进 `blocked`，再也接不到活。
+    /// 截图是**观察**动作、不是写操作——它失败只说明这一步没拿到图，
+    /// 不该让「读余额」这种真正有价值的步骤一起作废。
+    ///
+    /// 这里钉的是源码契约（真正的 CDP 失败没法在单测里造）：
+    /// `ObserveShot` 分支必须走 `match ... Err(e)` 而不是 `?`。
+    #[test]
+    fn failed_screenshot_does_not_fail_the_task() {
+        let src = include_str!("executor.rs");
+        let body = src
+            .split("Action::ObserveShot { tag } =>")
+            .nth(1)
+            .expect("找不到 ObserveShot 分支")
+            .split("Action::ObservePage")
+            .next()
+            .unwrap_or("");
+
+        assert!(
+            !body.contains("screenshot_b64().await?"),
+            "截图失败不许用 `?` 直接抛出：那会让整条任务 failed，三次后账号 blocked"
+        );
+        assert!(
+            body.contains("match cdp.screenshot_b64().await"),
+            "截图失败必须被 match 住，走降级分支"
+        );
+        assert!(
+            body.contains("screenshot-failed"),
+            "失败要在 evidence 里留一条 `screenshot-failed`，否则事后查不出「这一步没图」"
+        );
+        assert!(
+            body.contains("已跳过，不影响任务"),
+            "结果里要明说这一步没成但任务继续，别让人以为图拍到了"
+        );
     }
 
     #[test]
