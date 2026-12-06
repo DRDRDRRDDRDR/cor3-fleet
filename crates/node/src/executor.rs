@@ -905,9 +905,9 @@ fn num_of(v: &Value) -> Option<f64> {
 /// 从终端输出里解析余额与名望。解析不到就返回 None，绝不猜。
 pub fn parse_status(text: &str) -> Option<(i64, f64)> {
     let lower = text.to_lowercase();
-    let credits = extract_number_near(&lower, &text, &["credits", "credit", "cr "])
-        .or_else(|| extract_number_near(&lower, &text, &["余额"]))?;
-    let renown = extract_number_near_f(&lower, &text, &["renown", "名望"]).unwrap_or(0.0);
+    let credits = extract_number_near(&lower, text, &["credits", "credit", "cr "])
+        .or_else(|| extract_number_near(&lower, text, &["余额"]))?;
+    let renown = extract_number_near_f(&lower, text, &["renown", "名望"]).unwrap_or(0.0);
     Some((credits, renown))
 }
 

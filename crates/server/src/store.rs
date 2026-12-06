@@ -1175,6 +1175,9 @@ impl Store {
         self.with(|db| self.push_event_at(db, now, source, kind, task_id, account, details));
     }
 
+    /// 七个参数都是事件的必要字段，缺一个事件就不完整。
+    /// 拆结构体只会让每个调用点多一次拼装，而这是内部函数、调用点很集中。
+    #[allow(clippy::too_many_arguments)]
     fn push_event_at(
         &self,
         db: &mut Db,

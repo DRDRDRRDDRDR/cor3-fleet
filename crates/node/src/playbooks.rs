@@ -71,10 +71,11 @@ impl Scan {
 /// 按名字找到脚本文件。找不到返回 `None`。
 ///
 /// 为什么不直接 `dir.join(format!("{name}.json"))`：
-/// 1. 名字来自任务，拼路径就等于允许 `../` 跳出脚本目录（虽然只有人写脚本时才发得出来，但没理由留这个口子）；
-/// 2. 大小写：Windows 上 `Upper.JSON` 拼 `Upper.json` 能读到，Linux 上读不到——
+/// 1. 名字来自任务，拼路径就等于允许 `../` 跳出脚本目录（虽然只有人写脚本时才发得出来，
+///    但没理由留这个口子）；
+/// 2. 大小写：Windows 上 `Upper.JSON` 拼 `Upper.json` 能读到，Linux 上读不到 ——
 ///    自检把它算成「通过」、真正跑的时候却找不到，是最难查的一种。
-/// 这里直接列目录比对名字，两边看到的是同一批文件。
+///    这里直接列目录比对名字，两边看到的是同一批文件。
 pub fn resolve(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut hits: Vec<std::path::PathBuf> = rd

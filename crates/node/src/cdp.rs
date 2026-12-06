@@ -67,7 +67,7 @@ impl Cdp {
         self.next += 1;
         let msg = json!({ "id": id, "method": method, "params": params });
         self.ws
-            .send(Message::Text(msg.to_string().into()))
+            .send(Message::Text(msg.to_string()))
             .await
             .context("发送调试命令失败")?;
 
@@ -234,7 +234,7 @@ impl Cdp {
         self.next += 1;
         let msg = json!({ "id": id, "method": method, "params": params });
         self.ws
-            .send(Message::Text(msg.to_string().into()))
+            .send(Message::Text(msg.to_string()))
             .await
             .context("发送调试命令失败")?;
         Ok(())
@@ -413,7 +413,12 @@ mod tests {
     /// `observe_shot` 第 1 步 `Page.captureScreenshot` 超时（20 秒）。而在真号上实测，
     /// 同一份截图 seq2/seq3 只要 0.5 秒、seq1 要 **9.4 秒**——后台窗口降频能差一个数量级，
     /// 20 秒的余量只剩一倍，抖动一下就没了。
+    ///
+    /// 下面几条断言在编译期就成立，clippy 会报 `assertions_on_constants`。
+    /// 但**它们不是多余的**：这测的不是运行结果，是「有人改常量时会被拦下」。
+    /// 把 `SECS_PER_SHOT` 改回 20 的那次提交会在这里红，而不是等真号再次 blocked。
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn screenshot_timeout_is_much_wider_than_a_plain_command() {
         assert_eq!(SECS_PER_CMD, 20, "普通命令的上限不该被顺手改掉");
         assert!(

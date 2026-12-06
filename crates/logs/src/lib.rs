@@ -45,7 +45,9 @@ pub enum LogTarget {
 /// - 其余按目录名，两边空格去掉。
 pub fn target(value: Option<&str>, default_dir: &str) -> LogTarget {
     match value.map(str::trim) {
-        Some(v) if v.is_empty() => LogTarget::Dir(PathBuf::from(default_dir)),
+        // 空串等同于「没给」：两者都该回落到默认目录。
+        // 写成 `Some("")` 单独一支是多余的守卫，clippy 的 redundant_guards 会指出来。
+        Some("") | None => LogTarget::Dir(PathBuf::from(default_dir)),
         Some(v) => {
             let low = v.to_ascii_lowercase();
             if matches!(low.as_str(), "off" | "none" | "0" | "false" | "no") {
@@ -54,7 +56,6 @@ pub fn target(value: Option<&str>, default_dir: &str) -> LogTarget {
                 LogTarget::Dir(PathBuf::from(v))
             }
         }
-        None => LogTarget::Dir(PathBuf::from(default_dir)),
     }
 }
 
@@ -149,8 +150,10 @@ pub fn list(dir: &Path, prefix: &str) -> Vec<LogFile> {
             bytes: meta.len(),
         });
     }
-    // 日期相同不可能（文件名里带着日期），顺序只为「最新的一天在最上面」
-    out.sort_by(|a, b| b.date.cmp(&a.date));
+    // 日期相同不可能（文件名里带着日期），顺序只为「最新的一天在最上面」。
+    // 用 sort_by_key + Reverse 而不是 `sort_by(|a,b| b.date.cmp(&a.date))`：
+    // 后者 clippy 的 unnecessary_sort_by 会报，前者也更直白。
+    out.sort_by_key(|r| std::cmp::Reverse(r.date));
     out
 }
 

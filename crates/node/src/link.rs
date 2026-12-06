@@ -120,7 +120,7 @@ pub async fn run(
                 };
                 if let Ok(txt) = serde_json::to_string(&msg) {
                     let mut s = sink.lock().await;
-                    if s.send(Message::Text(txt.into())).await.is_err() {
+                    if s.send(Message::Text(txt)).await.is_err() {
                         break;
                     }
                 }
@@ -168,7 +168,7 @@ pub async fn run(
     for (seq, body) in spool.pending() {
         tracing::info!(seq, "补发未确认的回执");
         let mut s = sink.lock().await;
-        if s.send(Message::Text(body.into())).await.is_err() {
+        if s.send(Message::Text(body)).await.is_err() {
             return Ok(());
         }
     }
@@ -190,7 +190,7 @@ pub async fn run(
                     let msg = NodeMsg::Claim;
                     if let Ok(txt) = serde_json::to_string(&msg) {
                         let mut s = sink.lock().await;
-                        if s.send(Message::Text(txt.into())).await.is_err() {
+                        if s.send(Message::Text(txt)).await.is_err() {
                             break;
                         }
                     }
@@ -290,7 +290,7 @@ async fn handle_task(
         };
         if let Ok(txt) = serde_json::to_string(&msg) {
             let mut s = sink.lock().await;
-            let _ = s.send(Message::Text(txt.into())).await;
+            let _ = s.send(Message::Text(txt)).await;
         }
         if hit.is_critical() {
             tracing::error!(rule = hit.rule, detail = %hit.detail, "严重护栏事件，节点停止领取任务");
@@ -337,7 +337,7 @@ async fn send_receipt(
             tracing::warn!(error = %e, "回执落盘失败，仍会尝试发送");
         }
         let mut s = sink.lock().await;
-        let _ = s.send(Message::Text(txt.into())).await;
+        let _ = s.send(Message::Text(txt)).await;
     }
     tracing::info!(task = %task.id, state = state.as_str(), "已交回执");
 }

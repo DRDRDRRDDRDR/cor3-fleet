@@ -29,6 +29,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 这里参数确实多，但每一个都是启动时必须注入的依赖。
+    ///
+    /// 拆成一个 `Config` 结构体表面上看更"干净"，实际上只是把参数列表
+    /// 从函数签名挪到结构体字段——调用方照样要一个个填，还多一层间接。
+    /// 而且这几个值来源不同（命令行环境变量 / 可选 / 有默认），
+    /// 塞进同一个结构体会让"哪些是必填"变得不明显。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Store,
         llm: LlmClient,

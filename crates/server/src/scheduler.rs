@@ -272,7 +272,7 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
                 id: id.clone(),
                 request_key: id.clone(),
                 account: alias.clone(),
-                kind: job.kind.clone(),
+                kind: job.kind,
                 actions: job.actions.clone(),
                 expect: job.expect.clone(),
                 max_actions: 20,
@@ -446,15 +446,16 @@ mod tests {
     /// 后者是防挂机心跳，两者都不让余额变化，硬读只会制造噪音。
     #[test]
     fn balance_changing_jobs_must_read_balance() {
-        // 注意：`j.name` 是 `String`，`must_read` 是 `[&str; 4]`。
-        // 直接写 `*n == j.name` 会因为类型不匹配永远不等（第一版就这么写的，
-        // 四个 job 全被跳过、测试"绿"了但什么都没检查）。
-        // 用 `&*j.name` 拿 &str：`j.name.as_str()` 在这个 toolchain 上会撞 unstable 特性。
+        // 注意：`j.name` 是 `String`。第一版写 `*n == j.name`（`&&str` 对 `String`）
+        // 会因为类型不匹配永远不等——四个 job 全被跳过，测试"绿"了却什么都没检查。
+        // 现在直接写 `j.name == "..."`：`String` 与 `&str` 有 PartialEq，最省事，
+        // 也避开了 `&*j.name`（clippy 报 explicit_auto_deref）与 `as_str()`
+        // （这个 toolchain 上撞 unstable 的 str_as_str）两个坑。
         for j in default_jobs() {
-            let needs_read = match &*j.name {
-                "valuable-seller" | "collect-all" | "auto-jobs" | "monitor" => true,
-                _ => false,
-            };
+            let needs_read = j.name == "valuable-seller"
+                || j.name == "collect-all"
+                || j.name == "auto-jobs"
+                || j.name == "monitor";
             if !needs_read {
                 continue;
             }

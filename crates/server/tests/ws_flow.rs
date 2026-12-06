@@ -109,7 +109,7 @@ async fn node_registers_claims_task_and_reports_receipt() {
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
 
     // 5. 领任务（第一条一定是策略推送）
-    ws.send(Message::Text(json!({"t":"claim"}).to_string().into()))
+    ws.send(Message::Text(json!({"t":"claim"}).to_string()))
         .await
         .unwrap();
 
@@ -143,8 +143,7 @@ async fn node_registers_claims_task_and_reports_receipt() {
             "result":{"credits":17620,"renown":10.395,"raw":"status ok"},
             "evidence":[],"seq":1
         })
-        .to_string()
-        .into(),
+        .to_string(),
     ))
     .await
     .unwrap();
@@ -222,8 +221,7 @@ async fn critical_guard_pauses_everything() {
             "t":"guard","level":"critical","rule":"G1",
             "taskId":"t1","account":"seq1","detail":"终端命令被禁止：restore"
         })
-        .to_string()
-        .into(),
+        .to_string(),
     ))
     .await
     .unwrap();
