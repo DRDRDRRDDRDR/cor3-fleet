@@ -207,15 +207,17 @@ impl Executor {
             })
             .unwrap_or_default();
         if !missing_keys.is_empty() {
-            return Err(anyhow!(
-                "开关写入后回读不一致：{}",
-                missing_keys.join(", ")
-            ));
+            return Err(anyhow!("开关写入后回读不一致：{}", missing_keys.join(", ")));
         }
         let risky: Vec<String> = parsed
             .get("risky")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
         if !risky.is_empty() {
             return Err(anyhow!(
@@ -341,10 +343,7 @@ impl Executor {
             }
         }
 
-        let mut result = with_books(
-            json!({ "url": url, "steps": task.actions.len() }),
-            &books,
-        );
+        let mut result = with_books(json!({ "url": url, "steps": task.actions.len() }), &books);
         for (k, v) in observed {
             result[k] = v;
         }
@@ -544,7 +543,10 @@ impl Executor {
                     guard.note_keys(1)?;
                     cdp.type_text(&ch.to_string()).await?;
                 }
-                Ok(format!("type {} chars into {selector}", text.chars().count()))
+                Ok(format!(
+                    "type {} chars into {selector}",
+                    text.chars().count()
+                ))
             }
             Action::UiPressKey { key } => {
                 // 走 CDP 的真实按键事件，不用 DOM 合成——2026-12-07 实测：
@@ -649,8 +651,7 @@ impl Executor {
                 // 少传参数不会报错：拼出来的 WS 消息只是缺一段，服务端收到畸形帧静默丢弃，
                 // 页面函数照样返回 true。所以在这里再挡一次——总管直接下发的任务
                 // 不经过脚本解析，这条是它唯一的防线。
-                Action::check_helper_args(func, args)
-                    .map_err(|e| anyhow!("{e}"))?;
+                Action::check_helper_args(func, args).map_err(|e| anyhow!("{e}"))?;
                 let list = match args {
                     Value::Null => "[]".to_string(),
                     Value::Array(a) => serde_json::to_string(a)?,
@@ -672,8 +673,9 @@ impl Executor {
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
                 // 和 --check 同一套规则：动作红线、空脚本、脚本套脚本，在执行第一步之前就拒
-                let steps = cor3_common::validate_playbook(&raw, &cor3_common::GuardPolicy::default())
-                    .map_err(|e| anyhow!("脚本 {name} 不合规：{e}"))?;
+                let steps =
+                    cor3_common::validate_playbook(&raw, &cor3_common::GuardPolicy::default())
+                        .map_err(|e| anyhow!("脚本 {name} 不合规：{e}"))?;
                 // 先占一个位置，边跑边填：中途出错时这条统计也不丢，
                 // 回执里能看出卡在哪个脚本、已经跑了几步。
                 let slot = books.len();
@@ -694,10 +696,12 @@ impl Executor {
                         continue;
                     };
                     guard.check(&step, false)?;
-                    let boxed = Box::pin(self.execute(
-                        &step, env_id, cdp, guard, dir, evidence, status, books,
-                    ));
-                    boxed.await.with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
+                    let boxed = Box::pin(
+                        self.execute(&step, env_id, cdp, guard, dir, evidence, status, books),
+                    );
+                    boxed
+                        .await
+                        .with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
                     books[slot].ran += 1;
                 }
                 let (ran, skipped) = (books[slot].ran, books[slot].skipped);
@@ -706,7 +710,9 @@ impl Executor {
                         "脚本 {name} 一步都没跑：{skipped} 步全因缺参数被跳过"
                     ));
                 }
-                Ok(format!("playbook {name}（执行 {ran} 步，跳过 {skipped} 步）"))
+                Ok(format!(
+                    "playbook {name}（执行 {ran} 步，跳过 {skipped} 步）"
+                ))
             }
             Action::Wait { ms } => {
                 let ms = (*ms).min(60_000);
@@ -724,7 +730,9 @@ impl Executor {
     async fn pick_page(&self, env_id: &str) -> Result<(Cdp, String)> {
         let cands = self.bb.page_candidates(env_id).await?;
         if cands.is_empty() {
-            return Err(anyhow!("环境 {env_id} 里没有可用页面（只有控制台标签或都连不上）"));
+            return Err(anyhow!(
+                "环境 {env_id} 里没有可用页面（只有控制台标签或都连不上）"
+            ));
         }
         const PROBE: &str = r#"(() => {
   const t = document.body ? document.body.innerText : "";
@@ -880,7 +888,10 @@ fn num_of(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => {
-            let t: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+            let t: String = s
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
             if t.is_empty() {
                 None
             } else {
@@ -950,9 +961,7 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length",
         "text" => "document.body ? document.body.innerText.slice(0,20000) : ''",
         // 页面上所有和 cor3 有关的全局名字，用来核对脚本里的函数名是否有对得上的
-        "functions" => {
-            r#"JSON.stringify(Object.keys(window).filter(k => /cor3/i.test(k)).sort())"#
-        }
+        "functions" => r#"JSON.stringify(Object.keys(window).filter(k => /cor3/i.test(k)).sort())"#,
         // 扩展真实写进 chrome.storage.sync 的开关清单。
         // MV3 里 get 返回 Promise，必须 await；页面里没有 chrome 对象时返回空数组，不报错。
         "storageKeys" => {
@@ -1159,7 +1168,10 @@ mod tests {
         assert!(js.contains("PointerEvent"));
         // 文字要能正确转义（引号、反斜杠不会破坏 JS）
         let tricky = crate::cdp::click_by_text_js(r#"he said "hi""#);
-        assert!(tricky.contains(r#"\"hi\""#) || tricky.contains(r#"\"hi\""#), "引号没转义好");
+        assert!(
+            tricky.contains(r#"\"hi\""#) || tricky.contains(r#"\"hi\""#),
+            "引号没转义好"
+        );
     }
 
     /// 回执里的参数快照不许带令牌——它是给面板看的，会被复制粘贴到聊天里。
@@ -1212,7 +1224,12 @@ mod tests {
         // 任何表达式里都不能出现刷新/导航
         for f in OBSERVE_FIELDS {
             let e = observe_expr(f).unwrap().to_lowercase();
-            for bad in ["location.reload", "location.href =", "window.open", "navigate"] {
+            for bad in [
+                "location.reload",
+                "location.href =",
+                "window.open",
+                "navigate",
+            ] {
                 assert!(!e.contains(bad), "{f} 的表达式里出现了 {bad}");
             }
         }
@@ -1229,14 +1246,20 @@ mod tests {
     #[test]
     fn ui_components_lists_clickable_names_safely() {
         let e = observe_expr("ui_components").expect("ui_components 应当被允许");
-        assert!(e.contains("data-component-name"), "要按语义标识取，不靠坐标");
+        assert!(
+            e.contains("data-component-name"),
+            "要按语义标识取，不靠坐标"
+        );
         assert!(e.contains("getBoundingClientRect"), "要带可见性判断");
         assert!(e.contains("visible"), "输出里要有 visible 字段");
         assert!(
             e.contains("findIndex(x => x.name === v.name)"),
             "要去重：同组件常有隐藏副本"
         );
-        assert!(e.contains("slice(0, 120)"), "要有上限，否则大界面一条回执几百 KB");
+        assert!(
+            e.contains("slice(0, 120)"),
+            "要有上限，否则大界面一条回执几百 KB"
+        );
         assert!(e.contains("truncated"), "截断了要标出来，别让人以为看全了");
         assert!(e.contains("total"), "要给出实际总数，才知道截掉多少");
         // 只读：不许出现点击/输入
@@ -1269,7 +1292,8 @@ mod tests {
         assert_eq!(s.total, None);
 
         // 数字形态也认（万一哪天 JS 那边换了写法）
-        let s = status_from_panel(r#"{"credits":5000,"renown":3.5,"progress":7,"total":50}"#).unwrap();
+        let s =
+            status_from_panel(r#"{"credits":5000,"renown":3.5,"progress":7,"total":50}"#).unwrap();
         assert_eq!(s.progress, Some(7));
     }
 

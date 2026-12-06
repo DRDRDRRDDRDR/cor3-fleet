@@ -127,7 +127,10 @@ fn fallback_is_same_model_on_two_upstreams() {
         2,
         "deepseek-v4-1-flash 应该正好两条 deployment（主 + 备），现在是 {} 条：{:?}",
         primary.len(),
-        deployments.iter().map(|d| &d.model_name).collect::<Vec<_>>()
+        deployments
+            .iter()
+            .map(|d| &d.model_name)
+            .collect::<Vec<_>>()
     );
 
     let base_a = primary[0].api_base.as_deref().unwrap_or_default();
@@ -323,7 +326,12 @@ fn token_hits(text: &str) -> Vec<String> {
                 .collect();
             // 占位符形如 sk-... 或 sk-cor3-local，长度远小于真令牌
             if tail.len() >= 24 {
-                hits.push(format!("第 {} 行有一个 {} 开头的长串（{} 位）", idx + 1, sk_prefix, tail.len()));
+                hits.push(format!(
+                    "第 {} 行有一个 {} 开头的长串（{} 位）",
+                    idx + 1,
+                    sk_prefix,
+                    tail.len()
+                ));
             }
         }
         for p in &gh_prefixes {
@@ -333,7 +341,12 @@ fn token_hits(text: &str) -> Vec<String> {
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .count();
                 if tail >= 20 {
-                    hits.push(format!("第 {} 行有一个 {} 开头的令牌（{} 位）", idx + 1, p, tail));
+                    hits.push(format!(
+                        "第 {} 行有一个 {} 开头的令牌（{} 位）",
+                        idx + 1,
+                        p,
+                        tail
+                    ));
                 }
             }
         }
@@ -346,18 +359,33 @@ fn no_literal_secrets_in_repo() {
     let root = repo_root();
     let mut files = Vec::new();
     walk(&root, &mut files);
-    assert!(files.len() > 20, "只扫到 {} 个文本文件，路径可能算错了", files.len());
+    assert!(
+        files.len() > 20,
+        "只扫到 {} 个文本文件，路径可能算错了",
+        files.len()
+    );
 
     let mut found: Vec<String> = Vec::new();
     for path in &files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         // .env 里本来就放真密钥，它被 .gitignore 忽略、不进仓库，不扫
         if name.starts_with(".env") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let Ok(text) = String::from_utf8(bytes) else { continue };
-        let rel = path.strip_prefix(&root).unwrap_or(path).display().to_string();
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
         for hit in token_hits(&text) {
             found.push(format!("{rel} {hit}"));
         }

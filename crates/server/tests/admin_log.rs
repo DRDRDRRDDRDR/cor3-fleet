@@ -120,7 +120,10 @@ async fn log_tail_returns_the_end_of_todays_file() {
     assert_eq!(v["count"], 5);
     assert_eq!(v["truncated"], true, "前面还有 25 行没给");
     let lines = v["lines"].as_array().unwrap();
-    assert!(lines[4].as_str().unwrap().contains("第 29 行"), "最后一行应当是文件末尾");
+    assert!(
+        lines[4].as_str().unwrap().contains("第 29 行"),
+        "最后一行应当是文件末尾"
+    );
     assert!(lines[0].as_str().unwrap().contains("第 25 行"));
     assert!(
         !v["file"].as_str().unwrap().contains('/') && !v["file"].as_str().unwrap().contains('\\'),
@@ -162,16 +165,32 @@ async fn log_list_shows_which_days_exist_newest_first() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["today"], today.format("%Y%m%d").to_string());
     let files = v["files"].as_array().unwrap();
-    assert_eq!(files.len(), 3, "只有 server-YYYYMMDD.log 算，node-/txt 不算");
+    assert_eq!(
+        files.len(),
+        3,
+        "只有 server-YYYYMMDD.log 算，node-/txt 不算"
+    );
     assert_eq!(files[0]["today"], true);
     // 倒序：今天 → 昨天 → 前天
-    let days: Vec<&str> = files.iter().map(|f| f["compact"].as_str().unwrap()).collect();
+    let days: Vec<&str> = files
+        .iter()
+        .map(|f| f["compact"].as_str().unwrap())
+        .collect();
     let want: Vec<String> = (0..3)
-        .map(|back| (today - chrono::Duration::days(back)).format("%Y%m%d").to_string())
+        .map(|back| {
+            (today - chrono::Duration::days(back))
+                .format("%Y%m%d")
+                .to_string()
+        })
         .collect();
     assert_eq!(days, want.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     // compact 就是 /api/admin/log?date= 能吃的那种 8 位数字，面板原样填过去
-    assert_eq!(files[1]["date"], (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string());
+    assert_eq!(
+        files[1]["date"],
+        (today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string()
+    );
     assert!(files[1]["name"].as_str().unwrap().ends_with(".log"));
     assert!(files[1]["bytes"].as_u64().unwrap() > 0);
     assert_eq!(files[2]["today"], false);

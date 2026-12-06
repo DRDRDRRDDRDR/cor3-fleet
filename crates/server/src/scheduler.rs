@@ -222,12 +222,7 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
     }
     targets.sort();
 
-    let existing: Vec<String> = st
-        .store
-        .tasks()
-        .iter()
-        .map(|t| t.task.id.clone())
-        .collect();
+    let existing: Vec<String> = st.store.tasks().iter().map(|t| t.task.id.clone()).collect();
 
     // 卡住的工作流本轮不发。连续三条没成还按原间隔发，只是换个方式烧账号：
     // 页面没变、接口没变，重试第三次和第一次是同一个结果。修好之前让位。
@@ -547,7 +542,11 @@ mod tests {
         st.store.upsert_account(a);
 
         let now = chrono::Utc::now().timestamp();
-        assert_eq!(tick_with(&st, now, &default_jobs()), 1, "一个号同时只留一条任务");
+        assert_eq!(
+            tick_with(&st, now, &default_jobs()),
+            1,
+            "一个号同时只留一条任务"
+        );
         let t = st.store.tasks().remove(0);
         assert_eq!(t.task.id, format!("seq1-valuable-seller-{}", now / 21600));
         assert!(t.task.expect.is_some(), "调度器建的任务也要带预期");
@@ -560,7 +559,12 @@ mod tests {
             now + 5,
         );
         let got = st.store.tasks().remove(0);
-        assert_eq!(got.result["expectMet"]["met"], json!(true), "卖完余额涨了：{}", got.result);
+        assert_eq!(
+            got.result["expectMet"]["met"],
+            json!(true),
+            "卖完余额涨了：{}",
+            got.result
+        );
         assert_eq!(got.state, "done", "判定只记录，不改任务状态");
 
         let ex = st.store.overview()["expects"].clone();
@@ -593,7 +597,10 @@ mod tests {
         );
         let got = st.store.tasks().remove(0);
         assert_eq!(got.result["expectMet"]["met"], json!(false));
-        assert_eq!(got.result["expectMet"]["details"][0]["metric"], json!("credits"));
+        assert_eq!(
+            got.result["expectMet"]["details"][0]["metric"],
+            json!("credits")
+        );
         // 只记录：账号照旧 idle，工作流照常发
         assert_eq!(st.store.account("seq1").unwrap().state, "idle");
         assert!(st.store.stalled_workflows().is_empty());
@@ -656,8 +663,13 @@ mod tests {
                 },
                 100 + i,
             );
-            st.store
-                .finish_task(&id, cor3_common::TaskState::Failed, serde_json::json!({}), vec![], 200 + i);
+            st.store.finish_task(
+                &id,
+                cor3_common::TaskState::Failed,
+                serde_json::json!({}),
+                vec![],
+                200 + i,
+            );
         }
     }
 
@@ -676,8 +688,7 @@ mod tests {
     }
 
     fn stall_events(st: &Arc<AppState>) -> usize {
-        st.store
-            .overview()["events"]
+        st.store.overview()["events"]
             .as_array()
             .map(|v| v.iter().filter(|e| e["kind"] == "workflow.stalled").count())
             .unwrap_or(0)
@@ -721,14 +732,21 @@ mod tests {
             .map(|t| t.task.id)
             .collect();
         assert_eq!(queued, vec!["seq1-keep-alive-11".to_string()]);
-        assert!(st.store.stalled_workflows().iter().any(|s| s.workflow == "monitor"));
+        assert!(st
+            .store
+            .stalled_workflows()
+            .iter()
+            .any(|s| s.workflow == "monitor"));
         assert_eq!(stall_events(&st), 1, "卡住要落一条事件，人得能看见");
 
         // 下一轮：monitor 还是不发（只发下一个时间槽的保活），事件也不重复写
         let created = tick_with(&st, 20_000, &jobs);
         assert_eq!(created, 1, "只发保活");
         assert!(
-            !st.store.tasks().iter().any(|t| t.task.id == "seq1-monitor-33"),
+            !st.store
+                .tasks()
+                .iter()
+                .any(|t| t.task.id == "seq1-monitor-33"),
             "卡住的 monitor 换到下一个时间槽也不该发"
         );
         assert_eq!(stall_events(&st), 1);
@@ -768,10 +786,13 @@ mod tests {
     }
 
     fn skip_events(st: &Arc<AppState>) -> usize {
-        st.store
-            .overview()["events"]
+        st.store.overview()["events"]
             .as_array()
-            .map(|v| v.iter().filter(|e| e["kind"] == "playbook.skipping").count())
+            .map(|v| {
+                v.iter()
+                    .filter(|e| e["kind"] == "playbook.skipping")
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -841,8 +862,7 @@ mod tests {
     }
 
     fn unmet_events(st: &Arc<AppState>) -> usize {
-        st.store
-            .overview()["events"]
+        st.store.overview()["events"]
             .as_array()
             .map(|v| v.iter().filter(|e| e["kind"] == "expect.unmet").count())
             .unwrap_or(0)
@@ -931,7 +951,10 @@ mod tests {
     fn workflows_without_expect_follows_the_plan() {
         let silent = workflows_without_expect(&default_jobs());
         for name in ["monitor", "keep-alive", "refresh-markets", "collect-all"] {
-            assert!(silent.contains(name), "{name} 按设计不带预期，得排除：{silent:?}");
+            assert!(
+                silent.contains(name),
+                "{name} 按设计不带预期，得排除：{silent:?}"
+            );
         }
         for name in ["auto-jobs", "valuable-seller"] {
             assert!(
@@ -942,8 +965,7 @@ mod tests {
     }
 
     fn missing_events(st: &Arc<AppState>) -> usize {
-        st.store
-            .overview()["events"]
+        st.store.overview()["events"]
             .as_array()
             .map(|v| v.iter().filter(|e| e["kind"] == "expect.missing").count())
             .unwrap_or(0)
@@ -988,7 +1010,11 @@ mod tests {
         assert_eq!(missing_events(&st), 0, "还没跑 tick，不该凭空报警");
 
         tick_with(&st, 10_000, &one_job());
-        assert_eq!(missing_events(&st), 1, "连着三条判得动却没带 expect 要落一条事件");
+        assert_eq!(
+            missing_events(&st),
+            1,
+            "连着三条判得动却没带 expect 要落一条事件"
+        );
 
         tick_with(&st, 20_000, &one_job());
         assert_eq!(missing_events(&st), 1, "同一账号 × 同一工作流每天一条");
@@ -1003,11 +1029,21 @@ mod tests {
         assert_eq!(ev["account"], "seq1");
         assert_eq!(ev["details"]["workflow"], "daily");
         assert_eq!(ev["details"]["streak"], 3);
-        assert_eq!(ev["details"]["reads"], serde_json::json!(["observe_status"]));
+        assert_eq!(
+            ev["details"]["reads"],
+            serde_json::json!(["observe_status"])
+        );
         assert_eq!(ev["details"]["lastTask"], "seq1-daily-3");
 
         // 只告警：任务还是 done、账号还是 idle、这条工作流照发
-        assert_eq!(st.store.tasks().iter().filter(|t| t.state == "done").count(), 3);
+        assert_eq!(
+            st.store
+                .tasks()
+                .iter()
+                .filter(|t| t.state == "done")
+                .count(),
+            3
+        );
         assert_eq!(st.store.account("seq1").unwrap().state, "idle");
         assert_eq!(st.store.account("seq1").unwrap().no_progress, 0);
         assert!(st.store.stalled_workflows().is_empty());
@@ -1053,6 +1089,10 @@ mod tests {
         back_to_idle(&st);
 
         tick_with(&st, 10_000, &one_job());
-        assert_eq!(missing_events(&st), 0, "monitor 自己就是读数那一步，按设计不带预期");
+        assert_eq!(
+            missing_events(&st),
+            0,
+            "monitor 自己就是读数那一步，按设计不带预期"
+        );
     }
 }

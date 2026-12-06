@@ -493,7 +493,13 @@ mod tests {
     /// 空转告警是给人看的，模板里那几块不能被人手滑删掉。
     #[test]
     fn page_shows_stall_notice() {
-        for needle in ["id=\"notice\"", "data.alerts", "kind === 'stalled'", "<b>空转</b>", "已暂停下发"] {
+        for needle in [
+            "id=\"notice\"",
+            "data.alerts",
+            "kind === 'stalled'",
+            "<b>空转</b>",
+            "已暂停下发",
+        ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
     }
@@ -527,12 +533,20 @@ mod tests {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
         // 反证项：这三样是「面板自己算」的痕迹，重新出现就说明规则被拆回两份了
-        for banned in ["addAlert(", "alerts.sort(", "data.stalled", "playbooks.flagged"] {
+        for banned in [
+            "addAlert(",
+            "alerts.sort(",
+            "data.stalled",
+            "playbooks.flagged",
+        ] {
             assert!(!PAGE.contains(banned), "面板又在自己拼告警了：{banned}");
         }
         // 四种指标都要能说出「拖了多久」，不能只有一种带
         for kind in ["空转", "跳过", "未达标", "缺预期"] {
-            assert!(PAGE.contains(&format!("<b>{kind}</b>")), "告警里缺少「{kind}」这一类");
+            assert!(
+                PAGE.contains(&format!("<b>{kind}</b>")),
+                "告警里缺少「{kind}」这一类"
+            );
         }
     }
 
@@ -612,7 +626,8 @@ mod tests {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
         assert!(
-            !PAGE.contains("type=\"text\" id=\"logdate\"") && !PAGE.contains("placeholder=\"YYYYMMDD"),
+            !PAGE.contains("type=\"text\" id=\"logdate\"")
+                && !PAGE.contains("placeholder=\"YYYYMMDD"),
             "日期不该再是手输的输入框"
         );
     }
@@ -633,7 +648,10 @@ mod tests {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
         // 跳过要能在任务列表里直接看见，不用展开 JSON
-        assert!(PAGE.contains("t.result.skippedSteps"), "任务表缺少跳过步数标记");
+        assert!(
+            PAGE.contains("t.result.skippedSteps"),
+            "任务表缺少跳过步数标记"
+        );
     }
 
     /// 跳过步数说不清原因，参数快照才说得清。
@@ -666,7 +684,10 @@ mod tests {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
         // 判定不改任务状态，所以别在面板上把未达标画成失败
-        assert!(!PAGE.contains("expectMet ? 'failed'"), "未达标不该被画成任务失败");
+        assert!(
+            !PAGE.contains("expectMet ? 'failed'"),
+            "未达标不该被画成任务失败"
+        );
     }
 
     /// 「未达标」也要自己吭声，而且必须先能看出「有多少任务真的带了 expect」。

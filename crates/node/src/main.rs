@@ -87,8 +87,8 @@ async fn main() -> Result<()> {
         .find(|a| !a.starts_with("--"))
         .cloned()
         .unwrap_or_else(|| "node.json".to_string());
-    let raw = std::fs::read_to_string(&cfg_path)
-        .with_context(|| format!("读不到配置文件 {cfg_path}"))?;
+    let raw =
+        std::fs::read_to_string(&cfg_path).with_context(|| format!("读不到配置文件 {cfg_path}"))?;
     let fc: FileConfig = serde_json::from_str(&raw).context("配置文件格式不对")?;
 
     // 日志在读到配置之后才接线：目录是配置里的（`logDir`，默认 ./logs），
@@ -193,8 +193,14 @@ async fn main() -> Result<()> {
             Ok(ws) => {
                 tracing::info!(node = %fc.node_id, server = %fc.server, "已连接服务器");
                 let policy = cor3_common::GuardPolicy::default();
-                if let Err(e) =
-                    link::run(ws, node_cfg.clone(), executor.clone(), policy, spool.clone()).await
+                if let Err(e) = link::run(
+                    ws,
+                    node_cfg.clone(),
+                    executor.clone(),
+                    policy,
+                    spool.clone(),
+                )
+                .await
                 {
                     tracing::warn!(error = %e, "连接结束");
                 }
@@ -227,7 +233,9 @@ fn tcp_reachable(server: &str) -> bool {
     match host_port.to_socket_addrs() {
         Ok(mut addrs) => addrs
             .next()
-            .map(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok())
+            .map(|a| {
+                std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()
+            })
             .unwrap_or(false),
         Err(_) => false,
     }
@@ -237,7 +245,12 @@ fn tcp_reachable(server: &str) -> bool {
 fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> Result<()> {
     let mut ok = true;
     let line = |name: &str, pass: bool, detail: String| {
-        println!("{} {:<28} {}", if pass { "[ok]  " } else { "[fail]" }, name, detail);
+        println!(
+            "{} {:<28} {}",
+            if pass { "[ok]  " } else { "[fail]" },
+            name,
+            detail
+        );
     };
 
     line("配置文件", true, format!("{} 个账号", fc.accounts.len()));
@@ -286,10 +299,7 @@ fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> R
             );
             ok &= writable;
         }
-        LogTarget::Off => println!(
-            "[info] {:<28} 已关闭（只写 stdout）",
-            "日志目录"
-        ),
+        LogTarget::Off => println!("[info] {:<28} 已关闭（只写 stdout）", "日志目录"),
     }
 
     // 脚本目录：少拷 playbooks/ 或名字对不上，只会在跑任务时静默「跳过 N 步」，
@@ -334,7 +344,10 @@ fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> R
     match std::fs::read_to_string(&fc.token_file) {
         Ok(t) if !t.trim().is_empty() => line("节点令牌", true, "已存在".into()),
         // 没有令牌不是错误：首次正常启动会用注册码换一个
-        _ => println!("[info] 节点令牌                     {}（首次启动时换取）", fc.token_file),
+        _ => println!(
+            "[info] 节点令牌                     {}（首次启动时换取）",
+            fc.token_file
+        ),
     }
 
     // 只用到编译器检查，不实际打开浏览器
@@ -365,10 +378,16 @@ mod example_config {
         let fc: FileConfig = serde_json::from_str(example()).expect("示例配置解析失败");
 
         assert_eq!(fc.node_id, "node-a");
-        assert!(fc.server.starts_with("http://"), "示例服务器地址要是 http 开头");
+        assert!(
+            fc.server.starts_with("http://"),
+            "示例服务器地址要是 http 开头"
+        );
         assert_eq!(fc.accounts.len(), 3, "示例应当演示「一台机器多个账号」");
         assert_eq!(
-            fc.accounts.iter().map(|a| a.alias.as_str()).collect::<Vec<_>>(),
+            fc.accounts
+                .iter()
+                .map(|a| a.alias.as_str())
+                .collect::<Vec<_>>(),
             ["seq1", "seq2", "seq3"]
         );
         assert!(fc.accounts.iter().all(|a| !a.env_id.is_empty()));
@@ -407,4 +426,3 @@ mod example_config {
         assert!(fc.accounts.is_empty());
     }
 }
-

@@ -32,12 +32,12 @@ impl LlmClient {
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
         }
-        let resp = rb.send().await.with_context(|| format!("请求网关失败：{url}"))?;
-        let status = resp.status();
-        let payload: Value = resp
-            .json()
+        let resp = rb
+            .send()
             .await
-            .context("网关返回的不是 JSON")?;
+            .with_context(|| format!("请求网关失败：{url}"))?;
+        let status = resp.status();
+        let payload: Value = resp.json().await.context("网关返回的不是 JSON")?;
 
         if !status.is_success() {
             let msg = payload

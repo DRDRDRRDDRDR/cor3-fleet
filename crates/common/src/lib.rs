@@ -90,7 +90,7 @@ impl Action {
             Action::TerminalCmd { .. } => "terminal_cmd",
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
-        Action::UiPressKey { .. } => "ui_press_key",
+            Action::UiPressKey { .. } => "ui_press_key",
             Action::HelperCall { .. } => "helper_call",
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
@@ -190,7 +190,9 @@ impl Action {
     pub fn signature(&self) -> String {
         match self {
             Action::ObserveStatus => "observe_status".into(),
-            Action::ObserveShot { tag } => format!("observe_shot:{}", tag.clone().unwrap_or_default()),
+            Action::ObserveShot { tag } => {
+                format!("observe_shot:{}", tag.clone().unwrap_or_default())
+            }
             Action::ObservePage { fields } => format!("observe_page:{}", fields.join(",")),
             Action::AppOpen { app } => format!("app_open:{app}"),
             Action::AppClose { app } => format!("app_close:{app}"),
@@ -201,7 +203,10 @@ impl Action {
                 text.clone().unwrap_or_default()
             ),
             Action::UiType { selector, text } => {
-                format!("ui_type:{selector}:{}", text.chars().take(32).collect::<String>())
+                format!(
+                    "ui_type:{selector}:{}",
+                    text.chars().take(32).collect::<String>()
+                )
             }
             Action::UiPressKey { key } => format!("ui_press_key:{key}"),
             Action::HelperCall { func, .. } => format!("helper_call:{func}"),
@@ -576,7 +581,10 @@ pub enum NodeMsg {
         policy_version: u32,
     },
     #[serde(rename_all = "camelCase")]
-    Beat { at: i64, snapshots: Vec<Snapshot> },
+    Beat {
+        at: i64,
+        snapshots: Vec<Snapshot>,
+    },
     Claim,
     #[serde(rename_all = "camelCase")]
     Progress {
@@ -618,7 +626,11 @@ pub enum ServerMsg {
         task: Option<Task>,
     },
     #[serde(rename_all = "camelCase")]
-    Control { op: String, #[serde(default)] task_id: Option<String> },
+    Control {
+        op: String,
+        #[serde(default)]
+        task_id: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Policy { policy: GuardPolicy },
     #[serde(rename_all = "camelCase")]
@@ -673,7 +685,11 @@ pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String>
 }
 
 /// 校验任务的动作与账号模式是否合法。服务器入队前和节点执行前都会调用。
-pub fn validate_task(task: &Task, policy: &GuardPolicy, account_frozen: bool) -> Result<(), String> {
+pub fn validate_task(
+    task: &Task,
+    policy: &GuardPolicy,
+    account_frozen: bool,
+) -> Result<(), String> {
     if task.actions.is_empty() {
         return Err("任务没有任何动作".into());
     }
@@ -1003,7 +1019,15 @@ fn looks_like_secret_key(key: &str) -> bool {
 /// 单号、名字、URL 也可能很长，误杀会让这份快照失去诊断价值。
 fn looks_like_secret_value(s: &str) -> bool {
     let t = s.trim();
-    const PREFIXES: [&str; 7] = ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "Bearer ", "eyJ"];
+    const PREFIXES: [&str; 7] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "Bearer ",
+        "eyJ",
+    ];
     PREFIXES.iter().any(|p| t.starts_with(p))
 }
 
@@ -1059,7 +1083,16 @@ mod tests {
                 "{k} 应当允许"
             );
         }
-        for k in ["F5", "F12", "F11", "Backspace", "Delete", "enter", "", "Control+W"] {
+        for k in [
+            "F5",
+            "F12",
+            "F11",
+            "Backspace",
+            "Delete",
+            "enter",
+            "",
+            "Control+W",
+        ] {
             assert!(
                 check_action(&Action::UiPressKey { key: k.into() }, &p).is_err(),
                 "{k} 不该被允许（刷新/调试器/删除键都是坑，大小写也不放宽）"
@@ -1166,7 +1199,10 @@ mod tests {
         let a = Action::TerminalCmd {
             cmd: "daily".into(),
         };
-        assert_eq!(fill_args(&a, &serde_json::json!({"x": 1})).unwrap(), Some(a.clone()));
+        assert_eq!(
+            fill_args(&a, &serde_json::json!({"x": 1})).unwrap(),
+            Some(a.clone())
+        );
         // 没闭合的 `${` 当普通文字
         let b = Action::UiType {
             selector: "#a".into(),
@@ -1222,9 +1258,18 @@ mod tests {
     #[test]
     fn playbook_rejects_red_line_actions() {
         let cases = [
-            (r#"[{"do":"terminal_cmd","cmd":"restore"}]"#, "终端命令被禁止"),
-            (r#"[{"do":"app_open","app":"客服中心"}]"#, "应用不在允许列表"),
-            (r#"[{"do":"ext_trigger","kind":"auto_everything"}]"#, "未知的扩展工作流"),
+            (
+                r#"[{"do":"terminal_cmd","cmd":"restore"}]"#,
+                "终端命令被禁止",
+            ),
+            (
+                r#"[{"do":"app_open","app":"客服中心"}]"#,
+                "应用不在允许列表",
+            ),
+            (
+                r#"[{"do":"ext_trigger","kind":"auto_everything"}]"#,
+                "未知的扩展工作流",
+            ),
             (r#"[{"do":"wait","ms":90000}]"#, "等待时间超过"),
         ];
         for (raw, want) in cases {
@@ -1235,7 +1280,9 @@ mod tests {
 
     #[test]
     fn playbook_rejects_empty_broken_and_nested() {
-        assert!(validate_playbook("[]", &policy()).unwrap_err().contains("一步都没有"));
+        assert!(validate_playbook("[]", &policy())
+            .unwrap_err()
+            .contains("一步都没有"));
         assert!(validate_playbook("不是 JSON", &policy())
             .unwrap_err()
             .contains("解析失败"));
@@ -1261,8 +1308,11 @@ mod tests {
     /// 裸动作数组仍然照旧解析（老脚本一个字都不用改），备注与待核实都是空的。
     #[test]
     fn a_bare_array_is_a_verified_playbook() {
-        let f = parse_playbook(r#"[{"do":"observe_status"},{"do":"wait","ms":1000}]"#, &policy())
-            .expect("老写法不该被拒");
+        let f = parse_playbook(
+            r#"[{"do":"observe_status"},{"do":"wait","ms":1000}]"#,
+            &policy(),
+        )
+        .expect("老写法不该被拒");
         assert_eq!(f.steps.len(), 2);
         assert!(f.is_verified(), "裸数组没有 pending，应当算已核实");
         assert!(f.note.is_none());
@@ -1282,7 +1332,10 @@ mod tests {
         assert!(!f.is_verified());
         // 去重：同一个名字写两遍不算两处不确定
         assert_eq!(f.pending, vec!["__cor3ValuableSellItems".to_string()]);
-        assert_eq!(f.note.as_deref(), Some("函数名来自旧交接文档，没在当前版本上验过"));
+        assert_eq!(
+            f.note.as_deref(),
+            Some("函数名来自旧交接文档，没在当前版本上验过")
+        );
         // 动作红线在对象形式里同样生效
         let bad = r#"{"steps":[{"do":"terminal_cmd","cmd":"restore"}]}"#;
         assert!(parse_playbook(bad, &policy()).unwrap_err().contains("禁止"));
@@ -1309,7 +1362,9 @@ mod tests {
 
         // 缺 steps 也要说清楚
         let missing = r#"{"note":"只有备注"}"#;
-        assert!(parse_playbook(missing, &policy()).unwrap_err().contains("缺少 steps"));
+        assert!(parse_playbook(missing, &policy())
+            .unwrap_err()
+            .contains("缺少 steps"));
     }
 
     // ---- 参数快照 ----
@@ -1357,9 +1412,8 @@ mod tests {
     #[test]
     fn args_snapshot_truncates_long_inputs() {
         let long = "号".repeat(200);
-        let many: serde_json::Map<String, Value> = (0..30)
-            .map(|i| (format!("k{i:02}"), json!(i)))
-            .collect();
+        let many: serde_json::Map<String, Value> =
+            (0..30).map(|i| (format!("k{i:02}"), json!(i))).collect();
         let snap = args_snapshot(&json!({
             "note": long,
             "list": [1,2,3,4,5,6],
@@ -1367,16 +1421,27 @@ mod tests {
             "many": Value::Object(many),
         }));
         let note = snap["note"].as_str().unwrap();
-        assert_eq!(note.chars().count(), ARGS_SNAPSHOT_CHARS + 1, "64 个字符 + 省略号");
+        assert_eq!(
+            note.chars().count(),
+            ARGS_SNAPSHOT_CHARS + 1,
+            "64 个字符 + 省略号"
+        );
         assert!(note.ends_with('…'));
         // 中文按字符截，不按字节
         assert!(note.chars().all(|c| c == '号' || c == '…'));
         let list = snap["list"].as_array().unwrap();
         assert_eq!(list.len(), ARGS_SNAPSHOT_ITEMS + 1, "4 项 + 一条省略");
         assert!(list.last().unwrap().as_str().unwrap().contains("还有 2 项"));
-        assert_eq!(snap["deep"]["a"], "{1 个键}", "第二层对象整段折叠，不再往里走");
+        assert_eq!(
+            snap["deep"]["a"], "{1 个键}",
+            "第二层对象整段折叠，不再往里走"
+        );
         let many_keys = snap["many"].as_object().unwrap();
-        assert_eq!(many_keys.len(), ARGS_SNAPSHOT_KEYS + 1, "16 个键 + 一条省略");
+        assert_eq!(
+            many_keys.len(),
+            ARGS_SNAPSHOT_KEYS + 1,
+            "16 个键 + 一条省略"
+        );
         assert!(many_keys["…"].as_str().unwrap().contains("还有 14 个键"));
     }
 
@@ -1397,7 +1462,10 @@ mod tests {
         // 两个必需参数，只给一个：拒
         let err = Action::check_helper_args("__cor3AutoJobTake", &json!(["JOB-1"])).unwrap_err();
         assert!(err.contains("需要 2 个位置参数"), "{err}");
-        assert!(err.contains("畸形 WS"), "要说清后果，否则看的人以为只是风格问题：{err}");
+        assert!(
+            err.contains("畸形 WS"),
+            "要说清后果，否则看的人以为只是风格问题：{err}"
+        );
         // 给够两个：过
         assert!(Action::check_helper_args("__cor3AutoJobTake", &json!(["M", "JOB-1"])).is_ok());
         // null / 缺失 = 零个
@@ -1441,7 +1509,11 @@ mod tests {
     #[test]
     fn repo_step_scripts_pass_helper_arg_check() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
-        for name in ["market-refresh-steps", "valuable-sell-steps", "expedition-collect-steps"] {
+        for name in [
+            "market-refresh-steps",
+            "valuable-sell-steps",
+            "expedition-collect-steps",
+        ] {
             let raw = std::fs::read_to_string(dir.join(format!("{name}.json")))
                 .unwrap_or_else(|e| panic!("读不到 {name}.json：{e}"));
             parse_playbook(&raw, &GuardPolicy::default())

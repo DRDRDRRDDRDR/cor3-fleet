@@ -9,9 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cor3_common::{
-    AccountMode, Action, GuardPolicy, Task, TaskState,
-};
+use cor3_common::{AccountMode, Action, GuardPolicy, Task, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -298,7 +296,10 @@ fn prev_state_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "state.json".into());
-    let stem = match name.strip_suffix(".json").or_else(|| name.strip_suffix(".JSON")) {
+    let stem = match name
+        .strip_suffix(".json")
+        .or_else(|| name.strip_suffix(".JSON"))
+    {
         Some(s) => s.to_string(),
         None => name.clone(),
     };
@@ -631,7 +632,11 @@ impl Store {
                 db.planner_day = today.clone();
                 db.planner_calls = 0;
             }
-            (db.planner_day.clone(), db.planner_calls, db.planner_daily_limit.max(1))
+            (
+                db.planner_day.clone(),
+                db.planner_calls,
+                db.planner_daily_limit.max(1),
+            )
         })
     }
 
@@ -704,9 +709,7 @@ impl Store {
                 .values()
                 .filter(|t| {
                     t.state == TaskState::Running.as_str()
-                        && t.started_at
-                            .map(|s| now - s > timeout_secs)
-                            .unwrap_or(true)
+                        && t.started_at.map(|s| now - s > timeout_secs).unwrap_or(true)
                 })
                 .map(|t| (t.task.id.clone(), t.task.account.clone()))
                 .collect();
@@ -787,7 +790,13 @@ impl Store {
         self.with(|db| db.accounts.get(alias).cloned())
     }
 
-    pub fn set_account_flags(&self, alias: &str, mode: Option<String>, read_only: Option<bool>, state: Option<String>) {
+    pub fn set_account_flags(
+        &self,
+        alias: &str,
+        mode: Option<String>,
+        read_only: Option<bool>,
+        state: Option<String>,
+    ) {
         self.with(|db| {
             if let Some(a) = db.accounts.get_mut(alias) {
                 if let Some(m) = mode {
@@ -863,9 +872,10 @@ impl Store {
                 if c.task.too_long(max_actions) {
                     continue;
                 }
-                let account_running = db.tasks.values().any(|t| {
-                    t.state == "running" && t.task.account == c.task.account
-                });
+                let account_running = db
+                    .tasks
+                    .values()
+                    .any(|t| t.state == "running" && t.task.account == c.task.account);
                 if account_running {
                     continue;
                 }
@@ -887,7 +897,14 @@ impl Store {
                 if let Some(a) = db.accounts.get_mut(&c.task.account) {
                     a.state = "running".into();
                 }
-                self.push_event_locked(db, "api", "task.claimed", Some(&c.task.id), Some(&c.task.account), json!({"node": node_id}));
+                self.push_event_locked(
+                    db,
+                    "api",
+                    "task.claimed",
+                    Some(&c.task.id),
+                    Some(&c.task.account),
+                    json!({"node": node_id}),
+                );
                 return Some(c.task);
             }
             None
@@ -990,7 +1007,10 @@ impl Store {
                 a.state = next_account_state.into();
                 if state == TaskState::Done {
                     a.no_progress = 0;
-                } else if matches!(state, TaskState::Failed | TaskState::Unknown | TaskState::Blocked) {
+                } else if matches!(
+                    state,
+                    TaskState::Failed | TaskState::Unknown | TaskState::Blocked
+                ) {
                     a.no_progress += 1;
                     // G9：连续多次没有进展，账号进入 blocked，等人工处理
                     if a.no_progress >= db.policy.max_no_progress {
@@ -998,7 +1018,14 @@ impl Store {
                     }
                 }
             }
-            self.push_event_locked(db, "node", "task.finished", Some(task_id), Some(&account), json!({"state": state.as_str()}));
+            self.push_event_locked(
+                db,
+                "node",
+                "task.finished",
+                Some(task_id),
+                Some(&account),
+                json!({"state": state.as_str()}),
+            );
             Some(account)
         })
     }
@@ -1497,10 +1524,12 @@ impl Store {
                 let mut v: Vec<&NodeRow> = db.nodes.values().collect();
                 v.sort_by(|a, b| a.node_id.cmp(&b.node_id));
                 v.iter()
-                    .map(|n| json!({
-                        "nodeId": n.node_id, "version": n.version, "envIds": n.env_ids,
-                        "lastSeen": n.last_seen, "online": now - n.last_seen < 60,
-                    }))
+                    .map(|n| {
+                        json!({
+                            "nodeId": n.node_id, "version": n.version, "envIds": n.env_ids,
+                            "lastSeen": n.last_seen, "online": now - n.last_seen < 60,
+                        })
+                    })
                     .collect()
             };
             // 用同一个「今天零点」：面板的今日合计与精算结果对不上，
@@ -1546,10 +1575,18 @@ impl Store {
                     "result": t.result, "evidence": t.evidence,
                 })).collect()
             };
-            let events: Vec<Value> = db.events.iter().rev().take(100).map(|e| json!({
-                "seq": e.seq, "at": e.at, "source": e.source, "kind": e.kind,
-                "taskId": e.task_id, "account": e.account_alias, "details": e.details,
-            })).collect();
+            let events: Vec<Value> = db
+                .events
+                .iter()
+                .rev()
+                .take(100)
+                .map(|e| {
+                    json!({
+                        "seq": e.seq, "at": e.at, "source": e.source, "kind": e.kind,
+                        "taskId": e.task_id, "account": e.account_alias, "details": e.details,
+                    })
+                })
+                .collect();
             // 总管健康度。这里不能调 planner_health()：那会再拿一次锁。
             // 跨天顺手清零，免得凌晨面板还显示昨天的调用次数。
             let today_key = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1909,9 +1946,7 @@ fn playbook_rollup(db: &Db, now: i64, skipping: &[SkippingBook]) -> Value {
                 -acc.runs,
             )
         };
-        key(a)
-            .cmp(&key(b))
-            .then_with(|| a.0.cmp(&b.0))
+        key(a).cmp(&key(b)).then_with(|| a.0.cmp(&b.0))
     });
 
     let books: Vec<Value> = rows.iter().map(|(name, acc)| acc.to_json(name)).collect();
@@ -2266,7 +2301,9 @@ fn missing_locked(
         if !task_reads_status(&t.task, reads_status) {
             continue;
         }
-        per.entry((t.task.account.clone(), workflow)).or_default().push(t);
+        per.entry((t.task.account.clone(), workflow))
+            .or_default()
+            .push(t);
     }
 
     let mut out = vec![];
@@ -2338,7 +2375,12 @@ fn read_sources(task: &Task, reads_status: &std::collections::BTreeSet<String>) 
 /// 一条判定里没满足的指标名，去重、最多三个。面板横幅上写「credits」比写整条子句好读。
 fn failed_metrics(verdict: &Value) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for d in verdict.get("details").and_then(Value::as_array).into_iter().flatten() {
+    for d in verdict
+        .get("details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if d.get("met").and_then(Value::as_bool) != Some(false) {
             continue;
         }
@@ -2427,7 +2469,14 @@ fn stalled_locked(db: &Db, streak: i64) -> Vec<Stalled> {
             }
         }
         if n >= streak {
-            out.push(Stalled { account, workflow, streak: n, last_task, last_at, since });
+            out.push(Stalled {
+                account,
+                workflow,
+                streak: n,
+                last_task,
+                last_at,
+                since,
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -2515,7 +2564,13 @@ fn skipping_locked(db: &Db) -> Vec<SkippingBook> {
     let mut tasks: Vec<&TaskRow> = db
         .tasks
         .values()
-        .filter(|t| !t.is_open() && t.result.get("playbooks").and_then(Value::as_array).is_some())
+        .filter(|t| {
+            !t.is_open()
+                && t.result
+                    .get("playbooks")
+                    .and_then(Value::as_array)
+                    .is_some()
+        })
         .collect();
     // 按结束时间排（同刻按 id 兜底），否则同一份脚本的「连续」是随机的
     tasks.sort_by_key(|t| (t.ended_at(), t.created_at, t.task.id.clone()));
@@ -2708,7 +2763,8 @@ fn merge_by_workflow<T: WorkflowAlert>(rows: &[T], kind: &str) -> Vec<Value> {
     for r in rows {
         by_wf.entry(r.workflow()).or_default().push(r);
     }
-    by_wf.into_iter()
+    by_wf
+        .into_iter()
         .map(|(workflow, rows)| {
             let mut accounts: Vec<String> = rows.iter().map(|r| r.account().to_string()).collect();
             accounts.sort();
@@ -2823,11 +2879,17 @@ pub fn eval_expect(expect: &Value, result: &Value, before_credits: Option<i64>) 
     for c in clauses {
         let metric = c.get("metric").and_then(Value::as_str).unwrap_or("");
         let current = match metric {
-            "credits" => result.get("credits").and_then(Value::as_i64).map(|v| v as f64),
+            "credits" => result
+                .get("credits")
+                .and_then(Value::as_i64)
+                .map(|v| v as f64),
             "renown" => result.get("renown").and_then(Value::as_f64),
             // 面板右上角 `[已完成/总数]` 的分子，节点在 `observe_status` 时读出来。
             // 以前这里认的是 `dailyDone`，而回执里从来没有那个字段，等于写了个永远判不出来的指标。
-            "progress" => result.get("progress").and_then(Value::as_i64).map(|v| v as f64),
+            "progress" => result
+                .get("progress")
+                .and_then(Value::as_i64)
+                .map(|v| v as f64),
             _ => None,
         };
         let Some(cur) = current else {
@@ -2837,7 +2899,9 @@ pub fn eval_expect(expect: &Value, result: &Value, before_credits: Option<i64>) 
         // eq 直接比较。三种指标都是数字，认不出来就记「判不出来」而不是判成没达标
         if let Some(eq) = c.get("eq") {
             let target = eq.as_f64();
-            let met = target.map(|t| (cur - t).abs() < f64::EPSILON).unwrap_or(false);
+            let met = target
+                .map(|t| (cur - t).abs() < f64::EPSILON)
+                .unwrap_or(false);
             if target.is_some() {
                 any_known = true;
             }
@@ -3009,16 +3073,28 @@ mod tests {
     #[test]
     fn expect_progress_and_unknown_metric() {
         let expect = json!({"anyOf":[{"metric":"progress","op":">=","than":25}]});
-        assert_eq!(eval_expect(&expect, &json!({"progress": 30}), None)["met"], true);
-        assert_eq!(eval_expect(&expect, &json!({"progress": 24}), None)["met"], false);
+        assert_eq!(
+            eval_expect(&expect, &json!({"progress": 30}), None)["met"],
+            true
+        );
+        assert_eq!(
+            eval_expect(&expect, &json!({"progress": 24}), None)["met"],
+            false
+        );
         // 这一轮没读到进度（面板没渲染出 [n/m]）→ 判不出来，不许当成没达标
-        assert_eq!(eval_expect(&expect, &json!({"credits": 100}), None)["met"], Value::Null);
+        assert_eq!(
+            eval_expect(&expect, &json!({"credits": 100}), None)["met"],
+            Value::Null
+        );
 
         let unknown = json!({"anyOf":[{"metric":"somethingElse","op":">","than":1}]});
         assert_eq!(eval_expect(&unknown, &json!({}), None)["met"], Value::Null);
         // 没有前值时不能猜
         let need_before = json!({"anyOf":[{"metric":"credits","op":">","than":"before"}]});
-        assert_eq!(eval_expect(&need_before, &json!({"credits":1}), None)["met"], Value::Null);
+        assert_eq!(
+            eval_expect(&need_before, &json!({"credits":1}), None)["met"],
+            Value::Null
+        );
     }
 
     /// expect 的「前值」必须是这条任务**开始之前**的余额。
@@ -3055,7 +3131,11 @@ mod tests {
                 .result
                 .clone()
         };
-        assert_eq!(got("t1")["expectMet"]["met"], Value::Null, "第一次没有前值，不许猜");
+        assert_eq!(
+            got("t1")["expectMet"]["met"],
+            Value::Null,
+            "第一次没有前值，不许猜"
+        );
         assert_eq!(got("t2")["expectMet"]["met"], true, "5000 → 5200 是涨了");
         assert_eq!(got("t3")["expectMet"]["met"], false, "5200 → 5100 是跌了");
         // 前值不许被「这条任务自己写进去的余额」顶掉：涨的那条要能看到 5000 这个基数
@@ -3083,7 +3163,10 @@ mod tests {
         let mut warm = task("seqS-auto-jobs-1", "seqS");
         warm.kind = TaskKind::Daily;
         s.enqueue(warm, 100);
-        assert!(s.claim_for_node("node-a", 100, 60).is_some(), "预热任务要能领走");
+        assert!(
+            s.claim_for_node("node-a", 100, 60).is_some(),
+            "预热任务要能领走"
+        );
         s.finish_task(
             "seqS-auto-jobs-1",
             TaskState::Done,
@@ -3092,7 +3175,9 @@ mod tests {
             101,
         );
         assert_eq!(
-            s.account("seqS").and_then(|a| a.last_status).map(|s| s.credits),
+            s.account("seqS")
+                .and_then(|a| a.last_status)
+                .map(|s| s.credits),
             Some(10000),
             "预热之后账号读数应当是 10000，否则下面的快照取不到东西"
         );
@@ -3130,8 +3215,7 @@ mod tests {
             "判定用的基准必须是 10000"
         );
         assert_eq!(
-            row.result["expectMet"]["met"],
-            true,
+            row.result["expectMet"]["met"], true,
             "10000 → 10050 是自己赚的 50，应当达标"
         );
 
@@ -3155,8 +3239,7 @@ mod tests {
             .expect("找不到第二条卖货任务");
         assert_eq!(row2.before_credits, Some(10050));
         assert_eq!(
-            row2.result["expectMet"]["met"],
-            false,
+            row2.result["expectMet"]["met"], false,
             "余额没动就是没达标，不许因为「比很久以前高」而误判"
         );
     }
@@ -3172,20 +3255,41 @@ mod tests {
         let day = today_start(now) + 60;
 
         let cases = [
-            (json!({"anyOf":[{"metric":"progress","op":">=","than":25}]}), json!({"progress": 30})),
-            (json!({"anyOf":[{"metric":"credits","op":">","than":9000}]}), json!({"credits": 100})),
-            (json!({"anyOf":[{"metric":"somethingElse","eq":1}]}), json!({})),
+            (
+                json!({"anyOf":[{"metric":"progress","op":">=","than":25}]}),
+                json!({"progress": 30}),
+            ),
+            (
+                json!({"anyOf":[{"metric":"credits","op":">","than":9000}]}),
+                json!({"credits": 100}),
+            ),
+            (
+                json!({"anyOf":[{"metric":"somethingElse","eq":1}]}),
+                json!({}),
+            ),
         ];
         for (i, (expect, result)) in cases.iter().enumerate() {
             let id = format!("e{i}");
             let mut t = task(&id, "seqF");
             t.expect = Some(expect.clone());
             s.enqueue(t, day + i as i64);
-            s.finish_task(&id, TaskState::Done, result.clone(), vec![], day + i as i64 + 1);
+            s.finish_task(
+                &id,
+                TaskState::Done,
+                result.clone(),
+                vec![],
+                day + i as i64 + 1,
+            );
         }
         // 没设 expect 的任务不进分母
         s.enqueue(task("plain", "seqF"), day + 10);
-        s.finish_task("plain", TaskState::Done, json!({"credits": 1}), vec![], day + 11);
+        s.finish_task(
+            "plain",
+            TaskState::Done,
+            json!({"credits": 1}),
+            vec![],
+            day + 11,
+        );
 
         let ex = s.overview()["expects"].clone();
         assert_eq!(ex["today"]["checked"], 3, "没设 expect 的不该进分母：{ex}");
@@ -3229,7 +3333,13 @@ mod tests {
         let mut t = task(id, alias);
         t.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":10000}]}));
         s.enqueue(t, at);
-        s.finish_task(id, TaskState::Done, json!({"credits": credits}), vec![], at + 1);
+        s.finish_task(
+            id,
+            TaskState::Done,
+            json!({"credits": credits}),
+            vec![],
+            at + 1,
+        );
     }
 
     /// 「未达标」以前只躺在单条任务的 `result` 里：任务绿的、收益照记，
@@ -3241,7 +3351,10 @@ mod tests {
         s.upsert_account(account("seqU", "node-a", "automation"));
         expect_task(&s, "seqU-refresh-markets-1", "seqU", 9000, 100);
         expect_task(&s, "seqU-refresh-markets-2", "seqU", 9000, 200);
-        assert!(s.unmet_workflows().is_empty(), "两条不够：一次没达到可能是这一轮行情不好");
+        assert!(
+            s.unmet_workflows().is_empty(),
+            "两条不够：一次没达到可能是这一轮行情不好"
+        );
 
         expect_task(&s, "seqU-refresh-markets-3", "seqU", 9000, 300);
         let u = s.unmet_workflows();
@@ -3268,13 +3381,19 @@ mod tests {
         expect_task(&s, "seqU-collect-all-3", "seqU", 12000, 300); // 达标
         expect_task(&s, "seqU-collect-all-4", "seqU", 9000, 400);
         expect_task(&s, "seqU-collect-all-5", "seqU", 9000, 500);
-        assert!(s.unmet_workflows().is_empty(), "中间成过一次，后面才两条，不该报");
+        assert!(
+            s.unmet_workflows().is_empty(),
+            "中间成过一次，后面才两条，不该报"
+        );
 
         expect_task(&s, "seqU-collect-all-6", "seqU", 9000, 600);
         let u = s.unmet_workflows();
         assert_eq!(u[0].streak, 3, "清零之后重新数，只数最近这三条");
         assert_eq!(u[0].last_task, "seqU-collect-all-6");
-        assert_eq!(u[0].since, 401, "切断了，since 也跟着往后挪，不能还指着第 1 条");
+        assert_eq!(
+            u[0].since, 401,
+            "切断了，since 也跟着往后挪，不能还指着第 1 条"
+        );
     }
 
     /// 判不出来（`met: null`）既不算数也不清零。
@@ -3292,7 +3411,13 @@ mod tests {
         let mut t = task("seqU-valuable-seller-3", "seqU");
         t.expect = Some(json!({"anyOf":[{"metric":"credits","op":">","than":10000}]}));
         s.enqueue(t, 300);
-        s.finish_task("seqU-valuable-seller-3", TaskState::Done, json!({}), vec![], 301);
+        s.finish_task(
+            "seqU-valuable-seller-3",
+            TaskState::Done,
+            json!({}),
+            vec![],
+            301,
+        );
         expect_task(&s, "seqU-valuable-seller-4", "seqU", 9000, 400);
 
         let u = s.unmet_workflows();
@@ -3311,7 +3436,10 @@ mod tests {
         }
         expect_task(&s2, "seqV-market-4", "seqV", 9000, 200);
         expect_task(&s2, "seqV-market-5", "seqV", 9000, 300);
-        assert!(s2.unmet_workflows().is_empty(), "判不出来的那三条不许被算成未达标");
+        assert!(
+            s2.unmet_workflows().is_empty(),
+            "判不出来的那三条不许被算成未达标"
+        );
     }
 
     /// 连的是「账号 × 工作流」，不是账号：两个号各两条、或者一个号两条工作流各两条，都不算。
@@ -3325,7 +3453,10 @@ mod tests {
         expect_task(&s, "seqV-refresh-markets-2", "seqV", 9000, 200);
         expect_task(&s, "seqU-collect-all-3", "seqU", 9000, 300);
         expect_task(&s, "seqV-collect-all-4", "seqV", 9000, 400);
-        assert!(s.unmet_workflows().is_empty(), "换个号、换条工作流都不该被串成一条");
+        assert!(
+            s.unmet_workflows().is_empty(),
+            "换个号、换条工作流都不该被串成一条"
+        );
     }
 
     /// 事件每账号 × 每工作流每天一条，去重照空转那套回查事件表；
@@ -3342,9 +3473,15 @@ mod tests {
 
         let u = s.unmet_workflows().remove(0);
         assert!(s.report_unmet_once(&u, now), "第一次要写");
-        assert!(!s.report_unmet_once(&u, now + 60), "同一账号 × 同一工作流每天一条");
+        assert!(
+            !s.report_unmet_once(&u, now + 60),
+            "同一账号 × 同一工作流每天一条"
+        );
 
-        let events = s.overview()["events"].as_array().cloned().unwrap_or_default();
+        let events = s.overview()["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let ev = events
             .iter()
             .find(|e| e["kind"] == "expect.unmet")
@@ -3356,10 +3493,7 @@ mod tests {
         assert_eq!(ev["account"], "seqU");
 
         // 三条任务仍然是 done、账号仍然 idle：告警不改任何状态
-        assert_eq!(
-            s.tasks().iter().filter(|t| t.state == "done").count(),
-            3
-        );
+        assert_eq!(s.tasks().iter().filter(|t| t.state == "done").count(), 3);
         assert_eq!(s.account("seqU").unwrap().state, "idle");
         assert_eq!(s.account("seqU").unwrap().no_progress, 0);
     }
@@ -3392,7 +3526,13 @@ mod tests {
         assert!(s.missing_expects(&empty, &empty).is_empty());
 
         s.enqueue(task("seqM-daily-4", "seqM"), 300);
-        s.finish_task("seqM-daily-4", TaskState::Done, json!({"credits": 1}), vec![], 301);
+        s.finish_task(
+            "seqM-daily-4",
+            TaskState::Done,
+            json!({"credits": 1}),
+            vec![],
+            301,
+        );
 
         let m = s.missing_expects(&empty, &empty);
         assert_eq!(m.len(), 1, "{m:?}");
@@ -3400,8 +3540,15 @@ mod tests {
         assert_eq!(m[0].workflow, "daily");
         assert_eq!(m[0].streak, 3);
         assert_eq!(m[0].last_task, "seqM-daily-4");
-        assert_eq!(m[0].since, 101, "三条连续的起点是 -1，中间那条判不动的既不算也不打断");
-        assert_eq!(m[0].reads, vec!["observe_status".to_string()], "面板要写清它读得到数");
+        assert_eq!(
+            m[0].since, 101,
+            "三条连续的起点是 -1，中间那条判不动的既不算也不打断"
+        );
+        assert_eq!(
+            m[0].reads,
+            vec!["observe_status".to_string()],
+            "面板要写清它读得到数"
+        );
 
         // 概览里也得看得见，否则只有日志知道
         let ex = s.overview_with(&empty, &empty)["expects"].clone();
@@ -3465,7 +3612,13 @@ mod tests {
         );
 
         s.enqueue(task("seqO-daily-6", "seqO"), 400);
-        s.finish_task("seqO-daily-6", TaskState::Done, json!({"credits": 1}), vec![], 401);
+        s.finish_task(
+            "seqO-daily-6",
+            TaskState::Done,
+            json!({"credits": 1}),
+            vec![],
+            401,
+        );
         let m = s.missing_expects(&empty, &empty);
         assert_eq!(m[0].streak, 3, "清零之后重新数，只数最近这三条");
         assert_eq!(m[0].last_task, "seqO-daily-6");
@@ -3482,15 +3635,27 @@ mod tests {
         for i in 0..3 {
             let id = format!("seqQ-daily-{}", i + 1);
             s.enqueue(task(&id, "seqQ"), base + i);
-            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + 1 + i);
+            s.finish_task(
+                &id,
+                TaskState::Done,
+                json!({"credits": 1}),
+                vec![],
+                base + 1 + i,
+            );
         }
         let empty = std::collections::BTreeSet::new();
 
         let m = s.missing_expects(&empty, &empty).remove(0);
         assert!(s.report_missing_once(&m, now), "第一次要写");
-        assert!(!s.report_missing_once(&m, now + 60), "同一账号 × 同一工作流每天一条");
+        assert!(
+            !s.report_missing_once(&m, now + 60),
+            "同一账号 × 同一工作流每天一条"
+        );
 
-        let events = s.overview()["events"].as_array().cloned().unwrap_or_default();
+        let events = s.overview()["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let ev = events
             .iter()
             .find(|e| e["kind"] == "expect.missing")
@@ -3518,7 +3683,13 @@ mod tests {
         for i in 0..2 {
             let id = format!("seqH-monitor-{}", i + 1);
             s.enqueue(task(&id, "seqH"), base + 10 + i);
-            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + 11 + i);
+            s.finish_task(
+                &id,
+                TaskState::Done,
+                json!({"credits": 1}),
+                vec![],
+                base + 11 + i,
+            );
         }
 
         let ex = s.overview()["expects"].clone();
@@ -3564,7 +3735,10 @@ mod tests {
         assert_eq!(ad["judgeable"], 2, "两条动作里有 observe_status：{ex}");
         assert_eq!(ad["checked"], 1);
         assert_eq!(ad["rate"], 25, "1/4——被保活稀释后的那个数");
-        assert_eq!(ad["judgeableRate"], 50, "1/2——判得动的任务里一半带了 expect");
+        assert_eq!(
+            ad["judgeableRate"], 50,
+            "1/2——判得动的任务里一半带了 expect"
+        );
     }
 
     /// `judgeable` 不许只看顶层动作。`{"do":"playbook","name":"market-refresh"}` 跑起来
@@ -3608,7 +3782,13 @@ mod tests {
         let mut t = task("seqP-keep-alive-1", "seqP");
         t.actions = book("keep-alive");
         s.enqueue(t, base + 4);
-        s.finish_task("seqP-keep-alive-1", TaskState::Done, json!({}), vec![], base + 5);
+        s.finish_task(
+            "seqP-keep-alive-1",
+            TaskState::Done,
+            json!({}),
+            vec![],
+            base + 5,
+        );
 
         let mut reads = std::collections::BTreeSet::new();
         reads.insert("market-refresh".to_string());
@@ -3634,7 +3814,13 @@ mod tests {
         let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         let p = save_screenshot(&dir, "t9", b64).expect("应当落盘");
         let bytes = std::fs::read(&p).unwrap();
-        assert_eq!(bytes.len(), base64::engine::general_purpose::STANDARD.decode(b64).unwrap().len());
+        assert_eq!(
+            bytes.len(),
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap()
+                .len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3672,7 +3858,13 @@ mod tests {
         s.enqueue(task("t3", "seq9"), 1_000);
         let n = s.cancel_queued(1_010, 60, "测试");
         assert_eq!(n, 2);
-        let by_id = |id: &str| s.tasks().into_iter().find(|t| t.task.id == id).unwrap().state;
+        let by_id = |id: &str| {
+            s.tasks()
+                .into_iter()
+                .find(|t| t.task.id == id)
+                .unwrap()
+                .state
+        };
         assert_eq!(by_id("t1"), "cancelled");
         assert_eq!(by_id("t2"), "cancelled");
         assert_eq!(by_id("t3"), "queued");
@@ -3739,10 +3931,12 @@ mod tests {
         assert_eq!(r.tasks, 2, "只该删两条过期的");
         assert_eq!(ids, vec!["t2", "t9"], "最新那条已结束任务要留着给面板");
         // 排队中的任务一条都不能动
-        assert_eq!(rows.iter().find(|t| t.task.id == "t9").unwrap().state, "queued");
+        assert_eq!(
+            rows.iter().find(|t| t.task.id == "t9").unwrap().state,
+            "queued"
+        );
         // 裁剪本身要留痕
-        let ev = s
-            .overview()["events"]
+        let ev = s.overview()["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -3771,7 +3965,13 @@ mod tests {
         for (id, at, credits) in [("n1", now - 60, 100), ("n2", now, 250)] {
             let t = task(id, "today");
             s.enqueue(t.clone(), at);
-            s.finish_task(&t.id, TaskState::Done, json!({"credits": credits}), vec![], at);
+            s.finish_task(
+                &t.id,
+                TaskState::Done,
+                json!({"credits": credits}),
+                vec![],
+                at,
+            );
         }
 
         let r = s.prune(now, 7, 100);
@@ -3780,9 +3980,7 @@ mod tests {
         let ov = s.overview();
         let accs = ov["accounts"].as_array().unwrap();
         let today_delta = |alias: &str| {
-            accs.iter()
-                .find(|a| a["alias"] == alias)
-                .unwrap()["todayDelta"]
+            accs.iter().find(|a| a["alias"] == alias).unwrap()["todayDelta"]
                 .as_i64()
                 .unwrap()
         };
@@ -3830,10 +4028,22 @@ mod tests {
         // seq2：monitor 一次失败（10 秒）
         s.enqueue(task("seq2-monitor-1", "seq2"), 4_000);
         s.claim_for_node("node-a", 4_000, 20);
-        s.finish_task("seq2-monitor-1", TaskState::Failed, json!({}), vec![], 4_010);
+        s.finish_task(
+            "seq2-monitor-1",
+            TaskState::Failed,
+            json!({}),
+            vec![],
+            4_010,
+        );
         // seq2：keep-alive 没经过领取就结束（没有 started_at），平均耗时要跳过它
         s.enqueue(task("seq2-keep-alive-1", "seq2"), 5_000);
-        s.finish_task("seq2-keep-alive-1", TaskState::Done, json!({}), vec![], 5_000);
+        s.finish_task(
+            "seq2-keep-alive-1",
+            TaskState::Done,
+            json!({}),
+            vec![],
+            5_000,
+        );
 
         let ov = s.overview();
         let wfs = ov["workflows"].as_array().unwrap();
@@ -3900,7 +4110,13 @@ mod tests {
             let id = format!("seq1-valuable-seller-{i}");
             s.enqueue(task(&id, "seq1"), 1_000 + i);
             s.claim_for_node("node-a", 1_000 + i, 20);
-            s.finish_task(&id, TaskState::Failed, json!({"error":"x"}), vec![], 1_002 + i);
+            s.finish_task(
+                &id,
+                TaskState::Failed,
+                json!({"error":"x"}),
+                vec![],
+                1_002 + i,
+            );
         }
         let ov = s.overview();
         let wfs = ov["workflows"].as_array().unwrap();
@@ -3943,9 +4159,27 @@ mod tests {
         s.upsert_account(account("seq1", "node-a", "automation"));
         s.upsert_account(account("seq2", "node-a", "automation"));
 
-        settle_books(&s, "seq1-auto-jobs-1", "seq1", 1_000, &[("market-refresh", 3, 0)]);
-        settle_books(&s, "seq1-auto-jobs-2", "seq1", 2_000, &[("market-refresh", 1, 2)]);
-        settle_books(&s, "seq2-auto-jobs-1", "seq2", 3_000, &[("valuable-seller", 2, 1)]);
+        settle_books(
+            &s,
+            "seq1-auto-jobs-1",
+            "seq1",
+            1_000,
+            &[("market-refresh", 3, 0)],
+        );
+        settle_books(
+            &s,
+            "seq1-auto-jobs-2",
+            "seq1",
+            2_000,
+            &[("market-refresh", 1, 2)],
+        );
+        settle_books(
+            &s,
+            "seq2-auto-jobs-1",
+            "seq2",
+            3_000,
+            &[("valuable-seller", 2, 1)],
+        );
         // 没跑脚本的任务不该凭空多出一行
         settle(&s, "seq1-monitor-9", "seq1", TaskState::Done, 3_500);
 
@@ -4004,22 +4238,40 @@ mod tests {
         s.upsert_account(account("seq1", "node-a", "automation"));
 
         // 加载成功但第一步就失败：0 走 0 跳。这不是「跳过 0%」，是压根没跑起来。
-        settle_books(&s, "seq1-market-refresh-1", "seq1", 1_000, &[("expedition-collect", 0, 0)]);
-        settle_books(&s, "seq1-market-refresh-2", "seq1", 2_000, &[("market-refresh", 2, 1)]);
-        settle_books(&s, "seq1-market-refresh-3", "seq1", 3_000, &[("daily-ops", 4, 0)]);
+        settle_books(
+            &s,
+            "seq1-market-refresh-1",
+            "seq1",
+            1_000,
+            &[("expedition-collect", 0, 0)],
+        );
+        settle_books(
+            &s,
+            "seq1-market-refresh-2",
+            "seq1",
+            2_000,
+            &[("market-refresh", 2, 1)],
+        );
+        settle_books(
+            &s,
+            "seq1-market-refresh-3",
+            "seq1",
+            3_000,
+            &[("daily-ops", 4, 0)],
+        );
 
         let ov = s.overview();
         let books = ov["playbooks"]["books"].as_array().unwrap();
-        let names: Vec<&str> = books
-            .iter()
-            .map(|b| b["name"].as_str().unwrap())
-            .collect();
+        let names: Vec<&str> = books.iter().map(|b| b["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
             vec!["market-refresh", "expedition-collect", "daily-ops"],
             "在跳的最前，一步没跑的排第二，正常跑完的最后"
         );
-        let dead = books.iter().find(|b| b["name"] == "expedition-collect").unwrap();
+        let dead = books
+            .iter()
+            .find(|b| b["name"] == "expedition-collect")
+            .unwrap();
         assert_eq!(dead["noSteps"], true);
         assert_eq!(dead["skipRate"], Value::Null, "一步没走时比例没有意义");
         let clean = books.iter().find(|b| b["name"] == "daily-ops").unwrap();
@@ -4051,7 +4303,13 @@ mod tests {
             1_001,
         );
         // 老回执（这一轮之前的节点）不带 args，不能伪造成「参数是空的」
-        settle_books(&s, "seq1-auto-jobs-2", "seq1", 2_000, &[("market-refresh", 1, 1)]);
+        settle_books(
+            &s,
+            "seq1-auto-jobs-2",
+            "seq1",
+            2_000,
+            &[("market-refresh", 1, 1)],
+        );
 
         let books = s.overview()["playbooks"]["books"].clone();
         let recent = books[0]["recentSkips"].as_array().unwrap();
@@ -4114,7 +4372,13 @@ mod tests {
         let old = now - 3 * 86_400;
 
         settle_books(&s, "seq1-a-1", "seq1", old, &[("market-refresh", 1, 1)]);
-        settle_books(&s, "seq1-a-2", "seq1", now - 30, &[("market-refresh", 1, 2)]);
+        settle_books(
+            &s,
+            "seq1-a-2",
+            "seq1",
+            now - 30,
+            &[("market-refresh", 1, 2)],
+        );
 
         let pb = s.overview()["playbooks"].clone();
         assert_eq!(pb["totalSkipped"], 3);
@@ -4128,14 +4392,32 @@ mod tests {
         let s = tmp_store("skip-three");
         s.upsert_account(account("seq1", "node-a", "automation"));
 
-        settle_books(&s, "seq1-auto-jobs-1", "seq1", 1_000, &[("market-refresh", 2, 1)]);
-        settle_books(&s, "seq1-auto-jobs-2", "seq1", 1_100, &[("market-refresh", 2, 1)]);
+        settle_books(
+            &s,
+            "seq1-auto-jobs-1",
+            "seq1",
+            1_000,
+            &[("market-refresh", 2, 1)],
+        );
+        settle_books(
+            &s,
+            "seq1-auto-jobs-2",
+            "seq1",
+            1_100,
+            &[("market-refresh", 2, 1)],
+        );
         assert!(
             s.skipping_books().is_empty(),
             "两条跳过还可能只是脚本本来就这么设计"
         );
 
-        settle_books(&s, "seq1-auto-jobs-3", "seq1", 1_200, &[("market-refresh", 1, 2)]);
+        settle_books(
+            &s,
+            "seq1-auto-jobs-3",
+            "seq1",
+            1_200,
+            &[("market-refresh", 1, 2)],
+        );
         let hot = s.skipping_books();
         assert_eq!(hot.len(), 1);
         assert_eq!(hot[0].name, "market-refresh");
@@ -4143,7 +4425,10 @@ mod tests {
         assert_eq!(hot[0].skipped, 4, "连着三条一共跳了 4 步");
         assert_eq!(hot[0].ran, 5);
         assert_eq!(hot[0].last_task, "seq1-auto-jobs-3");
-        assert_eq!(hot[0].since, 1_001, "这一串从第一条任务（-1）结束时就开始了");
+        assert_eq!(
+            hot[0].since, 1_001,
+            "这一串从第一条任务（-1）结束时就开始了"
+        );
         assert_eq!(hot[0].accounts, vec!["seq1".to_string()]);
     }
 
@@ -4190,7 +4475,11 @@ mod tests {
         assert_eq!(ov["playbooks"]["flaggedCount"], 1);
         assert_eq!(flagged[0]["name"], "expedition-collect");
         assert_eq!(flagged[0]["noSteps"], true);
-        assert_eq!(flagged[0]["skipRate"], Value::Null, "一步没走时比例没有意义");
+        assert_eq!(
+            flagged[0]["skipRate"],
+            Value::Null,
+            "一步没走时比例没有意义"
+        );
     }
 
     #[test]
@@ -4207,7 +4496,10 @@ mod tests {
             &[("market-refresh", 0, 1), ("market-refresh", 0, 1)],
         );
         settle_books(&s, "seq1-a-2", "seq1", 1_100, &[("market-refresh", 0, 1)]);
-        assert!(s.skipping_books().is_empty(), "只有两条任务，算不上连续三条");
+        assert!(
+            s.skipping_books().is_empty(),
+            "只有两条任务，算不上连续三条"
+        );
 
         settle_books(&s, "seq1-a-3", "seq1", 1_200, &[("market-refresh", 0, 1)]);
         let hot = s.skipping_books();
@@ -4244,8 +4536,7 @@ mod tests {
         other.name = "valuable-seller".into();
         assert!(s.report_skipping_once(&other, now));
 
-        let ev = s
-            .overview()["events"]
+        let ev = s.overview()["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -4316,7 +4607,13 @@ mod tests {
         settle(&s, "seq1-monitor-2", "seq1", TaskState::Failed, 1_100);
         // 暂停时排队被撤销的那条从未下发，不该把连续打断
         s.enqueue(task("seq1-monitor-3", "seq1"), 1_200);
-        s.finish_task("seq1-monitor-3", TaskState::Cancelled, Value::Null, vec![], 1_201);
+        s.finish_task(
+            "seq1-monitor-3",
+            TaskState::Cancelled,
+            Value::Null,
+            vec![],
+            1_201,
+        );
         settle(&s, "seq1-monitor-4", "seq1", TaskState::Failed, 1_300);
 
         let stalled = s.stalled_workflows();
@@ -4355,8 +4652,7 @@ mod tests {
         );
 
         // 事件里要留下「从什么时候开始」，否则事后回看只知道连着几条、不知道拖了多久
-        let ev = s
-            .overview()["events"]
+        let ev = s.overview()["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -4378,7 +4674,13 @@ mod tests {
 
         // 空转：三条失败
         for i in 1..=3 {
-            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+            settle(
+                &s,
+                &format!("seq1-monitor-{i}"),
+                "seq1",
+                TaskState::Failed,
+                1_000 + i * 100,
+            );
         }
         // 脚本跳过：三条都在跳
         for i in 1..=3 {
@@ -4392,21 +4694,32 @@ mod tests {
         }
         // 未达标：三条都没到线
         for i in 1..=3 {
-            expect_task(&s, &format!("seq1-refresh-markets-{i}"), "seq1", 9_000, 3_000 + i * 100);
+            expect_task(
+                &s,
+                &format!("seq1-refresh-markets-{i}"),
+                "seq1",
+                9_000,
+                3_000 + i * 100,
+            );
         }
         // 缺预期：三条判得动却没带
         for i in 1..=3 {
             let id = format!("seq1-daily-{i}");
             s.enqueue(task(&id, "seq1"), 4_000 + i * 100);
-            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 4_001 + i * 100);
+            s.finish_task(
+                &id,
+                TaskState::Done,
+                json!({"credits": 1}),
+                vec![],
+                4_001 + i * 100,
+            );
         }
 
         let ov = s.overview();
         let check = |what: &str, item: &Value, since: i64| {
             assert_eq!(item["since"], since, "{what} 的 since 不对：{item}");
             assert!(
-                item["since"].as_i64().unwrap_or(i64::MAX)
-                    <= item["lastAt"].as_i64().unwrap_or(0),
+                item["since"].as_i64().unwrap_or(i64::MAX) <= item["lastAt"].as_i64().unwrap_or(0),
                 "{what} 的起点不能晚于最近一次：{item}"
             );
             assert!(
@@ -4460,7 +4773,13 @@ mod tests {
         s.upsert_account(account("seq1", "node-a", "automation"));
 
         for i in 1..=3 {
-            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+            settle(
+                &s,
+                &format!("seq1-monitor-{i}"),
+                "seq1",
+                TaskState::Failed,
+                1_000 + i * 100,
+            );
         }
         for i in 1..=3 {
             settle_books(
@@ -4472,12 +4791,24 @@ mod tests {
             );
         }
         for i in 1..=3 {
-            expect_task(&s, &format!("seq1-refresh-markets-{i}"), "seq1", 9_000, 3_000 + i * 100);
+            expect_task(
+                &s,
+                &format!("seq1-refresh-markets-{i}"),
+                "seq1",
+                9_000,
+                3_000 + i * 100,
+            );
         }
         for i in 1..=3 {
             let id = format!("seq1-daily-{i}");
             s.enqueue(task(&id, "seq1"), 4_000 + i * 100);
-            s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], 4_001 + i * 100);
+            s.finish_task(
+                &id,
+                TaskState::Done,
+                json!({"credits": 1}),
+                vec![],
+                4_001 + i * 100,
+            );
         }
 
         let ov = s.overview();
@@ -4528,7 +4859,10 @@ mod tests {
             // 空转是最后补上的那个（它原来只有账号和工作流，没有任务 id）。
             for e in a["entries"].as_array().unwrap() {
                 assert!(
-                    e["lastTask"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+                    e["lastTask"]
+                        .as_str()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false),
                     "{} 的 entries 没有 lastTask，悬停就说不清是哪条任务：{e}",
                     a["kind"]
                 );
@@ -4536,7 +4870,10 @@ mod tests {
         }
 
         // ② 升序：拖得最久的在最前
-        let times: Vec<i64> = alerts.iter().map(|a| a["since"].as_i64().unwrap()).collect();
+        let times: Vec<i64> = alerts
+            .iter()
+            .map(|a| a["since"].as_i64().unwrap())
+            .collect();
         assert!(
             times.windows(2).all(|w| w[0] <= w[1]),
             "没按 since 升序：{times:?}"
@@ -4580,10 +4917,22 @@ mod tests {
         // 注意 `i` 从 0 起：写成 `1..=3` 再 `900 + i*50` 是 950/1000/1050，
         // 起点就成了 951，跟注释里的「900 开始」差一截（这个坑上几轮踩过两次）。
         for i in 0..3 {
-            settle(&s, &format!("seq2-monitor-{}", i + 1), "seq2", TaskState::Failed, 900 + i * 50);
+            settle(
+                &s,
+                &format!("seq2-monitor-{}", i + 1),
+                "seq2",
+                TaskState::Failed,
+                900 + i * 50,
+            );
         }
         for i in 1..=4 {
-            settle(&s, &format!("seq1-monitor-{i}"), "seq1", TaskState::Failed, 1_000 + i * 100);
+            settle(
+                &s,
+                &format!("seq1-monitor-{i}"),
+                "seq1",
+                TaskState::Failed,
+                1_000 + i * 100,
+            );
         }
 
         let ov = s.overview();
@@ -4615,7 +4964,11 @@ mod tests {
         }
         // 每个号连着三条未达标；seq6 四条（最严重），seq2 起点最早（100 结束 → 101）
         for (i, a) in accounts.iter().enumerate() {
-            let base = if *a == "seq2" { 100 } else { 1_000 + i as i64 * 100 };
+            let base = if *a == "seq2" {
+                100
+            } else {
+                1_000 + i as i64 * 100
+            };
             for n in 1..=3 {
                 expect_task(&s, &format!("{a}-daily-{n}"), a, 9_000, base + n * 10);
             }
@@ -4629,16 +4982,27 @@ mod tests {
             .iter()
             .filter(|a| a["kind"] == "unmet" && a["workflow"] == "daily")
             .collect();
-        assert_eq!(daily.len(), 1, "六个号同一条工作流只该有一条告警：{daily:?}");
+        assert_eq!(
+            daily.len(),
+            1,
+            "六个号同一条工作流只该有一条告警：{daily:?}"
+        );
         assert_eq!(
             daily[0]["accounts"],
             json!(["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"]),
             "账号清单要排好序、一个都不能少"
         );
         assert_eq!(daily[0]["streak"], 4, "连着几条取最严重的那个号");
-        assert_eq!(daily[0]["since"], 111, "起点取最早的那个号（seq2 的第一条结束于 111）");
+        assert_eq!(
+            daily[0]["since"], 111,
+            "起点取最早的那个号（seq2 的第一条结束于 111）"
+        );
         assert_eq!(daily[0]["lastAt"], 2_001, "最近一次取最晚的那个号");
-        assert_eq!(daily[0]["entries"].as_array().unwrap().len(), 6, "明细一行一个号");
+        assert_eq!(
+            daily[0]["entries"].as_array().unwrap().len(),
+            6,
+            "明细一行一个号"
+        );
         // 六行原样留着，面板要写「哪个号几次」时不用回头捞
         assert!(daily[0]["entries"]
             .as_array()
@@ -4664,12 +5028,22 @@ mod tests {
             s.upsert_account(account(a, "node-a", "automation"));
         }
         for (i, a) in accounts.iter().enumerate() {
-            let base = if *a == "seq4" { 100 } else { 1_000 + i as i64 * 100 };
+            let base = if *a == "seq4" {
+                100
+            } else {
+                1_000 + i as i64 * 100
+            };
             for n in 1..=3 {
                 // 故意不带 expect：`task()` 的动作里有 `observe_status`，所以判得动
                 let id = format!("{a}-daily-{n}");
                 s.enqueue(task(&id, a), base + n * 10);
-                s.finish_task(&id, TaskState::Done, json!({"credits": 1}), vec![], base + n * 10 + 1);
+                s.finish_task(
+                    &id,
+                    TaskState::Done,
+                    json!({"credits": 1}),
+                    vec![],
+                    base + n * 10 + 1,
+                );
             }
         }
 
@@ -4680,7 +5054,11 @@ mod tests {
             .iter()
             .filter(|a| a["kind"] == "missing" && a["workflow"] == "daily")
             .collect();
-        assert_eq!(daily.len(), 1, "六个号同一条工作流只该有一条告警：{daily:?}");
+        assert_eq!(
+            daily.len(),
+            1,
+            "六个号同一条工作流只该有一条告警：{daily:?}"
+        );
         assert_eq!(
             daily[0]["accounts"],
             json!(["seq1", "seq2", "seq3", "seq4", "seq5", "seq6"])
@@ -4688,7 +5066,10 @@ mod tests {
         assert_eq!(daily[0]["streak"], 3);
         // seq4 的 base 是 100，三条结束于 111 / 121 / 131；`since` 是这一串的**第一条**，
         // 所以是 111——不是最近那条 131。写成 131 就把「拖了多久」说小了 20 秒。
-        assert_eq!(daily[0]["since"], 111, "起点取最早的那个号的第一条（seq4 结束于 111）");
+        assert_eq!(
+            daily[0]["since"], 111,
+            "起点取最早的那个号的第一条（seq4 结束于 111）"
+        );
         assert_eq!(daily[0]["entries"].as_array().unwrap().len(), 6);
         assert_eq!(daily[0]["account"], Value::Null);
 
@@ -4700,7 +5081,6 @@ mod tests {
         );
         assert_eq!(earliest_since([0, 0].into_iter()), 0, "全都没记起点才给零");
     }
-
 
     /// 新装的第一份状态必须拿到默认额度（48），不能是 0。
     ///
@@ -4918,14 +5298,18 @@ mod tests {
         assert_eq!(events.len(), 1);
         let r = &events[0]["rollback"];
         assert_eq!(
-            r["file"], prev.display().to_string(),
+            r["file"],
+            prev.display().to_string(),
             "事件里必须点名可回退的那份在哪"
         );
         assert!(
             r["at"].as_i64().unwrap_or(0) > 0,
             "要说清那份是什么时候的：{r}"
         );
-        assert!(r["atLocal"].as_str().unwrap().contains('-'), "给人看的是本地时间");
+        assert!(
+            r["atLocal"].as_str().unwrap().contains('-'),
+            "给人看的是本地时间"
+        );
         assert!(r["bytes"].as_u64().unwrap() > 0);
         assert!(
             r["howTo"].as_str().unwrap().contains("重启"),

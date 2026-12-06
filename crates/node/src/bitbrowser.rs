@@ -142,12 +142,11 @@ impl BitBrowser {
                     .map(|p| p as u32)
                     .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
                     .or_else(|| {
-                        val.get("port")
-                            .and_then(|p| {
-                                p.as_u64()
-                                    .map(|n| n as u32)
-                                    .or_else(|| p.as_str().and_then(|s| s.parse::<u32>().ok()))
-                            })
+                        val.get("port").and_then(|p| {
+                            p.as_u64()
+                                .map(|n| n as u32)
+                                .or_else(|| p.as_str().and_then(|s| s.parse::<u32>().ok()))
+                        })
                     });
                 if let Some(p) = port {
                     out.insert(k.clone(), p);
@@ -278,7 +277,12 @@ impl BitBrowser {
                     .filter(|p| !url_of(p).contains("console.bitbrowser"))
                     .find(|p| url_of(p).contains("cor3.gg"))
             })
-            .or_else(|| pages.iter().filter(is_page).find(|p| !url_of(p).contains("console.bitbrowser")))
+            .or_else(|| {
+                pages
+                    .iter()
+                    .filter(is_page)
+                    .find(|p| !url_of(p).contains("console.bitbrowser"))
+            })
             .or_else(|| pages.iter().find(is_page))
             .ok_or_else(|| anyhow!("这个环境里没有可用页面"))?;
 

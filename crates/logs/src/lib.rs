@@ -438,7 +438,10 @@ mod tests {
         let p = "server";
         let today = day("2026-12-07");
         assert!(!is_expired(p, "server-20261207.log", today, 7));
-        assert!(!is_expired(p, "server-20261201.log", today, 7), "7 天含今天");
+        assert!(
+            !is_expired(p, "server-20261201.log", today, 7),
+            "7 天含今天"
+        );
         assert!(is_expired(p, "server-20261130.log", today, 7));
         // keep_days = 1 只留今天
         assert!(is_expired(p, "server-20261206.log", today, 1));
@@ -531,8 +534,14 @@ mod tests {
 
     #[test]
     fn target_parses_off_and_paths() {
-        assert_eq!(target(None, "./logs"), LogTarget::Dir(PathBuf::from("./logs")));
-        assert_eq!(target(Some("  "), "./logs"), LogTarget::Dir(PathBuf::from("./logs")));
+        assert_eq!(
+            target(None, "./logs"),
+            LogTarget::Dir(PathBuf::from("./logs"))
+        );
+        assert_eq!(
+            target(Some("  "), "./logs"),
+            LogTarget::Dir(PathBuf::from("./logs"))
+        );
         assert_eq!(target(Some("off"), "./logs"), LogTarget::Off);
         assert_eq!(target(Some(" OFF "), "./logs"), LogTarget::Off);
         assert_eq!(target(Some("none"), "./logs"), LogTarget::Off);
@@ -599,7 +608,10 @@ mod tests {
         };
         let log = DailyLog::new(&dir, "server").keep_days(7).with_clock(clock);
         log.write_to_file(b"start\n");
-        assert!(!dir.join("server-20260101.log").exists(), "换文件时顺手清旧");
+        assert!(
+            !dir.join("server-20260101.log").exists(),
+            "换文件时顺手清旧"
+        );
         assert!(dir.join("server-20261203.log").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -665,7 +677,10 @@ mod tests {
                 "切出了半行：{line:?}"
             );
         }
-        assert_eq!(t.lines.last().unwrap(), format!("{:06} 报文 END", n - 1).as_str());
+        assert_eq!(
+            t.lines.last().unwrap(),
+            format!("{:06} 报文 END", n - 1).as_str()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -687,7 +702,9 @@ mod tests {
     #[test]
     fn ansi_filter_drops_color_and_keeps_text() {
         let mut f = AnsiFilter::default();
-        let out = f.feed("\x1b[2m2026-12-03T21:09:47Z\x1b[0m \x1b[32m INFO\x1b[0m 服务器已启动\n".as_bytes());
+        let out = f.feed(
+            "\x1b[2m2026-12-03T21:09:47Z\x1b[0m \x1b[32m INFO\x1b[0m 服务器已启动\n".as_bytes(),
+        );
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "2026-12-03T21:09:47Z  INFO 服务器已启动\n"
@@ -730,14 +747,19 @@ mod tests {
     fn file_copy_has_no_color_codes() {
         let dir = tmp("ansi-file");
         let log = DailyLog::new(&dir, "server").with_clock(|| day("2026-12-03"));
-        log.write_to_file(b"\x1b[2m2026-12-03T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \xe5\xa5\xbd\n");
+        log.write_to_file(
+            b"\x1b[2m2026-12-03T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \xe5\xa5\xbd\n",
+        );
         let body = fs::read(dir.join("server-20261203.log")).unwrap();
         assert!(
             !body.contains(&0x1b),
             "文件里不该有 ESC：{:?}",
             String::from_utf8_lossy(&body)
         );
-        assert_eq!(String::from_utf8_lossy(&body), "2026-12-03T10:00:00Z  INFO 好\n");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "2026-12-03T10:00:00Z  INFO 好\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

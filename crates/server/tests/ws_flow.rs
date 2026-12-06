@@ -101,14 +101,11 @@ async fn node_registers_claims_task_and_reports_receipt() {
 
     // 4. 连上 WebSocket
     let ws_url = base.replace("http://", "ws://") + "/api/node/ws";
-    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
-        ws_url,
-    )
-    .unwrap();
-    req.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {token}").parse().unwrap(),
-    );
+    let mut req =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+            .unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
 
     // 5. 领任务（第一条一定是策略推送）
@@ -126,7 +123,11 @@ async fn node_registers_claims_task_and_reports_receipt() {
         let text = msg.into_text().unwrap().to_string();
         let v: Value = serde_json::from_str(&text).unwrap();
         if v["t"] == "task" {
-            if let Some(t) = v.get("task").and_then(|t| t.get("id")).and_then(Value::as_str) {
+            if let Some(t) = v
+                .get("task")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+            {
                 task_id = Some(t.to_string());
                 break;
             }

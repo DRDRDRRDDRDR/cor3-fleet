@@ -29,9 +29,8 @@ pub struct NodeConfig {
     pub accounts: Vec<AccountEnv>,
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// 注册，拿到节点令牌。
 pub async fn register(
@@ -133,7 +132,9 @@ pub async fn run(
     // 重新打开会让浏览器重载页面，有丢登录授权的风险。
     for a in &cfg.accounts {
         match executor.ensure_env(&a.env_id).await {
-            Ok(()) => tracing::info!(account = %a.alias, env = %a.env_id, "环境已在运行，复用现有登录态"),
+            Ok(()) => {
+                tracing::info!(account = %a.alias, env = %a.env_id, "环境已在运行，复用现有登录态")
+            }
             Err(e) => tracing::warn!(account = %a.alias, env = %a.env_id, error = %e, "环境不可用"),
         }
     }
@@ -154,7 +155,9 @@ pub async fn run(
                             enabled = s.enabled,
                             "扩展开关已维持"
                         ),
-                        Err(e) => tracing::warn!(account = %a.alias, error = %e, "扩展开关维持失败"),
+                        Err(e) => {
+                            tracing::warn!(account = %a.alias, error = %e, "扩展开关维持失败")
+                        }
                     }
                 }
             }
@@ -229,7 +232,8 @@ pub async fn run(
                     }
                     ServerMsg::Task { task: None } => {}
                     ServerMsg::Task { task: Some(task) } => {
-                        let halt = handle_task(&task, &cfg, &executor, &mut guard, &sink, &spool).await;
+                        let halt =
+                            handle_task(&task, &cfg, &executor, &mut guard, &sink, &spool).await;
                         if halt {
                             halted = true;
                             tracing::error!("本节点已停止领取任务，等待人工处理");
@@ -273,7 +277,12 @@ async fn handle_task(
 
     if let Some(hit) = &outcome.guard_hit {
         let msg = NodeMsg::Guard {
-            level: if hit.is_critical() { "critical" } else { "warn" }.into(),
+            level: if hit.is_critical() {
+                "critical"
+            } else {
+                "warn"
+            }
+            .into(),
             rule: hit.rule.into(),
             task_id: Some(task.id.clone()),
             account: Some(task.account.clone()),
@@ -294,7 +303,16 @@ async fn handle_task(
         .as_ref()
         .map(|h| h.is_critical())
         .unwrap_or(false);
-    send_receipt(sink, task, outcome.state, outcome.result, outcome.evidence, seq, spool).await;
+    send_receipt(
+        sink,
+        task,
+        outcome.state,
+        outcome.result,
+        outcome.evidence,
+        seq,
+        spool,
+    )
+    .await;
     halt
 }
 

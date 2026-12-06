@@ -227,10 +227,7 @@ fn parameter_table_names_all_three_secrets() {
         readme.contains("## 部署演练：从零到六个号"),
         "README 缺部署演练小节"
     );
-    assert!(
-        readme.contains("参数只在这几处传"),
-        "README 缺参数对照表"
-    );
+    assert!(readme.contains("参数只在这几处传"), "README 缺参数对照表");
     assert!(
         readme.contains("docs/DEPLOY.md"),
         "README 的演练里应当指向 docs/DEPLOY.md 的细节"
@@ -277,8 +274,5 @@ fn env_scanner_finds_names_and_ignores_bare_prefix() {
         !found.iter().any(|n| n == "COR3_"),
         "只有前缀的 `COR3_` 不该被当成变量名"
     );
-    assert!(
-        found.len() == 1,
-        "只应抓到那一个真变量名，实际：{found:?}"
-    );
+    assert!(found.len() == 1, "只应抓到那一个真变量名，实际：{found:?}");
 }

@@ -54,7 +54,9 @@ async fn main() -> Result<()> {
             );
         }
         LogTarget::Off => {
-            tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+            tracing_subscriber::fmt()
+                .with_env_filter(log_filter())
+                .init();
             tracing::info!("日志只写 stdout（COR3_LOG_DIR=off）");
         }
     }
@@ -74,7 +76,9 @@ async fn main() -> Result<()> {
 
     // 网关是独立的 LiteLLM 进程，用 gateway/config.yaml 配置
     let gateway_url = env_or("COR3_GATEWAY_URL", "http://127.0.0.1:4000/v1");
-    let gateway_token = std::env::var("COR3_GATEWAY_TOKEN").ok().filter(|s| !s.is_empty());
+    let gateway_token = std::env::var("COR3_GATEWAY_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
     let llm = LlmClient::new(gateway_url.clone(), gateway_token);
     tracing::info!(%gateway_url, "使用外部网关");
 

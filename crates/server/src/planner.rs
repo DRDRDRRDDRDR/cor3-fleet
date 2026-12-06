@@ -89,7 +89,8 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
     // 只在这条 `attempt` 真的调了模型、又真的失败时才记账。
     match attempt(st).await {
         Ok(out) => {
-            st.store.note_planner_success(chrono::Utc::now().timestamp());
+            st.store
+                .note_planner_success(chrono::Utc::now().timestamp());
             Ok(out)
         }
         Err(e) => {
@@ -146,7 +147,9 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
 
     for (i, d) in parsed.decisions.iter().enumerate() {
         match accept(st, &policy, d, &today, i) {
-            Ok(id) => accepted.push(json!({"account": d.account, "taskId": id, "reason": d.reason})),
+            Ok(id) => {
+                accepted.push(json!({"account": d.account, "taskId": id, "reason": d.reason}))
+            }
             Err(e) => rejected.push(json!({"account": d.account, "error": e})),
         }
     }
@@ -238,9 +241,7 @@ fn accept(
 /// 「没核实过的脚本被派到六个真号上」，而日志里只看到一串 `unknown`。
 fn unverified_playbook(actions: &[Action], allowed: &[String]) -> Option<String> {
     actions.iter().find_map(|a| match a {
-        Action::Playbook { name, .. } if !allowed.iter().any(|n| n == name) => {
-            Some(name.clone())
-        }
+        Action::Playbook { name, .. } if !allowed.iter().any(|n| n == name) => Some(name.clone()),
         _ => None,
     })
 }
@@ -288,9 +289,10 @@ pub(crate) fn sanitize_expect(raw: &Value) -> Option<Value> {
             if !matches!(op, ">" | ">=" | "<" | "<=" | "==") {
                 continue;
             }
-            let Some(than) = obj.get("than") else { continue };
-            let than_ok = than.is_number()
-                || than.as_str().map(|s| s == "before").unwrap_or(false);
+            let Some(than) = obj.get("than") else {
+                continue;
+            };
+            let than_ok = than.is_number() || than.as_str().map(|s| s == "before").unwrap_or(false);
             if !than_ok {
                 continue;
             }
@@ -309,7 +311,10 @@ pub(crate) fn sanitize_expect(raw: &Value) -> Option<Value> {
 
 fn strip_fences(s: &str) -> String {
     let t = s.trim();
-    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .unwrap_or(t);
     let t = t.strip_suffix("```").unwrap_or(t);
     t.trim().to_string()
 }
@@ -334,7 +339,10 @@ mod tests {
     #[test]
     fn rejects_unknown_action_shape() {
         let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"run_js","code":"alert(1)"}]}]}"#;
-        assert!(serde_json::from_str::<PlannerOut>(raw).is_err(), "未定义的动作必须解析失败");
+        assert!(
+            serde_json::from_str::<PlannerOut>(raw).is_err(),
+            "未定义的动作必须解析失败"
+        );
     }
 
     /// 提示词必须写清脚本参数怎么传，否则模型只会派生 `{"do":"playbook"}`，
@@ -343,10 +351,7 @@ mod tests {
     fn prompt_explains_playbook_args() {
         assert!(SYSTEM_PROMPT.contains("args"), "提示词没提 args");
         assert!(SYSTEM_PROMPT.contains("${jobId}"), "提示词没给占位符示例");
-        assert!(
-            SYSTEM_PROMPT.contains("跳过"),
-            "提示词没说明缺参数会跳过"
-        );
+        assert!(SYSTEM_PROMPT.contains("跳过"), "提示词没说明缺参数会跳过");
         let catalog = action_catalog().to_string();
         assert!(catalog.contains("args"), "动作表里 playbook 没有 args 字段");
     }
@@ -408,7 +413,10 @@ mod tests {
         let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"observe_status"}],
             "expect":{"anyOf":[{"metric":"credits","op":">","than":"before"}]}}]}"#;
         let out: PlannerOut = serde_json::from_str(raw).unwrap();
-        assert_eq!(out.decisions[0].expect.as_ref().unwrap()["anyOf"][0]["metric"], "credits");
+        assert_eq!(
+            out.decisions[0].expect.as_ref().unwrap()["anyOf"][0]["metric"],
+            "credits"
+        );
 
         // 不写 expect 也要能解析（这是常态）
         let plain = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"observe_status"}]}]}"#;

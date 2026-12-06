@@ -157,7 +157,8 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cor3-playbooks-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("cor3-playbooks-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -171,7 +172,11 @@ mod tests {
             r#"[{"do":"observe_status"},{"do":"wait","ms":1000}]"#,
         )
         .unwrap();
-        std::fs::write(dir.join("bad.json"), r#"[{"do":"terminal_cmd","cmd":"restore"}]"#).unwrap();
+        std::fs::write(
+            dir.join("bad.json"),
+            r#"[{"do":"terminal_cmd","cmd":"restore"}]"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("empty.json"), "[]").unwrap();
         std::fs::write(dir.join("notes.md"), "说明").unwrap();
         std::fs::write(dir.join("legacy.yaml"), "- do: observe_status\n").unwrap();
@@ -184,7 +189,10 @@ mod tests {
             assert!(resolve(&dir, n).is_some(), "自检通过但找不到 {n}");
         }
         assert_eq!(s.broken.len(), 2, "{:?}", s.broken);
-        assert!(s.broken.iter().any(|(f, why)| f == "bad.json" && why.contains("禁止")));
+        assert!(s
+            .broken
+            .iter()
+            .any(|(f, why)| f == "bad.json" && why.contains("禁止")));
         assert!(s.broken.iter().any(|(f, _)| f == "empty.json"));
         assert_eq!(s.ignored, vec!["legacy.yaml".to_string()]);
         assert!(!s.ok(), "有坏脚本时整体不能算通过");
@@ -197,11 +205,7 @@ mod tests {
     #[test]
     fn scan_reports_pending_books_but_still_passes() {
         let dir = tmp("pending");
-        std::fs::write(
-            dir.join("verified.json"),
-            r#"[{"do":"observe_status"}]"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join("verified.json"), r#"[{"do":"observe_status"}]"#).unwrap();
         std::fs::write(
             dir.join("unverified.json"),
             r#"{"note":"函数名没验过","pending":["__cor3SellItems"],
@@ -216,7 +220,11 @@ mod tests {
         assert_eq!(s.pending[0].name, "unverified");
         assert_eq!(s.pending[0].functions, vec!["__cor3SellItems".to_string()]);
         assert_eq!(s.pending[0].note.as_deref(), Some("函数名没验过"));
-        assert!(s.detail().contains("1 个待现场核实"), "实际：{}", s.detail());
+        assert!(
+            s.detail().contains("1 个待现场核实"),
+            "实际：{}",
+            s.detail()
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -239,7 +247,11 @@ mod tests {
         let s = scan(&dir, &GuardPolicy::default());
         assert!(s.broken.is_empty(), "有脚本没通过：{:?}", s.broken);
         assert!(s.names.len() >= 5, "脚本数不对：{:?}", s.names);
-        assert!(s.ignored.is_empty(), "多了节点读不了的文件：{:?}", s.ignored);
+        assert!(
+            s.ignored.is_empty(),
+            "多了节点读不了的文件：{:?}",
+            s.ignored
+        );
     }
 
     /// 仓库里那三份「动作细版」必须自己承认还没核实过。
@@ -253,13 +265,21 @@ mod tests {
         let names: Vec<&str> = s.pending.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["expedition-collect-steps", "market-refresh-steps", "valuable-sell-steps"],
+            vec![
+                "expedition-collect-steps",
+                "market-refresh-steps",
+                "valuable-sell-steps"
+            ],
             "待核实的脚本清单变了：{:?}",
             s.pending
         );
         for p in &s.pending {
             assert!(!p.functions.is_empty());
-            assert!(p.note.is_some(), "{} 没写备注，核实的人不知道该看什么", p.name);
+            assert!(
+                p.note.is_some(),
+                "{} 没写备注，核实的人不知道该看什么",
+                p.name
+            );
             // 能跑 ≠ 可以派：它照样在「通过」名单里，只是服务器不列给总管
             assert!(s.names.contains(&p.name));
         }
@@ -279,7 +299,10 @@ mod tests {
         assert!(resolve(&dir, "../Upper").is_none(), "带路径的名字不该命中");
         assert!(resolve(&dir, "sub").is_none(), "目录不算脚本");
         assert!(resolve(&dir, "missing").is_none());
-        assert!(resolve(&dir.join("nope"), "Upper").is_none(), "目录不存在返回 None");
+        assert!(
+            resolve(&dir.join("nope"), "Upper").is_none(),
+            "目录不存在返回 None"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

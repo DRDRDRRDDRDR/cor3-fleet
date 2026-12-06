@@ -119,10 +119,7 @@ impl Guard {
         if let Action::UiType { text, .. } = action {
             let recent = self.recent_output();
             if let Some(rule) = self.policy.dangerous_typing(text, &recent) {
-                return Err(GuardStop::critical(
-                    rule,
-                    format!("拒绝输入该文本：{text}"),
-                ));
+                return Err(GuardStop::critical(rule, format!("拒绝输入该文本：{text}")));
             }
         }
         if let Action::HelperCall { func, .. } = action {
@@ -281,9 +278,15 @@ mod tests {
         for _ in 0..3 {
             g.check(&Action::ObserveShot { tag: None }, false).ok();
         }
-        let hit = g.check(&Action::ObserveShot { tag: None }, false).unwrap_err();
+        let hit = g
+            .check(&Action::ObserveShot { tag: None }, false)
+            .unwrap_err();
         // G6 会先触发（同动作 4 次，上限 5 之前），把 max_same_action 抬高只测 G5
-        assert!(hit.rule == "G5" || hit.rule == "G6", "实际规则 {}", hit.rule);
+        assert!(
+            hit.rule == "G5" || hit.rule == "G6",
+            "实际规则 {}",
+            hit.rule
+        );
     }
 
     #[test]
@@ -333,11 +336,8 @@ fn forbidden_reload(action: &Action) -> Option<String> {
     ];
     match action {
         Action::HelperCall { func, args } => {
-            let s = format!(
-                "{func} {}",
-                serde_json::to_string(args).unwrap_or_default()
-            )
-            .to_lowercase();
+            let s = format!("{func} {}", serde_json::to_string(args).unwrap_or_default())
+                .to_lowercase();
             BAD.iter()
                 .find(|k| s.contains(*k))
                 .map(|k| format!("扩展函数调用里出现 {k}"))

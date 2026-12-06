@@ -4,8 +4,8 @@
 //! 一次动作开一条连接、用完就关，避免旧连接上的状态影响下一步。
 
 use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
 use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -32,13 +32,11 @@ impl Cdp {
     pub async fn connect(ws_url: &str) -> Result<Self> {
         // 必须带超时：连 service worker 时如果 worker 处于休眠，
         // 握手会一直挂着，整个任务就卡死在这里（B 机上真发生过）。
-        let (ws, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            connect_async(ws_url),
-        )
-        .await
-        .map_err(|_| anyhow!("连接调试地址超时（6 秒）：{ws_url}"))?
-        .with_context(|| format!("连不上调试地址 {ws_url}"))?;
+        let (ws, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), connect_async(ws_url))
+                .await
+                .map_err(|_| anyhow!("连接调试地址超时（6 秒）：{ws_url}"))?
+                .with_context(|| format!("连不上调试地址 {ws_url}"))?;
         Ok(Self { ws, next: 1 })
     }
 
@@ -157,7 +155,8 @@ impl Cdp {
     /// 必须在同一个连接上开、收、关：`Page.startScreencast` 是连接级的，
     /// 换个连接发的 `stopScreencast` 关不掉它。
     async fn screenshot_via_screencast(&mut self) -> Result<String> {
-        let start = json!({ "format": "png", "everyNthFrame": 1, "maxWidth": 1600, "maxHeight": 1000 });
+        let start =
+            json!({ "format": "png", "everyNthFrame": 1, "maxWidth": 1600, "maxHeight": 1000 });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(SECS_PER_SHOT);
         self.send_raw("Page.startScreencast", start).await?;
 
@@ -246,7 +245,11 @@ impl Cdp {
         let mut last: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             match self
-                .rpc_with_timeout("Page.captureScreenshot", json!({ "format": "png" }), SECS_PER_SHOT)
+                .rpc_with_timeout(
+                    "Page.captureScreenshot",
+                    json!({ "format": "png" }),
+                    SECS_PER_SHOT,
+                )
                 .await
             {
                 Ok(r) => match r.get("data").and_then(Value::as_str) {
@@ -417,7 +420,10 @@ mod tests {
             SECS_PER_SHOT >= SECS_PER_CMD * 2,
             "截图上限 {SECS_PER_SHOT}s 至少要是普通命令的两倍，否则实测 9.4s 的号没有余量"
         );
-        assert!(SECS_PER_SHOT >= 45, "实测最慢 9.4s，上限 {SECS_PER_SHOT}s 太小");
+        assert!(
+            SECS_PER_SHOT >= 45,
+            "实测最慢 9.4s，上限 {SECS_PER_SHOT}s 太小"
+        );
         assert!(SECS_PER_SHOT <= 120, "再大就不像上限了：{SECS_PER_SHOT}s");
     }
 

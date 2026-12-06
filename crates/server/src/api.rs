@@ -34,7 +34,11 @@ fn admin_ok(st: &AppState, headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error":"unauthorized"})),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -95,12 +99,18 @@ async fn register(
     Json(req): Json<RegisterReq>,
 ) -> Result<Json<RegisterResp>, Response> {
     if !st.register_code.is_empty() && req.register_code != st.register_code {
-        return Err((StatusCode::FORBIDDEN, Json(json!({"error":"bad register code"}))).into_response());
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"bad register code"})),
+        )
+            .into_response());
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
     let hash = crate::hash_token(&token);
     let now = chrono::Utc::now().timestamp();
-    let node = st.store.register_node(&req.node_id, &hash, &req.version, req.env_ids.clone(), now);
+    let node = st
+        .store
+        .register_node(&req.node_id, &hash, &req.version, req.env_ids.clone(), now);
     st.store.push_event(
         &format!("node:{}", req.node_id),
         "node.registered",
@@ -568,7 +578,10 @@ async fn control(
             }
         }
         other => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("未知操作 {other}")})))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("未知操作 {other}")})),
+            )
                 .into_response()
         }
     }
@@ -620,11 +633,18 @@ async fn evidence_file(
     if st.admin_token.is_empty() || q.token != st.admin_token {
         return unauthorized();
     }
-    let root = st.evidence_dir.canonicalize().unwrap_or_else(|_| st.evidence_dir.clone());
+    let root = st
+        .evidence_dir
+        .canonicalize()
+        .unwrap_or_else(|_| st.evidence_dir.clone());
     let target = std::path::PathBuf::from(&q.path);
     let target = target.canonicalize().unwrap_or(target);
     if !target.starts_with(&root) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"path outside evidence dir"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"path outside evidence dir"})),
+        )
+            .into_response();
     }
     match tokio::fs::read(&target).await {
         Ok(bytes) => {

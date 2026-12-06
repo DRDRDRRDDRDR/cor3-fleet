@@ -70,8 +70,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn gitattributes_pins_lf_and_marks_binaries() {
     let root = repo_root();
     let path = root.join(".gitattributes");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("读不到 {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 {}: {e}", path.display()));
 
     assert!(
         text.contains("* text=auto eol=lf"),

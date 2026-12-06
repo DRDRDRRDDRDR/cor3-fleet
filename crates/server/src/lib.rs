@@ -228,7 +228,10 @@ mod tests {
         let names = playbook_names_in(&dir);
         assert_eq!(names.len(), 6, "脚本名不对：{names:?}");
         for n in &names {
-            assert!(dir.join(format!("{n}.json")).is_file(), "{n} 没有对应的 .json");
+            assert!(
+                dir.join(format!("{n}.json")).is_file(),
+                "{n} 没有对应的 .json"
+            );
         }
     }
 
@@ -244,7 +247,10 @@ mod tests {
         assert!(reads.contains("market-refresh"), "{reads:?}");
         assert!(reads.contains("status-snapshot"), "{reads:?}");
         assert!(reads.contains("daily-ops"), "{reads:?}");
-        assert!(!reads.contains("keep-alive"), "保活只触发扩展，不读数：{reads:?}");
+        assert!(
+            !reads.contains("keep-alive"),
+            "保活只触发扩展，不读数：{reads:?}"
+        );
         assert!(
             !reads.contains("valuable-sell"),
             "这份脚本只有 ext_trigger/wait/observe_shot，猜名字会把它算成能读数：{reads:?}"
@@ -291,7 +297,10 @@ mod tests {
     #[test]
     fn repo_pending_playbooks_are_exactly_the_three_step_versions() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
-        let pending: Vec<String> = playbook_pending_in(&dir).into_iter().map(|(n, _)| n).collect();
+        let pending: Vec<String> = playbook_pending_in(&dir)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(
             pending,
             vec![
