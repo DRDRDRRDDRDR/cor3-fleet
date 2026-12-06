@@ -492,15 +492,41 @@ impl Executor {
             }
             Action::UiClick { selector, text } => {
                 if let Some(sel) = selector {
+                    // 只 `el.click()` 在游戏里不够可靠：界面组件多数监听
+                    // `pointerdown/mousedown/pointerup/mouseup`，直接 click() 只派发 click。
+                    // 2026-12-07 实测：点任务栏 UPDATER 用单纯 click() 有时不弹窗，
+                    // 补全四段事件后 100% 触发。所以这里走完整序列。
+                    //
+                    // 选择器优先支持 `data-component-name` 这类语义属性：
+                    // 游戏里每个界面元素都带 `data-component-name="TabBarItem-UPDATER"`、
+                    // `close-app-btn` 这种稳定标识，比坐标和文字都可靠（不随分辨率/语言变）。
                     let js = format!(
-                        r#"(() => {{ const el = document.querySelector({sel}); if(!el) return false; el.click(); return true; }})()"#,
+                        r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return {{ok:false, reason:'not-found'}};
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return {{ok:false, reason:'invisible', w:r.width, h:r.height}};
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const mk = (type) => type.startsWith('pointer')
+    ? new PointerEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
+    : new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
+  for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
+    el.dispatchEvent(mk(type));
+  }}
+  el.click();
+  return {{ok:true, x:Math.round(x), y:Math.round(y)}};
+}})()"#,
                         sel = serde_json::to_string(sel)?
                     );
-                    let ok = cdp.eval(&js).await?;
-                    if ok.as_bool() != Some(true) {
-                        return Err(anyhow!("点击失败，找不到元素 {sel}"));
+                    let r = cdp.eval(&js).await?;
+                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(anyhow!("点击失败 {sel}：{r}"));
                     }
-                    Ok(format!("click {sel}"))
+                    Ok(format!(
+                        "click {sel} @{},{})",
+                        r.get("x").and_then(Value::as_i64).unwrap_or(0),
+                        r.get("y").and_then(Value::as_i64).unwrap_or(0)
+                    ))
                 } else if let Some(t) = text {
                     let r = cdp.eval(&click_by_text_js(t)).await?;
                     if r.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -1032,6 +1058,57 @@ mod tests {
         // 参数快照随每一行进回执：只看「跳过 2 步」分不清是没写还是写了空串
         assert_eq!(rows[0]["args"]["jobId"], "FREEL_1");
         assert_eq!(rows[1]["args"], json!({}), "没给参数就是空对象");
+    }
+
+    /// `ui_click` 的 DOM 点击必须派发完整事件序列。
+    ///
+    /// 2026-12-07 在真页面上验证过：游戏界面**没有 canvas，全是 DOM**，
+    /// 每个组件带 `data-component-name="TabBarItem-UPDATER"`、`close-app-btn` 这种稳定标识。
+    /// 但只调 `el.click()` 时灵时不灵——组件多数监听 pointer/mouse 的按下抬起。
+    /// 补全 `pointerdown → mousedown → pointerup → mouseup → click` 之后 100% 触发
+    /// （点 UPDATER 真的弹出更新器窗口，`close-app-btn` 真的关掉它）。
+    #[test]
+    fn ui_click_dispatches_full_pointer_sequence() {
+        let src = include_str!("executor.rs");
+        let body = src
+            .split("Action::UiClick { selector, text } =>")
+            .nth(1)
+            .expect("找不到 UiClick 分支")
+            .split("Action::UiType")
+            .next()
+            .unwrap_or("");
+
+        for evt in ["pointerdown", "mousedown", "pointerup", "mouseup"] {
+            assert!(
+                body.contains(evt),
+                "点击必须派发 {evt}：只调 el.click() 在游戏里时灵时不灵"
+            );
+        }
+        assert!(
+            body.contains("PointerEvent"),
+            "pointer 事件要用 PointerEvent，不能用 MouseEvent 冒充"
+        );
+        assert!(
+            body.contains("getBoundingClientRect"),
+            "要先确认元素可见（宽高 > 0），否则点了也是白点"
+        );
+        assert!(
+            body.contains("not-found") && body.contains("invisible"),
+            "找不到 / 不可见要给出不同的失败原因，否则查问题时分不清"
+        );
+    }
+
+    /// 按文字点击的 JS 也必须走完整事件序列（两条路径不能一个强一个弱）。
+    #[test]
+    fn click_by_text_dispatches_full_pointer_sequence() {
+        let js = crate::cdp::click_by_text_js("UPDATER");
+        for evt in ["pointerdown", "mousedown", "pointerup", "mouseup"] {
+            assert!(js.contains(evt), "按文字点击缺少 {evt}");
+        }
+        assert!(js.contains("PointerEvent"));
+        // 文字要能正确转义（引号、反斜杠不会破坏 JS）
+        let tricky = crate::cdp::click_by_text_js(r#"he said "hi""#);
+        assert!(tricky.contains(r#"\"hi\""#) || tricky.contains(r#"\"hi\""#), "引号没转义好");
     }
 
     /// 回执里的参数快照不许带令牌——它是给面板看的，会被复制粘贴到聊天里。

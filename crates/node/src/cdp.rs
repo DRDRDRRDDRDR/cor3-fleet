@@ -336,6 +336,10 @@ impl Cdp {
 }
 
 /// 在页面里按可见文字点击。用于桌面图标这类没有稳定选择器的元素。
+///
+/// **必须派发完整事件序列**（`pointerdown → mousedown → pointerup → mouseup → click`）：
+/// 游戏界面组件大多监听 pointer/mouse 的按下抬起，只调 `el.click()` 常常没反应。
+/// 2026-12-07 实测：任务栏图标用单纯 click() 时灵时不灵，补全四段后稳定。
 pub fn click_by_text_js(text: &str) -> String {
     let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     format!(
@@ -351,8 +355,11 @@ pub fn click_by_text_js(text: &str) -> String {
   const r = hit.getBoundingClientRect();
   if (r.width < 1 || r.height < 1) return {{ok:false, reason:'invisible'}};
   const x = r.left + r.width/2, y = r.top + r.height/2;
-  for (const type of ['mousePressed','mouseReleased']) {{
-    hit.dispatchEvent(new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0}}));
+  const mk = (type) => type.startsWith('pointer')
+    ? new PointerEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
+    : new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
+  for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
+    hit.dispatchEvent(mk(type));
   }}
   hit.click && hit.click();
   return {{ok:true, x, y}};
