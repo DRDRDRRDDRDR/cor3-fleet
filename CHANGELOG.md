@@ -5,6 +5,26 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 06:20 **CI 真的绿了：三个平台全过**。
+  上一轮加了 workflow 但没等结果就收尾，结果真跑起来连挂两轮：
+  第一轮三个平台全栽在「格式检查」（219 处 diff，仓库从来没 `cargo fmt` 过）；
+  第二轮过掉格式后栽在 clippy（19 处）。
+  **根因都在本地装不上 rustfmt/clippy**：国内镜像的 stable channel 不带这两个组件，
+  而 rustup 又把清华地址写死在二进制里、环境变量覆盖不了。
+  最后从 rsproxy 直接下 `1.99.1` 的 `tar.xz`，用 Python 的 lzma 解开、
+  手工把 exe 拷进工具链 `bin/`——这条路以后还好用，别再折腾镜像源了。
+  clippy 那 19 处分三类：
+  - 机械类：`Message::Text(x.into())` 改 `x`、去掉 `&:&str` 的多余引用、
+    `TaskKind` 是 `Copy` 不该 `clone`、`sort_by` 改 `sort_by_key+Reverse`；
+  - 死依赖：`Cargo.toml` 里的 `rusqlite` 没有任何 crate 引用（状态早就改存 JSON），删掉；
+  - 要判断的：常量断言（`SECS_PER_SHOT >= 45`）clippy 说「编译期恒定」，
+    但它测的是「有人改常量时会被拦下」，加 `allow` 写明理由；
+    两处 `too_many_arguments` 是启动依赖注入与事件字段，同样 `allow` 并解释为何不拆结构体；
+    `target()` 里把 `Some(v) if v.is_empty()` 改成 `Some("") | None` 后忘了删原 `None` 分支，
+    clippy 报 `unreachable pattern` —— 这种「改一半」的错正是 `-D warnings` 的价值。
+  **最终三个平台（windows / ubuntu / macos）全绿**，
+  run 链接：`actions/runs/47717066364`。测试 217 项、fmt 零差异、clippy 零 warning。
+
 - 2026-12-07 05:20 **新增 `ui_press_key` 动作 + 把游戏内界面操作写成手册**。
   本轮本来要做 seq2 从 3.01 升 3.02 的脚本，但侦察下来发现**有一半步骤没法验证**，
   于是把确定的部分固化成能力与文档，不确定的部分明确标出来。

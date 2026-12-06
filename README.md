@@ -1,5 +1,7 @@
 # cor3-fleet
 
+[![CI](https://github.com/DRDRDRRDDRDR/cor3-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/DRDRDRRDDRDR/cor3-fleet/actions/workflows/ci.yml)
+
 六个 COR3 账号的自动化系统。**网关与总管跑在一台服务器上，指纹浏览器分散在其它机器上，由服务器统一调度。**
 
 节点与服务器是 Rust；网关用现成的 LiteLLM。没有 Agent 宿主，没有子会话，模型不碰键盘——
