@@ -126,11 +126,123 @@ impl Cdp {
 
     /// 截一张 PNG（base64）。
     ///
-    /// 后台窗口第一次合成一帧可能很慢（实测 seq1 要 9.4 秒），失败一次不该判死整条任务。
-    /// 所以这里给足 `SECS_PER_SHOT`，并且**超时/失败再试一次**：
-    /// 第二次通常会命中已经缓存好的一帧，代价远小于「整条任务的观察步骤报废」。
-    /// 两次都失败才算真失败，由调用方决定怎么记。
+    /// 截一张 PNG（base64）。
+    ///
+    /// **主路径是 screencast，不是 captureScreenshot。**
+    ///
+    /// 2026-12-07 实测发现的真因：三个号的页面 `document.visibilityState` 全是 `hidden`
+    /// ——BitBrowser 把窗口放在后台，Chromium 就不为它合成新帧。
+    /// `Page.captureScreenshot`（默认 `fromSurface=true`）要等「下一帧合成完成」，
+    /// 隐藏窗口不产生新帧，于是**随机挂到超时**：同一份调用三次采样是
+    /// `469ms → 15008ms 挂起 → 513ms`，交替出现。这不是慢，是等一个永远不会来的帧。
+    ///
+    /// 试过的方案（都实测过）：
+    /// - `fromSurface:false`：不挂，但截出来是空白（5KB / 18KB），没内容；
+    /// - `Emulation.setDeviceMetricsOverride` 微调触发重绘：1.99s 成功一次，之后两次挂；
+    /// - **`Page.startScreencast` 等一帧：三次 273 / 222 / 220ms，全部有真实画面**。
+    ///
+    /// screencast 是推流：浏览器主动把帧推过来，不等我们索取，所以隐藏页面也照推。
+    /// 拿到第一帧就 `stopScreencast`，不常驻（常驻会持续占用编码器）。
+    /// screencast 失败才退回 `captureScreenshot`，那是给前台窗口准备的路径。
     pub async fn screenshot_b64(&mut self) -> Result<String> {
+        if let Ok(png) = self.screenshot_via_screencast().await {
+            return Ok(png);
+        }
+        // 退路：前台窗口上 captureScreenshot 又快又稳，screencast 偶尔会被策略禁用
+        self.screenshot_via_capture().await
+    }
+
+    /// 开一次 screencast，等第一帧就关掉。
+    ///
+    /// 必须在同一个连接上开、收、关：`Page.startScreencast` 是连接级的，
+    /// 换个连接发的 `stopScreencast` 关不掉它。
+    async fn screenshot_via_screencast(&mut self) -> Result<String> {
+        let start = json!({ "format": "png", "everyNthFrame": 1, "maxWidth": 1600, "maxHeight": 1000 });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(SECS_PER_SHOT);
+        self.send_raw("Page.startScreencast", start).await?;
+
+        let mut got: Option<String> = None;
+        let res = loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break Err(anyhow!("screencast 在 {SECS_PER_SHOT} 秒内没有推出第一帧"));
+            }
+            let frame = tokio::time::timeout(remain, self.next_frame()).await;
+            match frame {
+                Err(_) => break Err(anyhow!("screencast 等帧超时（{SECS_PER_SHOT} 秒）")),
+                Ok(Err(e)) => break Err(e),
+                Ok(Ok(Some(png))) => {
+                    got = Some(png);
+                    break Ok(());
+                }
+                // 收到的是无关事件，继续等
+                Ok(Ok(None)) => continue,
+            }
+        };
+
+        // 无论成败都要关：不关会一直推流、一直占编码器
+        let _ = self
+            .rpc_with_timeout("Page.stopScreencast", json!({}), 5)
+            .await;
+        match (res, got) {
+            (Ok(()), Some(png)) => Ok(png),
+            (Err(e), _) => Err(e),
+            _ => Err(anyhow!("screencast 没有拿到画面")),
+        }
+    }
+
+    /// 读一帧 screencast。返回 `None` 表示收到的是别的事件，应当继续等。
+    async fn next_frame(&mut self) -> Result<Option<String>> {
+        loop {
+            let Some(frame) = self.ws.next().await else {
+                return Err(anyhow!("调试连接已关闭"));
+            };
+            let frame = frame?;
+            let text = match frame {
+                Message::Text(t) => t.to_string(),
+                Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                Message::Close(_) => return Err(anyhow!("调试连接被关闭")),
+                _ => continue,
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            // screencast 的帧是事件，没有 id
+            if v.get("method").and_then(Value::as_str) == Some("Page.screencastFrame") {
+                let data = v
+                    .pointer("/params/data")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // 必须回 ack，否则浏览器不再推下一帧
+                if let Some(sid) = v.pointer("/params/sessionId").and_then(Value::as_i64) {
+                    let _ = self
+                        .send_raw("Page.screencastFrameAck", json!({ "sessionId": sid }))
+                        .await;
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                return Ok(Some(data));
+            }
+            // 其它事件（含 captureScreenshot 的迟到响应）一律忽略
+        }
+    }
+
+    /// 只发不等：用于 screencast 这类「发了之后靠事件回来的」命令。
+    async fn send_raw(&mut self, method: &str, params: Value) -> Result<()> {
+        let id = self.next;
+        self.next += 1;
+        let msg = json!({ "id": id, "method": method, "params": params });
+        self.ws
+            .send(Message::Text(msg.to_string().into()))
+            .await
+            .context("发送调试命令失败")?;
+        Ok(())
+    }
+
+    /// 退路：直接 `Page.captureScreenshot`，重试一次。
+    async fn screenshot_via_capture(&mut self) -> Result<String> {
         let mut last: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             match self
@@ -269,17 +381,61 @@ mod tests {
         assert!(SECS_PER_SHOT <= 120, "再大就不像上限了：{SECS_PER_SHOT}s");
     }
 
-    /// 截图要试两次：第一次可能是窗口刚被唤醒、还没合成出帧。
+    /// 截图必须走 screencast，而不是直接 `captureScreenshot`。
+    ///
+    /// 2026-12-07 实测的真因：三个号的页面 `visibilityState` 全是 `hidden`，
+    /// Chromium 不给隐藏页面合成新帧，而 `Page.captureScreenshot` 默认要等「下一帧」，
+    /// 于是随机挂到超时——同一份调用三次采样 `469ms → 15008ms 挂起 → 513ms`，交替出现。
+    /// `fromSurface:false` 不挂但截出空白（5KB）；`Emulation` 微调只成功一次。
+    /// **`startScreencast` 等一帧：273/222/220ms，三次全有真实画面。**
     #[test]
-    fn screenshot_retries_twice() {
+    fn screenshot_prefers_screencast_over_capture() {
         let src = include_str!("cdp.rs");
         let body = src
             .split("pub async fn screenshot_b64")
             .nth(1)
-            .expect("找不到 screenshot_b64");
+            .expect("找不到 screenshot_b64")
+            .split("/// 退路：直接 `Page.captureScreenshot`")
+            .next()
+            .unwrap_or("");
+
+        assert!(
+            body.contains("screenshot_via_screencast"),
+            "截图主路径必须是 screencast：隐藏窗口上 captureScreenshot 会随机挂 50 秒"
+        );
+        assert!(
+            body.contains("screenshot_via_capture"),
+            "screencast 被策略禁用时要能退回 captureScreenshot，不能直接失败"
+        );
+        // screencast 优先：先调 screencast，capture 在它失败之后
+        let sc = body.find("screenshot_via_screencast").unwrap_or(usize::MAX);
+        let cap = body.find("screenshot_via_capture").unwrap_or(0);
+        assert!(sc < cap, "顺序错了：必须先试 screencast，失败才退 capture");
+
+        // screencast 必须 ack 帧，否则浏览器不再推下一帧
+        let all = include_str!("cdp.rs");
+        assert!(
+            all.contains("Page.screencastFrameAck"),
+            "收到帧必须回 ack，否则浏览器停推"
+        );
+        // 拿到帧必须关流，不然一直占编码器
+        assert!(
+            all.contains("Page.stopScreencast"),
+            "拿到帧后必须 stopScreencast，否则会一直推流"
+        );
+    }
+
+    /// `captureScreenshot` 退路仍要试两次。
+    #[test]
+    fn capture_fallback_retries_twice() {
+        let src = include_str!("cdp.rs");
+        let body = src
+            .split("async fn screenshot_via_capture")
+            .nth(1)
+            .expect("找不到 screenshot_via_capture");
         assert!(
             body.contains("for attempt in 0..2"),
-            "截图必须试两次：后台窗口第一次常常还没合成出帧"
+            "captureScreenshot 退路要试两次：后台窗口第一次常常还没合成出帧"
         );
         assert!(
             body.contains("SECS_PER_SHOT"),

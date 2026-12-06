@@ -293,9 +293,15 @@ git checkout -- .
 这是**观察通道坏了**，不是游戏坏了。三个号都在 A 机，而 `node-a` 当时 `online=false`
 （`lastSeen` 停在 12-06 20:06）；`node-b` 是在线的。
 
-**2026-12-07 已修掉代码侧的成因**（见进度那一条）：截图超时从统一 20 秒改为 45 秒 + 重试一次，
-并且**截图失败不再把整条任务判 failed**（改为记 `screenshot-failed` 后继续）——
-原来失败一次 `no_progress` +1，连三次 `blocked`，这就是三个号卡死的链条。
+**2026-12-07 已修掉根因，两层**（见进度那两条）：
+
+1. **不再判死任务**：截图失败记 `screenshot-failed` 后继续，不再让 `no_progress` +1。
+   原来失败一次就 `failed`，连三次 `blocked`（G9）——这就是三个号卡死的链条。
+2. **不再挂起**：真因是页面 `visibilityState = hidden`（BitBrowser 放后台），
+   Chromium 不为隐藏页面合成新帧，而 `captureScreenshot` 默认要等「下一帧」，
+   于是随机挂到超时。改成 **`Page.startScreencast` 等一帧**（浏览器主动推流，不等索取），
+   实测 273/222/220ms，连发 6 次全过、最慢 6.1 秒。
+   超时也从统一 20 秒拆成「普通命令 20 / 截图 45」，只放宽截图那一档。
 
 **仍需人工做的部分**：
 
@@ -312,8 +318,9 @@ curl -X POST http://127.0.0.1:27070/api/admin/tasks \
 - 确认出图后，账号还在 `blocked` 的话用 `/api/admin/control` 的 `revoke` 清掉，或者等它自然恢复
   （`TaskState::Done` 会把 `no_progress` 清零，状态也会回 `idle`）。
 
-顺带：`Page.captureScreenshot` 在 seq1 要 9.4 秒、seq2/seq3 只要 0.5 秒，这个差异本身值得查
-（通常是窗口被最小化、或被系统节流），别默认「重启就好」。
+**还没解释的**：为什么窗口会在后台变成 `hidden`。screencast 让截图不再依赖可见性，
+所以这一条不影响功能，但如果哪天需要做「真实点击某处」这类依赖可视坐标的操作，
+隐藏窗口的坐标可能对不上——那时再查 BitBrowser 的窗口摆放策略。
 
 ### 接网关之后要盯的三件事
 
@@ -1095,6 +1102,27 @@ G1–G4 命中是**严重事件**：节点立即断开所有浏览器、停止�
 ## 进度
 
 按时间倒序。每轮改完测试、提交、推送后写一行。
+
+- 2026-12-07 01:10 **截图慢的真因找到了：页面是 hidden，captureScreenshot 在等一个永远不来的帧**。
+  上一轮只做到「慢也别判死任务」，这轮查「为什么慢」。多次采样暴露了真相——
+  同一份 `Page.captureScreenshot` 三次是 `469ms → 15008ms 挂起 → 513ms`，**交替出现**；
+  同时读到三个号的 `document.visibilityState` 全是 **`hidden`**（BitBrowser 把窗口放后台）。
+  Chromium 不给隐藏页面合成新帧，而 `captureScreenshot` 默认 `fromSurface=true`、
+  要等「下一帧合成完成」——所以它不是慢，是在等一个永远不会来的帧。
+  **试了四种方案，只有一种稳**：
+  - `fromSurface:false`：不挂，但截出来是空白（5KB / 18KB，没内容）；
+  - `fromSurface:false + optimizeForSpeed`：空白；
+  - `Emulation.setDeviceMetricsOverride` 微调触发重绘：1.99s 成功一次，之后两次挂满 12s；
+  - **`Page.startScreencast` 等一帧：273 / 222 / 220ms，三次全有真实画面** ← 采用。
+  screencast 是**推流**：浏览器主动把帧推过来、不等我们索取，所以隐藏页面也照推。
+  实现要点：开→等首帧→`screencastFrameAck`（不 ack 就不再推）→`stopScreencast`（不关会一直占编码器），
+  全程同一条连接（`stopScreencast` 是连接级的，换连接关不掉）。
+  screencast 失败才退回 `captureScreenshot`（前台窗口上它又快又稳，且 screencast 可能被策略禁用）。
+  **真机验证**：连发 6 次 `observe_shot` → **6/6 全部 done、最慢 6.1 秒、无一挂起**，
+  落盘 6 张 536KB PNG 且大小一致（空白只会 5KB 左右，说明是真画面）。
+  改动前同一环境是 50% 概率挂 50 秒。
+  测试 210 → **211**（截图契约拆成「screencast 优先」+「capture 退路仍重试两次」），零 warning。
+  未开浏览器、未点任何按钮。
 
 - 2026-12-07 00:20 **修掉让三个号变 blocked 的根因：截图超时不该判死整条任务**。
   上一轮总管自己诊断出 seq1/seq2/seq3「最近一次监视都是 `observe_shot` 第 1 步报
