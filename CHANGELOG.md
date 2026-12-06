@@ -5,6 +5,32 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 04:40 **`observe_page` 新增 `ui_components`：先能「看见」该点什么，才谈得上点**。
+  上一轮把游戏内点击打通了（页面全 DOM、`data-component-name` 语义选择器、完整事件序列），
+  但那是**我知道怎么点**；系统自己并不知道页面上有哪些可点的东西——
+  只能靠人先看一眼、把选择器写进脚本。这个字段补上那一环。
+  输出形如 `{total, truncated, items:[{name,visible}]}`：
+  - 按 `data-component-name` 取，不靠坐标（不随分辨率变）也不靠文字（不随语言变）；
+  - 去重（同名组件常有隐藏副本），带 `visible`（点错副本等于没点）；
+  - 封顶 120 条并给 `truncated`（仓库格子之类有成百上千个，不封顶一条回执几百 KB）。
+  顺带把 `observe_page` 的允许字段收成一个常量 `OBSERVE_FIELDS`——
+  原来错误提示、测试、表达式表三处各写一份，改一处就会「文档说支持、实际报错」。
+  schema 的 `fields` 也从自由字符串改成枚举，模型不会瞎填。
+  真机验证（seq1）：列出 76 个组件，`Desktop`、`TabBarSelectWrapper`、`AccountOverview`、
+  `UserIdentityRank` 这些语义名都在，1 个隐藏组件被正确标为不可见。测试 215 → **216**。
+
+- 2026-12-07 04:20 **首个可发布版本上线**。Release 构建成功（server 3.9MB / node 3.5MB），
+  打包成 `cor3-fleet-0.1.0-win-x64.zip`（3.30MB，含两个 exe、示例配置、playbooks、gateway 示例），
+  发到 GitHub Release `v0.1.0`（标 prerelease，等验收后转正式）。
+  验证链路走完了：重新从 Release 下载 → SHA256 与本地一致 → 解压 → 两个 exe 都能运行。
+  README 同时从 1894 行砍到 203 行：进度流水账搬进本文件，
+  「自动刷怎么跑的 / 面板 / 协议 / 两条硬规矩」搬进 `docs/RUNTIME.md`，
+  推送故障记录搬进 `docs/OPERATIONS.md`。首屏现在是架构图 + 三段部署 +
+  参数对照表 + 安全边界表 + 常见问题 + 文档索引。
+  改 README 时三条文档守卫测试失败（部署三段编号、`COR3_SCHEDULER=off` 的后果、
+  备用上游的预算口径），都是真守卫，按期望补齐。
+  发布前做了密钥审计：工作区 + git 全历史扫 `sk-`/JWT/私钥/`ghp_`，零命中。
+
 - 2026-12-07 03:20 **修掉 `expect` 基准取错的真 bug：`than: "before"` 一直拿「上一次任务的读数」当基准**。
   原来 `finish_task` 里 `before_credits` 取的是账号的 `last_status.credits`——
   那是**上一条任务结束时**的数，两条任务之间可能隔几小时、中间跑过别的活。

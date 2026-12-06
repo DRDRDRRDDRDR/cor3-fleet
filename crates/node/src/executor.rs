@@ -462,7 +462,8 @@ impl Executor {
                 for f in fields {
                     let expr = observe_expr(f).ok_or_else(|| {
                         anyhow!(
-                            "observe_page 只允许 url / progress / helper / text / functions / storageKeys，收到 {f}"
+                            "observe_page 只允许 {}，收到 {f}",
+                            OBSERVE_FIELDS.join(" / ")
                         )
                     })?;
                     let v = cdp.eval(expr).await.unwrap_or(Value::Null);
@@ -913,6 +914,20 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 /// `observe_page` 允许读取的字段 → 页面里的取值表达式。
 ///
 /// 封闭集合：加字段只能改这里，任务里出现别的名字直接报错。
+/// `observe_page` 允许的字段清单（封闭集合）。
+///
+/// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
+/// 漏一处就会变成「文档说支持、实际报错」或者反过来。
+const OBSERVE_FIELDS: [&str; 7] = [
+    "url",
+    "progress",
+    "helper",
+    "text",
+    "functions",
+    "storageKeys",
+    "ui_components",
+];
+
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
 /// 第一次上机先用这两个字段把页面上的真实清单导出来，再回头改脚本。
 fn observe_expr(field: &str) -> Option<&'static str> {
@@ -929,6 +944,29 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // MV3 里 get 返回 Promise，必须 await；页面里没有 chrome 对象时返回空数组，不报错。
         "storageKeys" => {
             r#"(async () => { try { const all = await chrome.storage.sync.get(null); return JSON.stringify(Object.keys(all || {}).sort()); } catch (e) { return "[]"; } })()"#
+        }
+        // 页面上所有 `data-component-name` 的值，按出现顺序去重。
+        //
+        // 这是 `ui_click` 最可靠的定位依据：游戏界面**没有 canvas、全是 DOM**，
+        // 每个组件都带 `data-component-name="TabBarItem-UPDATER"`、`close-app-btn`
+        // 这种语义标识（2026-12-07 在 seq1 真号上确认）。比坐标稳（不随分辨率变）、
+        // 比文字稳（不随语言变）。
+        //
+        // 输出带每个组件的可见性，因为同名组件可能有一堆隐藏的副本
+        // （同一个界面多个状态下同时挂在 DOM 里，只显示其中一个）。
+        //
+        // 封顶 120 个：个别界面（比如仓库格子）会有成百上千个同名组件，
+        // 不封顶会让一条 `observe_page` 的回执撑到几百 KB，而真正有用的
+        // 界面级组件早就在前几十个里出现了。`truncated` 标出来，别让人以为看全了。
+        "ui_components" => {
+            r#"(() => {
+  const all = [...document.querySelectorAll('[data-component-name]')].map(e => {
+    const r = e.getBoundingClientRect();
+    return { name: e.getAttribute('data-component-name'), visible: r.width > 0 && r.height > 0 };
+  }).filter((v, i, a) => a.findIndex(x => x.name === v.name) === i);
+  const capped = all.slice(0, 120);
+  return JSON.stringify({ total: all.length, truncated: all.length > capped.length, items: capped });
+})()"#
         }
         _ => return None,
     })
@@ -1151,7 +1189,7 @@ mod tests {
     /// 观察字段是封闭集合，只读且不碰页面状态。
     #[test]
     fn observe_fields_are_closed_set() {
-        for f in ["url", "progress", "helper", "text", "functions", "storageKeys"] {
+        for f in OBSERVE_FIELDS {
             assert!(observe_expr(f).is_some(), "{f} 应当被允许");
         }
         // 典型误用：想读什么就写什么，必须拒绝
@@ -1159,11 +1197,38 @@ mod tests {
             assert!(observe_expr(f).is_none(), "{f} 不该被允许");
         }
         // 任何表达式里都不能出现刷新/导航
-        for f in ["url", "progress", "helper", "text", "functions", "storageKeys"] {
+        for f in OBSERVE_FIELDS {
             let e = observe_expr(f).unwrap().to_lowercase();
             for bad in ["location.reload", "location.href =", "window.open", "navigate"] {
                 assert!(!e.contains(bad), "{f} 的表达式里出现了 {bad}");
             }
+        }
+    }
+
+    /// `ui_components` 是 `ui_click` 的配套：先列出来，才知道该点什么。
+    ///
+    /// 2026-12-07 在真号上发现游戏界面**没有 canvas、全是 DOM**，每个组件带
+    /// `data-component-name`。这个字段就是把那些名字导出来，比让人凭截图猜坐标靠谱。
+    /// 三条硬要求：
+    /// - 名字去重（同一个组件有隐藏副本，不去重会刷出一屏同名条目）；
+    /// - 带 `visible`（同名的只有一个真显示，点错副本等于没点）；
+    /// - 有上限 + `truncated`（仓库格子之类会有成百上千个，不封顶一条回执几百 KB）。
+    #[test]
+    fn ui_components_lists_clickable_names_safely() {
+        let e = observe_expr("ui_components").expect("ui_components 应当被允许");
+        assert!(e.contains("data-component-name"), "要按语义标识取，不靠坐标");
+        assert!(e.contains("getBoundingClientRect"), "要带可见性判断");
+        assert!(e.contains("visible"), "输出里要有 visible 字段");
+        assert!(
+            e.contains("findIndex(x => x.name === v.name)"),
+            "要去重：同组件常有隐藏副本"
+        );
+        assert!(e.contains("slice(0, 120)"), "要有上限，否则大界面一条回执几百 KB");
+        assert!(e.contains("truncated"), "截断了要标出来，别让人以为看全了");
+        assert!(e.contains("total"), "要给出实际总数，才知道截掉多少");
+        // 只读：不许出现点击/输入
+        for bad in [".click(", "dispatchEvent", "value =", "focus("] {
+            assert!(!e.contains(bad), "观察动作里不许出现 {bad}");
         }
     }
 

@@ -6,7 +6,7 @@
   "oneOf": [
     { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_status" } }, "additionalProperties": false },
     { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_shot" }, "tag": { "type": "string" } }, "additionalProperties": false },
-    { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_page" }, "fields": { "type": "array", "items": { "type": "string" } } }, "additionalProperties": false },
+    { "type": "object", "required": ["do"], "properties": { "do": { "const": "observe_page" }, "fields": { "type": "array", "items": { "enum": ["url", "location.href", "progress", "helper", "text", "functions", "storageKeys", "ui_components"] } } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "app"], "properties": { "do": { "const": "app_open" }, "app": { "enum": ["TERMINAL", "GAME_CENTER", "MESSENGER", "LOADOUT", "MARKET"] } }, "additionalProperties": false },
     { "type": "object", "required": ["do", "app"], "properties": { "do": { "const": "app_close" }, "app": { "enum": ["TERMINAL", "GAME_CENTER", "MESSENGER", "LOADOUT", "MARKET"] } }, "additionalProperties": false },
     {

@@ -58,7 +58,7 @@ fn action_catalog() -> Value {
     json!([
         {"do":"observe_status"},
         {"do":"observe_shot","tag":"可选"},
-        {"do":"observe_page","fields":["location.href"]},
+        {"do":"observe_page","fields":["url|progress|helper|text|functions|storageKeys|ui_components"]},
         {"do":"app_open","app":"TERMINAL|GAME_CENTER|MESSENGER|LOADOUT|MARKET"},
         {"do":"app_close","app":"同上"},
         {"do":"terminal_cmd","cmd":"除 restore 外的任何终端命令"},
