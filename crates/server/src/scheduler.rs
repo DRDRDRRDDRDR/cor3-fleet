@@ -62,10 +62,15 @@ pub fn default_jobs() -> Vec<Job> {
         },
         // 每 2 小时收一次远征和佣兵。
         //
-        // 不带 expect：这条动作只有一个扩展触发加等待，回执里**没有 `credits`**
-        // （生产快照里 21 条全是如此）。写一条 `credits > before` 只会得到
-        // 21 条 `met: null`——判不出来也不告警，正是「看着在工作、其实永远不响」那种。
-        // 远征到底给不给余额，得先在真号上看一次回执，再决定加不加。
+        // 不带 expect：**还不知道收远征到底给不给余额**（生产快照里 21 条 collect-all
+        // 全是 `{"steps":2,"url":"..."}`，连 `credits` 字段都没有）。写一条
+        // `credits > before` 只会得到 21 条 `met: null`——判不出来也不告警，
+        // 正是「看着在工作、其实永远不响」那种。
+        //
+        // 但**必须补一条 `ObserveStatus`**：它是纯读（读右上角账号面板，不改任何状态），
+        // 加上之后回执就带 `credits`，账本按 delta 记一笔。
+        // 没有这个读数，「收远征给不给余额」这个问题永远答不上来——不是没人去看，
+        // 是看了也没数据。先让证据能积累，看到真实 delta 再决定要不要配 expect。
         Job {
             name: "collect-all",
             every_secs: 7200,
@@ -75,6 +80,8 @@ pub fn default_jobs() -> Vec<Job> {
                     kind: "collect_all".into(),
                 },
                 Action::Wait { ms: 6000 },
+                // 收完读一次余额：这是唯一能让「给不给余额」变成可判定事实的动作。
+                Action::ObserveStatus,
             ],
             min_gap_secs: 1800,
             expect: None,
@@ -430,6 +437,80 @@ mod tests {
             with_expect > 0,
             "一条预期都没有，概览里的「expect 采纳」就会永远停在 0"
         );
+    }
+
+    /// 会产生余额变化的工作流，即使暂时不配 expect，也**必须**读一次余额。
+    ///
+    /// 这和上一条是两件事：上一条管「别写判不出来的预期」，这条管「别让问题永远无法回答」。
+    /// 2026-12-07 之前 `collect-all` 只有 `ExtTrigger + Wait`，回执里没有 `credits`，
+    /// 账本一条都记不上——于是「收远征到底给不给余额」这个问题悬了很久，
+    /// 不是没人去看，是**看了也没有数据**。生产快照里 21 条 collect-all 全是
+    /// `{"steps":2,"url":"..."}`，就是这个原因。
+    ///
+    /// `refresh-markets` 与 `keep-alive` 不在这条约束里：前者产出是「扩展能不能挑到单」，
+    /// 后者是防挂机心跳，两者都不让余额变化，硬读只会制造噪音。
+    #[test]
+    fn balance_changing_jobs_must_read_balance() {
+        // 注意：`j.name` 是 `String`，`must_read` 是 `[&str; 4]`。
+        // 直接写 `*n == j.name` 会因为类型不匹配永远不等（第一版就这么写的，
+        // 四个 job 全被跳过、测试"绿"了但什么都没检查）。
+        // 用 `&*j.name` 拿 &str：`j.name.as_str()` 在这个 toolchain 上会撞 unstable 特性。
+        for j in default_jobs() {
+            let needs_read = match &*j.name {
+                "valuable-seller" | "collect-all" | "auto-jobs" | "monitor" => true,
+                _ => false,
+            };
+            if !needs_read {
+                continue;
+            }
+            assert!(
+                j.actions.iter().any(|a| matches!(a, Action::ObserveStatus)),
+                "{} 会让余额变化，但没有 observe_status：回执不带 credits，账本记不上，\
+                 「它到底赚没赚」永远答不上来",
+                j.name
+            );
+        }
+        // 反向确认：collect-all 现在有读数了，但仍然不该配 expect——
+        // 还不知道收远征给不给余额，配了只会造出一批 met: null
+        let collect = default_jobs()
+            .into_iter()
+            .find(|j| j.name == "collect-all")
+            .expect("collect-all 必须在默认计划里");
+        assert!(
+            collect.expect.is_none(),
+            "collect-all 还没在真号上确认过给不给余额，先别配 expect"
+        );
+        assert!(
+            collect
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ObserveStatus)),
+            "collect-all 必须先积累读数证据"
+        );
+
+        // 冒烟证据：把每个 job 的动作序列打出来，跑 `-- --nocapture` 时能直接核对。
+        // 这比另起一个真服务器更可靠——调度器下发的就是这份 `actions`，没有别处参与拼接。
+        for j in default_jobs() {
+            let seq: Vec<String> = j
+                .actions
+                .iter()
+                .map(|a| match a {
+                    Action::ExtTrigger { kind } => format!("ext_trigger({kind})"),
+                    Action::ObserveStatus => "observe_status".into(),
+                    Action::ObserveShot { tag } => {
+                        format!("observe_shot({})", tag.clone().unwrap_or_default())
+                    }
+                    Action::Wait { ms } => format!("wait({ms})"),
+                    other => other.name().to_string(),
+                })
+                .collect();
+            println!(
+                "[job] {:<16} expect={:<5} {}",
+                j.name,
+                if j.expect.is_some() { "yes" } else { "no" },
+                seq.join(" -> ")
+            );
+        }
     }
 
     /// 调度器写的预期要能被总管那套规则原样收下。
