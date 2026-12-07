@@ -365,6 +365,41 @@ fn check_extension_dir(dir_str: &str) -> (bool, String) {
     (true, dir_str.to_string())
 }
 
+/// 把指纹浏览器接口的原始错误分类成给人看的话。
+///
+/// 抽成纯函数是因为分类逻辑要单测：`probe_bitbrowser` 本身要真连网络，
+/// 在 CI 上没法跑。分类错了的后果很实在——把「key 不对」说成「连不上」，
+/// 人会去查防火墙；把「没启动」说成「key 不对」，人会去重新粘贴密钥。
+fn classify_bitbrowser_error(base: &str, raw: &str) -> String {
+    if raw.contains("401") || raw.contains("403") || raw.contains("x-api-key") {
+        format!("密钥被拒（{raw}）。核对 bitbrowserKeyFile 里的值与 BitBrowser 设置页上的一致")
+    } else if raw.contains("请求指纹浏览器本地接口失败")
+        || raw.contains("error sending request")
+        || raw.contains("Connection refused")
+        || raw.contains("connect")
+    {
+        format!("连不上 {base}。BitBrowser 开了吗？端口对吗？（{raw}）")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// 探一下指纹浏览器本地接口是否可用，返回运行中的环境数。
+///
+/// 只调 `ports`（查有哪些环境在跑），**不打开、不关闭任何环境**。
+/// `--check` 可能在生产机上跑，自检绝不能改变任何状态。
+async fn probe_bitbrowser(base: &str, key_file: &str) -> Result<usize, String> {
+    let key = std::fs::read_to_string(key_file)
+        .map_err(|e| format!("读不到密钥文件：{e}"))?
+        .trim()
+        .to_string();
+    let bb = crate::bitbrowser::BitBrowser::new(base, key);
+    bb.ports()
+        .await
+        .map(|m| m.len())
+        .map_err(|e| classify_bitbrowser_error(base, &e.to_string()))
+}
+
 async fn self_check(
     fc: &FileConfig,
     executor: &Executor,
@@ -400,6 +435,36 @@ async fn self_check(
         .unwrap_or(false);
     line("指纹浏览器密钥", key_ok, fc.bitbrowser_key_file.clone());
     ok &= key_ok;
+
+    // **API 真的应答吗？** 这一项以前只验「key 文件在不在」，不验能不能连上。
+    // 实测过：`bitbrowserUrl` 指向一个没人监听的端口，自检照样 `[ok] 指纹浏览器密钥`，
+    // 真跑任务才报「请求指纹浏览器本地接口失败」——而那句话看着像网络问题，
+    // 实际可能是 BitBrowser 没启动、或端口填错了、或 key 与这个实例不匹配。
+    //
+    // 用 `ports` 做探针：它只查「有哪些环境在跑」，**不打开、不关闭任何环境**，
+    // 是这套接口里最轻的只读调用。key 错了会 401，端口不通会连接失败，
+    // 两种情况都说清楚是哪一种。
+    //
+    // 只读这一点很重要：`--check` 可能在生产机上跑，绝不能因为自检而开出浏览器。
+    if key_ok {
+        match probe_bitbrowser(&fc.bitbrowser_url, &fc.bitbrowser_key_file).await {
+            Ok(n) => {
+                line("指纹浏览器接口", true, fc.bitbrowser_url.clone());
+                if n > 0 {
+                    println!(
+                        "[info] {:<28} {} 个环境在运行（自检不打开也不关闭它们）",
+                        "运行中的环境", n
+                    );
+                }
+            }
+            Err(why) => {
+                // 接口连不通**不判失败**：`allowOpen=false` 时节点本来就不需要它
+                // （复用已经开着的环境），CI／无浏览器的机器上跑自检也不该红。
+                // 用 `[warn]` 而不是 `[fail]`，把「连不上」和「配置错」区分开。
+                println!("[warn] {:<28} {why}", "指纹浏览器接口");
+            }
+        }
+    }
 
     // 扩展目录。**这一项以前完全不检查，是这轮补的**：
     // `extensionDir` 非空时会被原样拼进 BitBrowser 的 `--load-extension=`
@@ -622,6 +687,35 @@ mod example_config {
             !head.contains("ok &="),
             "空扩展目录不该影响自检总结果：{head}"
         );
+    }
+
+    /// 指纹浏览器接口的错误分类：三种情况的处置完全不同，不能混。
+    ///
+    /// 分类错了的后果很实在：把「key 不对」说成「连不上」，人会去查防火墙；
+    /// 把「BitBrowser 没启动」说成「key 不对」，人会去重新粘贴密钥——
+    /// 两种都会白耗半小时，而真正的原因就摆在那句提示的反面。
+    #[test]
+    fn bitbrowser_errors_are_classified_by_cause() {
+        // 1) key 被拒：BitBrowser 的真实报错文本（2026-12-07 实测抄下来的）
+        let key_err = r#"指纹浏览器返回 403 Forbidden：{"jsonrpc":"2.0","error":{"code":-32001,"message":"header.x-api-key验证失败，请检查比特浏览器软件是否正确设置Local API Token，接口调用是否正确传入x-api-key"},"id":null}"#;
+        let out = classify_bitbrowser_error("http://127.0.0.1:54345", key_err);
+        assert!(out.contains("密钥被拒"), "403 应当归成「密钥被拒」：{out}");
+        assert!(
+            out.contains("bitbrowserKeyFile"),
+            "提示要指向具体的配置文件字段：{out}"
+        );
+
+        // 2) 连不上：reqwest 连接失败的典型文本
+        let conn_err = "请求指纹浏览器本地接口失败";
+        let out = classify_bitbrowser_error("http://127.0.0.1:19998", conn_err);
+        assert!(out.contains("连不上"), "连接失败应当归成「连不上」：{out}");
+        assert!(out.contains("19998"), "提示里要带上是哪个地址连不上：{out}");
+        assert!(out.contains("BitBrowser"), "要提醒对方是不是没启动：{out}");
+
+        // 3) 认不出的错误：原样带出来，不硬塞进前两类
+        let odd = "端口响应里没有 data";
+        let out = classify_bitbrowser_error("http://x", odd);
+        assert_eq!(out, odd, "认不出就原样显示，不要瞎归类");
     }
 
     fn sample_config() -> FileConfig {
