@@ -5,6 +5,24 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 12:20 **`--check` 现在验扩展目录——以前路径写错也全绿**。
+  这是上一轮那个模式的第二个实例：**自检说绿、真启动才炸**。
+  实测确认：`extensionDir` 非空时会被原样拼进 `--load-extension=` 与
+  `--disable-extensions-except=` 两个启动参数。路径写错的话浏览器照样能打开、
+  `--check` 照样全绿，但扩展根本没加载，页面上的 `__cor3*` 一个都没有，
+  任务报「扩展可能没加载」——**看着像游戏改版，实际只是路径少了一层**。
+  实测时把 `extensionDir` 指向不存在的路径，`--check` 输出里连「扩展目录」这一行都没有。
+  修法：抽 `check_extension_dir()`，判据是目录里有没有 `manifest.json`
+  ——那是 Chrome 能 `--load-extension` 的必要条件。三种情形各有明确说明：
+  不是目录 / 缺 `manifest.json` / 正常。
+  **空字符串是正常配置**（靠 BitBrowser 环境里预装的扩展），走 `[info]` 且不影响总结果
+  ——`dist/node-b/node.json` 就是这种部署方式。
+  测试 224 → **226**：`extension_dir_requires_a_manifest`（不存在 / 空目录 / 正常 /
+  把文件当目录四种）+ `empty_extension_dir_is_not_a_failure`（钉住空串走 info 分支）。
+  **反证**：去掉 `manifest.json` 检查，新测试立刻变红。
+  真机验了四种情况，输出与预期一致。零 warning、fmt 零差异。
+  CI 三平台绿（`actions/runs/47746710337`）。
+
 - 2026-12-07 11:20 **`--check` 现在真验注册码——以前全绿但一启动就 403**。
   实测出来的自检盲区：注册码写错时 `--check` 全部 `[ok]`、退出码 0，
   真启动却立刻 `注册被拒绝：403 Forbidden` 并每 5 秒重试，永远起不来。
