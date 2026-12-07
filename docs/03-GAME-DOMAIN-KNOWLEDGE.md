@@ -106,16 +106,33 @@ Step10 买 Porter-Lite r4 约 13225 CR（Step9 的钱正好够）
 
 **seq3/seq4 的 os 阶段**：`system-flow-progress` 停在 `sv2.stage=os`。NETWORK_MAP 是 3.02 产物、EXPEDITIONS 是 3.03、CODEX 是 3.01，所以不是某个功能坏了，是阶段没过。
 
-**B 机 seq4/seq6 systemVersion 3.01 → 3.02**：游戏内 CORIE Browser 访问 `corietech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
+**B 机 seq4/seq6 systemVersion 3.01 → 3.02**：游戏内 CORIE Browser 访问 `coretech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
 
-> ⚠ **这个域名没有出处，2026-12-07 实测存疑。**
-> 全仓库搜 `corietech`，唯一来源就是本行，没有链接、没有截图、没有原文引用。
-> 而实测下来这条路两头都堵：地址栏有删不掉的 `CORIE` 前缀（显示成
-> `CORIEcorietech.corie`，且显示层与隐藏 input 不同步），浏览器书签里 5 条
-> （见 `UI-GUIDE.md`）也没有 `corietech.corie`。
-> **在重新核对攻略原文之前，不要把「访问 corietech.corie」当成已有结论。**
-> 更可能的情况是：攻略里的真实入口不是地址栏输入，而是某个应用/页面里的按钮。
-> 核对方向：`fragmentaryorderwiki.com` 的 ACT 攻略与 System Upgrades 页面。
+> ✅ **2026-12-07 核对完成：域名一直拼错了。**
+> 全仓库 26 处写的都是 `corietech.corie`，**正确是 `coretech.corie`**（core + tech，不是 corie + tech）。
+> 这就是为什么实测怎么走都不通 —— 地址栏那个删不掉的前缀先不说，**域名本身就是错的**。
+> 之前那份「这个域名没有出处」的警示是错的判断：出处一直在 wiki 上，
+> 是我照着错拼去找，找不到「corietech」，于是误以为没出处。
+> **教训：搜不到不等于不存在，可能只是拼错了。**
+
+完整路径出自 [迷雾 wiki 的 COR3 页](https://wiki.mistarg.cn/index.php/COR3) 的 ACT 2 Stage 1：
+
+| 步 | URL / 操作 |
+|---|---|
+| 1 | `https://coretech.corie/` |
+| 2 | `https://coretech.corie/model-MR-7-Media-Reader-78x/SN-A2089-99D-3K201` |
+| 3 | `https://coretech.corie/products/consumer/other-components` |
+| 4 | 在路径 `Product Solutions > Computing & System components > Additional PC & Server Components` 下，下载 CST-HR23 Rev.B Controller 的 `v.1.16.05` 固件更新 |
+
+注意第 2、3 步的 slug 与 SN 号是**写死在 wiki 上的固定值**，不是每个玩家不同。
+但**第 4 步的下载是浏览器操作**，会消耗带宽额度（每次加载 50MB，约 4 小时恢复）。
+
+**还有一个前置条件**：这条路径属于 **ACT 2 Stage 1**，
+前置是「查看新设备 → 旋转模型取信息 → 插入硬盘 → 读日志里的 DEV:INFO」。
+也就是说 seq4/seq6 若还没拿到那个设备，光访问 URL 是没用的 —— 页面可能根本不响应。
+
+**地址栏前缀问题依然存在**，但性质变了：现在知道目标域名是对的（`coretech.corie`），
+所以只要能把 `CORIE` 前缀清掉，路就通。前缀问题的实测见 `UI-GUIDE.md`。
 
 **Daily Ops**：终端 `daily`；三种轮换 daily diagnostics / waveform interceptions / forensic audits；信号解码小游戏按整除性区分 Morse 或 Binary 后提交。⚠ 冲突：wiki 写 00:00 GMT 重置，旧文档实测「本地 08:00」——两者其实是同一时刻（UTC 0 点 = 北京 08:00），不是冲突。Discipline 成就要连续 15 天。
 

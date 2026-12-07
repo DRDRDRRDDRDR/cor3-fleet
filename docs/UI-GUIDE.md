@@ -72,7 +72,7 @@ await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, unmodifiedText
 await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 ```
 
-实测：这样逐字符输入 `corietech.corie` 之后，显示层确实拼出了 `corietech.corie`。
+实测：这样逐字符输入 `coretech.corie` 之后，显示层确实拼出了 `coretech.corie`。
 `Action::UiType` 走的就是这条路。
 
 ## 地址栏清不掉——这是硬限制
@@ -81,7 +81,7 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 地址栏只接受字符输入，不处理删除键。
 
 所以脚本不能写「先清空再输入」。要么依赖它初始为空，
-要么接受残留拼接（`CORIEcorietech.corie` 这种）。
+要么接受残留拼接（`CORIEcoretech.corie` 这种）。
 
 `Action::PRESS_KEYS` 里因此**不含 Backspace**——放进去只会让人以为能用。
 
@@ -94,7 +94,7 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 
 ```json
 {"present":true,"visible":true,
- "shown":"CORIEcorietech.corie",
+ "shown":"CORIEcoretech.corie",
  "inputValue":"",
  "barPresent":true,
  "url":"https://os.cor3.gg/"}
@@ -102,8 +102,8 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 
 三条都很关键：
 
-1. **`shown` 是 `CORIEcorietech.corie`。** `CORIE` 是地址栏自带的固定前缀，
-   删不掉，输入的内容接在它后面。回车会去 `CORIEcorietech.corie` —— 一个不存在的地址。
+1. **`shown` 是 `CORIEcoretech.corie`。** `CORIE` 是地址栏自带的固定前缀，
+   删不掉，输入的内容接在它后面。回车会去 `CORIEcoretech.corie` —— 一个不存在的地址。
 2. **`inputValue` 是空串，而 `shown` 有内容。** 说明显示层与隐藏 input **不同步**。
    UI-GUIDE 早先记过「DOM 写 value 显示层纹丝不动」，现在反过来也成立：
    真实键盘输入只更新了显示层，隐藏 input 仍是空的。
@@ -117,7 +117,7 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 **可行的替代方向**（都还没验证，按可行性排）：
 
 - 浏览器里有**书签/快捷方式**列表：截图里看到 `Astroscop 档案馆`、`Private Club PMC`、
-  `CORIE 系统`、`无线记忆` 等条目。如果 `corietech.corie` 在其中，**直接点**就绕开了地址栏。
+  `CORIE 系统`、`无线记忆` 等条目。如果 `coretech.corie` 在其中，**直接点**就绕开了地址栏。
   （`ui_components` 在浏览器打开时共 89 个组件，但没找到 Bookmark 类的语义名——
   这些条目可能是纯 DOM 结构、没有 `data-component-name`，需要另找定位方式。）
 - 先点地址栏已有内容、看是否能全选替换（`ui_press_key` 目前只有 Enter/Tab/Escape/Space）。
@@ -135,7 +135,7 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 | CORIE 系统 | `https://welcome.corie` |
 | 无限记忆 | `https://infinite_memory.corie/main` |
 
-**`corietech.corie` 不在里面。**
+**`coretech.corie` 不在里面。**
 
 而且这 5 条在 `ui_components` 的 89 个组件里**没有 `data-component-name`** ——
 只有外层容器 `browser-app-right-side`。所以就算其中某条是目标，也得靠
@@ -149,11 +149,28 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 **还没试的方向**：
 
 - 书签列表里有没有「添加/编辑」入口能手工加一条？（若能量产，一次加、长期用）
-- `welcome.corie` 或 `CORIE 系统` 页面里有没有指向 `corietech.corie` 的链接？
+- `welcome.corie` 或 `CORIE 系统` 页面里有没有指向 `coretech.corie` 的链接？
 - 浏览器的历史记录（`TopBarHistoryNavigateButtons`）里有没有人访问过？
-- **最根本的问题**：`corietech.corie` 这个地址本身是从哪来的？
-  它是 `docs/03-GAME-DOMAIN-KNOWLEDGE.md` 里记的攻略。如果攻略记错了域名，
-  那么整条升级路径的前提就是假的 —— 这值得先回头核对一次。
+
+### ✅ 上面整个「走不通」的排查，根因是域名拼错了（2026-12-07 核对）
+
+回头查 wiki 原文才发现：**域名是 `coretech.corie`，不是 `corietech.corie`。**
+
+core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
+
+这一条解释了此前所有「怎么走都不通」：不是路选错了，是**目标地址本身就打不开**。
+书签里当然没有它 —— 一个拼错的域名不会出现在任何人的书签里。
+
+**教训写在最前面**：我上一轮的判断是「这个域名没有出处，攻略可能记错了」，
+而真相是**出处一直都在，是我照着错拼去找，搜不到就误以为没有**。
+**搜不到不等于不存在，可能只是拼错了。**
+
+所以下面这些「还没试的方向」的优先级要重排：真正的第一步不是换路径，
+是**用正确域名 `coretech.corie` 再走一次地址栏**。
+
+前缀问题依然在（`CORIE` 删不掉、显示层与 input 不同步），
+但性质变了：目标域名现在是对的，只要能把前缀清掉，路就通。
+反过来，若前缀确实清不掉，那才需要回到「书签/历史」这些替代路径。
 
 ## 回车提交还没验证
 
@@ -163,17 +180,17 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 ## seq2 的系统版本升级（3.01 → 3.02）
 
 背景：市场要求 3.02，seq2 停在 3.01，连单都接不了。升法见
-`03-GAME-DOMAIN-KNOWLEDGE.md`：游戏内 CORIE Browser 访问 `corietech.corie`，
+`03-GAME-DOMAIN-KNOWLEDGE.md`：游戏内 CORIE Browser 访问 `coretech.corie`，
 装 CST-HR23 Rev.B 的 v.1.16.05 固件。
 
 **已验证的部分**（只读）：
 1. `TabBarItem-BROWSER` 存在且可见，点击能打开浏览器；
-2. `AddressBarInput` 能聚焦，能用真实键盘输入 `corietech.corie`；
+2. `AddressBarInput` 能聚焦，能用真实键盘输入 `coretech.corie`；
 3. 输入过程中页面 URL 保持 `os.cor3.gg`，不产生任何游戏状态变化。
 
 **没验证的部分**（写操作，需要人在旁）：
 4. 回车之后会不会真的导航；
-5. `corietech.corie` 页面长什么样、固件列表的选择器是什么；
+5. `coretech.corie` 页面长什么样、固件列表的选择器是什么；
 6. 安装固件会不会有二次确认、装完版本号怎么刷新。
 
 **因此没有把升级脚本放进 `playbooks/`。**

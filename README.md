@@ -260,7 +260,7 @@ LiteLLM 的 router 会当成同一模型的两个 deployment：平时分流，�
 
 - **seq2 的 3.01 是真缺口**：市场要求 3.02，它连单都接不了。升法见
   `docs/03-GAME-DOMAIN-KNOWLEDGE.md`「B 机 seq4/seq6 systemVersion 3.01 → 3.02」——
-  游戏内 CORIE Browser 访问 `corietech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
+  游戏内 CORIE Browser 访问 `coretech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
 - 三个号余额都在涨（扩展在接单），但 `system-flow-progress` 从 11-09/11-10 起就没更新过，
   说明**扩展只赚钱、不推主线**。主线推进目前在系统里没有任何自动化路径。
 - 唯一验收口径（`svc-corie.cor3.gg/api/launcher/ranks/current` → `type = the_pillar`）仍然 401：

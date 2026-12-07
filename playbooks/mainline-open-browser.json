@@ -1,9 +1,9 @@
 {
-  "note": "主线第一步：打开游戏内浏览器，把浏览器里的地址条目读出来，为『点击进入 corietech.corie』找路。**这份脚本刻意不再输入地址栏。** 2026-12-07 用 addressbar 字段在 seq2 实测到：ui_type 往 AddressBarInput 打完 corietech.corie 之后，显示层是 CORIEcorietech.corie（CORIE 是自带前缀、删不掉），而隐藏 input 的 value 是空串——显示层与 input 不同步。于是『输完回车』会导航到 CORIEcorietech.corie 这个不存在的地址；而且回车时浏览器取哪个值本身是未定义的。在 CORIE 前缀可清除之前，输入地址栏这条路走不通。改走浏览器内的书签/快捷方式：截图里能看到 Astroscop 档案馆、Private Club PMC、CORIE 系统、无线记忆 等条目，如果 corietech.corie 在其中，直接点就绕开了地址栏。但那些条目在 ui_components 的 89 个组件里没有对应的 Bookmark 类语义名，可能是纯 DOM 结构，选择器还没找到——所以这份脚本目前只到『把页面结构和地址状态记录下来』为止。",
+  "note": "主线第一步：打开游戏内浏览器，用**正确域名** coretech.corie 走一次地址栏。2026-12-07 核对 wiki 发现此前全仓库 26 处都拼成 corietech.corie，正确是 coretech.corie（core+tech）—— 这是此前『怎么走都不通』的真正根因：不是路选错，是目标地址本身打不开。本脚本仍然只到『输入完并截图』为止，不含回车：回车是写操作、会真的导航，且实测显示层是 CORIEcoretech.corie（CORIE 是删不掉的自带前缀）、隐藏 input 的 value 是空串，所以回车行为未定义。先让人看截图确认显示成什么样，再决定回车与清前缀怎么做。wiki 给出的完整路径三步：https://coretech.corie/ → /model-MR-7-Media-Reader-78x/SN-A2089-99D-3K201 → /products/consumer/other-components，然后在 Product Solutions > Computing & System components > Additional PC & Server Components 下下载 CST-HR23 Rev.B 的 v.1.16.05 固件。这三步都还没在真号上走过。",
   "pending": [
-    "ui:浏览器里的书签/快捷方式条目用什么选择器定位",
-    "ui:corietech.corie 是否已在书签里（若在，直接点；若不在，整条路要换）",
-    "ui:回车之后是否真的导航到 corietech.corie"
+    "ui:coretech.corie 首页在真号上能不能打开",
+    "ui:CORIE 前缀能否被清除（否则显示的是 CORIEcoretech.corie）",
+    "ui:回车之后是否真的导航"
   ],
   "steps": [
     {
@@ -22,12 +22,21 @@
       "ms": 2500
     },
     {
+      "do": "ui_type",
+      "selector": "[data-component-name=\"AddressBarInput\"]",
+      "text": "coretech.corie"
+    },
+    {
+      "do": "wait",
+      "ms": 1000
+    },
+    {
       "do": "observe_page",
-      "fields": ["ui_components", "text"]
+      "fields": ["addressbar"]
     },
     {
       "do": "observe_shot",
-      "tag": "browser-opened"
+      "tag": "coretech-typed"
     }
   ]
 }
