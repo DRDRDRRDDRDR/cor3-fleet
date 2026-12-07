@@ -802,6 +802,32 @@ impl Executor {
                     Value::Array(a) => serde_json::to_string(a)?,
                     other => format!("[{}]", serde_json::to_string(other)?),
                 };
+                // **先确认这个函数真的在页面上，再调用。**
+                //
+                // 2026-12-08 实测的教训：`window[fn]` 不存在时抛 `TypeError`，
+                // 这个失败被记成 `unknown`，**连几次就把账号推进 `blocked`**。
+                // 本轮 seq2 就因为三条不同类型的 not-found（open_app 认不出英文名、
+                // ui_click 按 text 点侧栏、nth-of-type 选择器不存在）被推了三次。
+                //
+                // 而脚本里写错一个函数名（或者用了扩展没提供的函数）是**必然会发生**的事：
+                // 页面上一共 91 个 `__cor3*` 函数，脚本只用了 11 个，
+                // 剩下 80 个闲置 —— 写脚本时凭记忆填名字，填错的概率极高。
+                //
+                // 提前判一次，报出来的是「页面上没有这个函数（可用清单见 observe_page functions）」，
+                // 而不是一个含糊的 `TypeError` 加一次 `unknown` 计数。
+                //
+                // 探测表达式由 `cdp::helper_exists_js` 生成并单测过 ——
+                // 那里的测试是真行为测试（给函数名、断言生成的表达式），
+                // 不是「在源码里找字符串」，那样写死的期望值在源码里也出现、断言会自证。
+                let exists_js = crate::cdp::helper_exists_js(func);
+                if cdp.eval(&exists_js).await?.as_bool() != Some(true) {
+                    return Err(anyhow!(
+                        "页面上没有函数 {func}。\n\
+                         这不是「调用失败」，是这个名字根本不存在 —— \
+                         用 {{\"do\":\"observe_page\",\"fields\":[\"functions\"]}} 拉真实清单再改脚本。\n\
+                         注意：这里报错不会计入 unknown，但脚本里写错名字在真号上重试几次就会推进 blocked。"
+                    ));
+                }
                 let js = format!(
                     "Promise.resolve(window[{f}](...{list}))",
                     f = serde_json::to_string(func)?
@@ -1652,6 +1678,47 @@ mod tests {
             double.signature(),
             "单击与双击必须是不同签名，否则 G6 会把双击当成重复点击拦掉"
         );
+    }
+
+    /// `helper_call` 必须在调用之前先确认函数存在。
+    ///
+    /// 这条钉的是 2026-12-08 实测的坑：`window[fn]` 不存在时抛 `TypeError`，
+    /// 失败记成 `unknown`，**连几次把账号推进 `blocked`**（本轮 seq2 被推了三次）。
+    /// 页面上有 91 个 `__cor3*` 函数、脚本只用 11 个，写脚本凭记忆填名字必然出错。
+    ///
+    /// **探测表达式本身由 `cdp::helper_exists_js` 单测**（那边是真行为测试）。
+    /// 这里只钉三件靠源码结构就能确定的事：
+    /// 1. 它确实调用了那个纯函数，而不是自己手搓一份；
+    /// 2. 判断在调用之前；
+    /// 3. 报错要说清「名字不存在」并指向 observe_page functions。
+    #[test]
+    fn helper_call_checks_function_exists_before_calling() {
+        let src = include_str!("executor.rs");
+        let at = src
+            .find("Action::HelperCall { func, args } =>")
+            .expect("找不到 HelperCall 分支");
+        let end = src[at..]
+            .find("Action::Playbook")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let body = &src[at..end];
+
+        assert!(
+            body.contains("helper_exists_js(func)"),
+            "必须复用 cdp::helper_exists_js —— 那边有真行为测试；\
+             自己手搓一份等于绕开了那层保护"
+        );
+        assert!(
+            body.contains("页面上没有函数"),
+            "报错要说清「这个名字不存在」，而不是含糊的调用失败 —— 两者处理方式完全不同"
+        );
+        assert!(
+            body.contains("observe_page") && body.contains("functions"),
+            "报错必须告诉人怎么拿真实清单 —— 光说「没有这个函数」，下一个人还是得猜"
+        );
+        let check_pos = body.find("helper_exists_js(func)").unwrap();
+        let call_pos = body.find("Promise.resolve(window[").unwrap();
+        assert!(check_pos < call_pos, "先判后调。顺序反了等于没判");
     }
 
     #[test]

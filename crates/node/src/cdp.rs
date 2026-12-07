@@ -482,9 +482,49 @@ pub fn click_by_text_count_js(text: &str, count: u32) -> String {
     )
 }
 
+/// 生成「这个函数在页面上存不存在」的探测表达式。
+///
+/// 抽成纯函数是为了能单测：`helper_call` 本身要开 CDP 才能跑，
+/// 而「探测表达式写得对不对」是可以纯函数验证的。
+///
+/// 2026-12-08 的教训：`window[fn]` 不存在时抛 `TypeError`，
+/// 被记成 `unknown`，**连几次把账号推进 `blocked`**。
+/// 页面上一共 91 个 `__cor3*` 函数、脚本只用了 11 个，
+/// 写脚本时凭记忆填名字，填错的概率极高 —— 所以调用前必须先判存在。
+pub fn helper_exists_js(func: &str) -> String {
+    format!(
+        "typeof window[{}] === 'function'",
+        serde_json::to_string(func).unwrap_or_else(|_| "\"\"".into())
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 探测表达式必须是「只读判断」，且函数名要被正确转义。
+    ///
+    /// 这条能真正测到行为：给什么函数名，就生成什么样的表达式。
+    /// 不测源码字符串 —— 那样写死的期望值在源码里也出现，
+    /// 断言会自己证明自己（本项目反复踩的「扫描器扫到自己」）。
+    #[test]
+    fn helper_exists_js_probes_without_invoking() {
+        let js = helper_exists_js("__cor3AutoJobGetNetworkMap");
+        assert_eq!(
+            js,
+            "typeof window[\"__cor3AutoJobGetNetworkMap\"] === 'function'"
+        );
+        // 只读：不许出现调用括号
+        assert!(!js.contains("()"), "探测不能真的调用函数：{js}");
+        assert!(!js.contains("Promise"), "探测不该返回 Promise：{js}");
+
+        // 函数名带引号也要能安全拼进去，不能把 JS 拼坏
+        let tricky = helper_exists_js(r#"a"b"#);
+        assert!(
+            tricky.contains(r#"\"b"#),
+            "函数名里的引号必须转义，否则拼出来的 JS 语法就是坏的：{tricky}"
+        );
+    }
 
     /// 截图的超时必须比普通命令宽得多。
     ///
