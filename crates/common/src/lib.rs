@@ -99,12 +99,23 @@ impl Action {
     }
 
     /// 扩展工作流的封闭清单。
-    pub const EXT_TRIGGERS: [&'static str; 5] = [
+    pub const EXT_TRIGGERS: [&'static str; 6] = [
         "auto_jobs",
         "valuable_seller",
         "collect_all",
         "refresh_markets",
         "keep_alive",
+        // 只读：连扩展后台读开关状态与定时器数量，不改任何东西。
+        //
+        // **为什么需要它**（2026-12-07 补步 7 时发现）：
+        // 要证明「六个环境的定时器数量都大于零」，原本只有两条路：
+        //   a. 看节点日志里的「扩展开关已维持 alarms=N」——
+        //      但那条日志只在节点本机，B 机的看不到，而且只代表那一刻；
+        //   b. 用 `auto_jobs` —— 它会 `chrome.alarms.create`，
+        //      等于「为了查状态先改状态」，查到的数就不可信了。
+        //
+        // 观察类动作不能有副作用。所以单独开一个只读的。
+        "ext_state",
     ];
 
     /// `ui_press_key` 允许按的键（封闭清单）。

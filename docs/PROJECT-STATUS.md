@@ -48,7 +48,7 @@
 | 步 | 要求 | 状态 | 证据 / 缺口 |
 |---|---|---|---|
 | 6 | `status-snapshot` + `daily-ops` 两个脚本 | ✅ | 两次脚本都在。**`status-snapshot` 连跑三次、账本三条、三方对账一致，见 §2.4**。两处偏差已核实：seq6 在 B 机且 B 机缺 playbooks；`daily-ops` 内容其实是自动接单 |
-| 7 | 扩展开关维护 + 定时器注册 + 每 30 分钟维持 | ⚠️ | `link.rs:142` 有维持逻辑，日志见过「扩展开关已维持」；**六个环境定时器数量 >0 这条没验过** |
+| 7 | 扩展开关维护 + 定时器注册 + 每 30 分钟维持 | ⚠️ | 实现完整（写开关→回读校验→查 alarms→空了补注册→回读确认）。**A 机三个号实测 alarms=1、missing=[]、warnings=[]，见 §2.5**。B 机三号因 node-b 跑旧版读不到，04 要的「六个环境」目前 3/6 |
 | 8 | 总管 | ⚠️ | `planner.rs` 20KB，有 `sanitize_expect`、拒派未核实脚本；**模拟非法任务整批丢弃这条没测** |
 | 9 | 面板 | ✅ | `panel.rs` 40KB。**22 项数字与库一致，见 §2.2**；严重事件置顶与「恢复必须填理由」见 §2.3 |
 
@@ -403,6 +403,89 @@ A 机配的是 `C:/cor3-fleet/playbooks`（正确）；B 机配的是 `C:/cor3-n
 而 `before_credits` 是**任务开始时**的快照（`claim_for_node` 那一刻），
 不是「距上次读数」。这点在看账本时很重要：
 `delta=0` 表示这条任务本身没让余额变化，不代表号没在赚钱。
+
+---
+
+## 2.5 步 7 的完成标志：扩展状态与定时器
+
+**04 §8.3 步骤 7 的原文**：
+
+> 节点的扩展维护：写入扩展开关并回读确认；确认扩展的定时器已注册；每 30 分钟维持一次
+> **完成标志**：六个环境的定时器数量都大于零；浏览器重启后 30 分钟内自动恢复
+
+### 实现已有的部分
+
+`maintain_extension`（`executor.rs:163`）已经做全了：
+
+1. 写 8 个开关 → `chrome.storage.sync.set`
+2. **回读校验** → `missing` 非空就报错，不静默放过
+3. 检查 `chrome.alarms.getAll()`
+4. 空了就**补注册** `autoFinishAllJobs`（每 30 分钟）
+5. 回读确认数量
+6. 额外监视 `autoRefresh` 与 `autoIceWallEnabled` 两个危险开关（**只查不写**）
+
+`link.rs:142` 每 1800 秒跑一轮，日志带 `alarms=N enabled=true`。
+
+### 这轮补的：一个只读的 `ext_state`
+
+要证「六个环境的定时器数 > 0」，原本只有两条路，都不合格：
+
+| 路 | 问题 |
+|---|---|
+| 看节点日志 | 日志只在节点本机，B 机的看不到；而且只代表那一刻 |
+| 用 `auto_jobs` | 它会 `chrome.alarms.create` —— **为查状态先改状态** |
+
+所以新增 `ext_trigger: "ext_state"`：连扩展 service_worker，只读不写。
+返回 `{on, off, missing, alarms, names, warnings}`。
+
+**`observe_page` 里那个 `extension` 字段拿不到** —— 它在页面主世界执行，
+`chrome` 对象只在扩展的隔离世界里。已实测：`{"present":false}`。
+
+### A 机三个号的实测（2026-12-08 00:52）
+
+| 号 | alarms | names | on | off | missing | warnings |
+|---|---|---|---|---|---|---|
+| seq1 | **1** | `autoFinishAllJobs` | 7 个 | 1 个 | 空 | 空 |
+| seq3 | **1** | `autoFinishAllJobs` | 7 个 | 1 个 | 空 | 空 |
+| seq2 | **1** | `autoFinishAllJobs` | 7 个 | 1 个 | 空 | 空 |
+
+7 个开关全开：`autoChoose` / `autoChooseMerc` / `autoChooseUsolFirst` /
+`noWaitAutoChoose` / `autoFinishAllJobsEnabled` / `automationQueueStatus` /
+`COR3_FETCH_DAILY_OPS`。
+
+唯一关闭的是 `COR3_DAILY_HACK_DISABLE_TOGGLE` —— 那是**禁用开关**，
+值为 `false` 才表示每日 hack 是开着的，正确。
+
+`missing: []` 说明**回读校验通过**，8 个键全都写进去了。
+`warnings: []` 说明 `autoRefresh` 与 `autoIceWallEnabled` 都没被打开。
+
+### B 机三个号：读不到（诚实标注）
+
+`node-b` 跑的是 **0.1.0 旧版**，不认识 `ext_state`。
+所以 seq4/5/6 的扩展状态**这轮没验**。
+这不是代码问题，是 B 机交付问题（见第七节）。
+
+**04 的完成标志写「六个环境」** —— 目前只满足 3/6。
+步 7 因此**不能标完成**，只能标「A 机已验证，B 机待交付」。
+
+### 顺带修掉的两个真 bug
+
+**一、`ext_trigger` 的返回值从来没进 `result`。**
+`run_task` 原来只对 `ObservePage` 把输出并进 `result`，
+其它动作的 note 只进 `evidence` —— 而服务器侧 `api.rs:335` 又把
+`evidence.inline` 置空了（防止撑大状态库）。
+结果是：**任务报 done，服务器拿不到任何读数**。
+改成「只读探针」（`observe_page` + `ext_state`）都进 `result`，
+写操作（`auto_jobs` 等）仍只进 evidence —— 那些是「我做了什么」不是「现在是什么」。
+
+**二、`format!("ext_state {v}")` 里 `v` 是 `Value::String`，Display 带引号。**
+得到 `ext_state "{\"alarms\":1}"`，下游 `from_str` 失败。
+表现与上一条一样：done 但 result 空。
+改成先 `as_str()`。`auto_jobs` 同样的问题一并修了。
+
+`parse_step_output` 因此要求「解析结果必须是对象」——
+一个裸字符串虽然合法 JSON，却不是读数结果，放行会让下游以为读到了字段。
+测试 `parse_step_output_handles_both_forms_and_rejects_quoted_json` 钉住。
 
 ---
 

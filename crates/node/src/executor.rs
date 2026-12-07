@@ -309,9 +309,22 @@ impl Executor {
 
             match step_result {
                 Ok(note) => {
-                    // observe_* 的输出要进 result，否则任务只回一个 url，外部什么也看不到
-                    if matches!(action, Action::ObservePage { .. }) {
-                        if let Ok(v) = serde_json::from_str::<Value>(&note) {
+                    // observe_* 的输出要进 result，否则任务只回一个 url，外部什么也看不到。
+                    //
+                    // `ext_trigger ext_state` 也走这条路：它是**只读观察**，
+                    // 输出是「这个号有几个定时器、哪些开关开着」，
+                    // 不进 result 的话服务器拿不到，等于白读一次。
+                    //
+                    // 其它 `ext_trigger`（auto_jobs 等）是**写操作**，
+                    // 它们的 note 只进 evidence —— 那些是「我做了什么」，
+                    // 不是「现在是什么状态」，不该混进 result 被当成读数。
+                    let is_readonly_probe = matches!(action, Action::ObservePage { .. })
+                        || matches!(
+                            action,
+                            Action::ExtTrigger { kind } if kind == "ext_state"
+                        );
+                    if is_readonly_probe {
+                        if let Some(v) = parse_step_output(&note) {
                             if let Some(obj) = v.as_object() {
                                 for (k, val) in obj {
                                     observed.insert(k.clone(), val.clone());
@@ -570,6 +583,51 @@ impl Executor {
             Action::ExtTrigger { kind } => {
                 // 只走扩展已经写好的工作流，不在页面里即兴拼逻辑。
                 match kind.as_str() {
+                    // 只读：连扩展后台读状态，不写 storage、不建 alarm、不触发工作流。
+                    //
+                    // 输出必须是**可直接当证据用**的形态：六个号各一条，
+                    // 一眼能看出「这个号到底有没有定时器」。
+                    // 所以给数量、给名字、给开关清单，而不是一句 "ok"。
+                    "ext_state" => {
+                        let ws = self.bb.extension_target(env_id).await?;
+                        let mut sw = Cdp::connect(&ws).await?;
+                        let js = r#"(async () => {
+  const want = [
+    'autoChoose', 'autoChooseMerc', 'autoChooseUsolFirst',
+    'noWaitAutoChoose', 'autoFinishAllJobsEnabled',
+    'automationQueueStatus', 'COR3_DAILY_HACK_DISABLE_TOGGLE', 'COR3_FETCH_DAILY_OPS'
+  ];
+  const got = await chrome.storage.sync.get(want);
+  const on = want.filter(k => got[k] === true);
+  const off = want.filter(k => got[k] === false);
+  const missing = want.filter(k => !(k in got));
+
+  let alarms = -1;
+  let names = [];
+  if (chrome.alarms && chrome.alarms.getAll) {
+    const list = await chrome.alarms.getAll();
+    alarms = list.length;
+    names = list.map(a => a.name).slice(0, 10);
+  }
+
+  // autoRefresh 只查不写：它是唯一可能触发整页重载、进而丢登录态的开关。
+  const risky = await chrome.storage.sync.get(['autoRefresh', 'autoIceWallEnabled']);
+  const warnings = [];
+  if (risky.autoRefresh && Object.values(risky.autoRefresh).some(Boolean)) warnings.push('autoRefresh=true');
+  if (risky.autoIceWallEnabled) warnings.push('autoIceWallEnabled=true');
+
+  return JSON.stringify({ on, off, missing, alarms, names, warnings });
+})()"#;
+                        let v = sw.eval(js).await?;
+                        // `eval` 返回的是 `Value`。JS 侧 `return JSON.stringify(...)`，
+                        // 所以这里拿到的是 `Value::String`。
+                        // 直接 `format!("ext_state {v}")` 会把字符串**连引号一起**打进去
+                        // （得到 `ext_state "{...}"`），下游 `serde_json::from_str` 就失败，
+                        // 表现是「任务 done 但 result 里什么都没有」。
+                        // 必须先取 `as_str()`。
+                        let body = v.as_str().unwrap_or("{}");
+                        Ok(format!("ext_state {body}"))
+                    }
                     "auto_jobs" => {
                         // 连扩展的后台，创建一次 alarm，让扩展自己跑完整的接单→解任务流程。
                         // 同时强制关掉 ICE Wall 求解器：它卡住时会 reload 页面，会丢授权。
@@ -602,7 +660,10 @@ impl Executor {
   });
 })()"#;
                         let v = sw.eval(js).await?;
-                        Ok(format!("auto_jobs {v}"))
+                        // 同 `ext_state`：`eval` 给的是 `Value::String`，
+                        // 直接 Display 会带引号，下游解析会失败。先取 as_str。
+                        let body = v.as_str().unwrap_or("{}");
+                        Ok(format!("auto_jobs {body}"))
                     }
                     "valuable_seller" => {
                         let js = r#"(() => {
@@ -948,7 +1009,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 8] = [
+const OBSERVE_FIELDS: [&str; 9] = [
     "url",
     "progress",
     "helper",
@@ -957,6 +1018,7 @@ const OBSERVE_FIELDS: [&str; 8] = [
     "storageKeys",
     "ui_components",
     "addressbar",
+    "extension",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1037,8 +1099,88 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   });
 })()"#
         }
+        // 扩展状态：开关是否真的写进去了、定时器注册了几个。
+        //
+        // **为什么要一个字段而不是只看日志**：节点每 30 分钟跑一次
+        // `maintain_extension`，日志里会留「扩展开关已维持 alarms=N」。
+        // 但那条日志只在节点本机，B 机的看不到；而且它只证明「那一刻」的状态。
+        // 这个字段让服务器能随时问一句「你现在几个定时器」，
+        // 不必等下一轮、也不必登 B 机。
+        //
+        // 只读：不写 storage、不创建 alarm。查和改分开 ——
+        // 观察字段里出现 `chrome.alarms.create` 就等于侦察动作能改状态。
+        //
+        // 页面上没有 `chrome` 对象时（比如扩展没注入），返回
+        // `{present:false}` 而不是报错：那样调用方看得出「扩展没加载」，
+        // 比一个含糊的 error 有用。
+        "extension" => {
+            r#"(async () => {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
+    return JSON.stringify({ present: false });
+  }
+  const want = [
+    'autoChoose', 'autoChooseMerc', 'autoChooseUsolFirst',
+    'noWaitAutoChoose', 'autoFinishAllJobsEnabled',
+    'automationQueueStatus', 'COR3_DAILY_HACK_DISABLE_TOGGLE', 'COR3_FETCH_DAILY_OPS'
+  ];
+  const got = await chrome.storage.sync.get(want);
+  const on = want.filter(k => got[k] === true);
+  const off = want.filter(k => got[k] === false);
+  const missing = want.filter(k => !(k in got));
+
+  let alarms = -1;      // -1 = 这个扩展拿不到 alarms API
+  let alarmNames = [];
+  if (chrome.alarms && chrome.alarms.getAll) {
+    const list = await chrome.alarms.getAll();
+    alarms = list.length;
+    alarmNames = list.map(a => a.name).slice(0, 10);
+  }
+
+  // autoRefresh 只查不写：它一旦为 true，扩展会自己刷市场页面，
+  // 那是唯一可能触发整页重载、进而丢登录态的开关。
+  const risky = await chrome.storage.sync.get(['autoRefresh', 'autoIceWallEnabled']);
+  const warnings = [];
+  if (risky.autoRefresh && Object.values(risky.autoRefresh).some(Boolean)) warnings.push('autoRefresh=true');
+  if (risky.autoIceWallEnabled) warnings.push('autoIceWallEnabled=true');
+
+  return JSON.stringify({
+    present: true,
+    on, off, missing,
+    alarms, alarmNames,
+    warnings
+  });
+})()"#
+        }
         _ => return None,
     })
+}
+
+/// 把一步动作的输出解析成 JSON，供 `result` 使用。
+///
+/// 两种形态：
+/// - `observe_page` 的 note 就是纯 JSON；
+/// - `ext_trigger ext_state` 的 note 是 `"ext_state {json}"`（前缀是工作流名）。
+///
+/// 不管形态，**解析不出就返回 None**，不塞半个对象进 result ——
+/// 混进一个 `{"ext_state": "..."}` 会让下游以为读到了字段，
+/// 而真相是那一步什么都没读出来。
+fn parse_step_output(note: &str) -> Option<Value> {
+    let trimmed = note.trim();
+    // 第一形态：整串就是 JSON。但**必须是对象**才算数 ——
+    // 一个裸字符串（比如被 Display 污染后的 `"{\"alarms\":1}"`）
+    // 虽然是合法 JSON，却不是一个「读数的结果」。
+    // 放行它会让下游以为读到了字段，实际那一步什么都没读出来。
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // 第二形态：`ext_state {json}` —— 剥掉前缀再试，同样要求是对象。
+    let (_, rest) = trimmed.split_once(' ')?;
+    match serde_json::from_str::<Value>(rest.trim()) {
+        Ok(v) if v.is_object() => Some(v),
+        _ => None,
+    }
 }
 
 fn first_number(s: &str) -> Option<f64> {
@@ -1394,6 +1536,120 @@ mod tests {
 
     /// 余额读不到 = 这份读数不可信，要返回 None 让调用方去走终端那条退路，
     /// 而不是带着 `credits: 0` 继续往下跑（那会记出一笔「余额归零」的假账）。
+    /// `extension` 字段必须**只读**，且能区分「扩展没加载」与「定时器为零」。
+    ///
+    /// 这是步 7 的证据来源：节点每 30 分钟跑一次 `maintain_extension`，
+    /// 日志里有「扩展开关已维持 alarms=N」，但那条日志只在节点本机 ——
+    /// B 机的看不到，而且只代表「那一刻」。这个字段让服务器能随时问。
+    ///
+    /// 三条硬要求，缺一条这个字段就不能用来当证据：
+    /// 1. **只读**：不许 `chrome.alarms.create` / `chrome.storage.sync.set`。
+    ///    侦察动作能改状态的话，「查到的」和「它自己改的」就分不清了。
+    /// 2. **`present:false` 要能表达「扩展没注入」**，不能跟「扩展在但没闹钟」混成一个值。
+    /// 3. **`alarms:-1` 表达「拿不到 alarms API」**，与「真的 0 个」区分开。
+    #[test]
+    fn extension_field_is_readonly_and_distinguishes_missing_from_zero() {
+        let e = observe_expr("extension").expect("extension 应当被允许");
+
+        for bad in [
+            "chrome.alarms.create",
+            "chrome.storage.sync.set",
+            ".set(",
+            "create(",
+        ] {
+            assert!(
+                !e.contains(bad),
+                "extension 字段里出现了写操作 {bad}：观察字段必须只读，\
+                 否则「查到的状态」和「它自己改的状态」分不清"
+            );
+        }
+
+        assert!(
+            e.contains("present: false") || e.contains("present:false"),
+            "扩展没注入时要返回 present:false，不能和「有扩展但没闹钟」混为一谈"
+        );
+        assert!(
+            e.contains("alarms = -1"),
+            "拿不到 alarms API 时要给 -1，不能报 0 —— 0 表示「拿到了，确实是零个」"
+        );
+        assert!(
+            e.contains("chrome.alarms.getAll"),
+            "必须真的读 getAll，不能只数字段名"
+        );
+    }
+
+    /// `ext_state` 必须真的只读，且输出能直接当证据。
+    ///
+    /// 补步 7 时发现的困境：要证「六个环境定时器数 > 0」，原本只有两条路 ——
+    /// 看节点日志（只在节点本机、只代表那一刻），
+    /// 或用 `auto_jobs`（它会 `chrome.alarms.create`，等于「为查状态先改状态」）。
+    /// 观察类动作不能有副作用，所以单独开了这个只读的。
+    #[test]
+    fn ext_state_is_readonly_and_returns_counts() {
+        let src = include_str!("executor.rs");
+        let at = src.find("\"ext_state\" =>").expect("找不到 ext_state 分支");
+        // 截到下一个分支开头
+        let tail = &src[at..(at + 1800).min(src.len())];
+
+        assert!(
+            !tail.contains("chrome.alarms.create"),
+            "ext_state 不许建 alarm：观察动作有副作用，查到的数就不可信"
+        );
+        assert!(
+            !tail.contains("chrome.storage.sync.set"),
+            "ext_state 不许写 storage：理由同上"
+        );
+        assert!(
+            tail.contains("chrome.alarms.getAll"),
+            "必须真读 getAll 才能给数量"
+        );
+        assert!(
+            tail.contains("alarms = -1"),
+            "拿不到 alarms API 要给 -1，不能报 0 —— 0 表示「拿到了确实是零个」"
+        );
+        assert!(
+            tail.contains("missing"),
+            "要报出「哪些键不存在」，否则分不清「开关是 false」和「根本没写过」"
+        );
+    }
+
+    /// `parse_step_output` 必须能吃下两种 note 形态，且**不许把带引号的串当成功**。
+    ///
+    /// 这里钉的是 2026-12-07 踩到的坑：
+    /// `ext_state {v}` 里 `v` 是 `Value::String`，Display 会连引号一起打进去，
+    /// 得到 `ext_state "{\"alarms\":1}"` —— 看着像 JSON，`from_str` 却失败。
+    /// 表现极具误导：**任务报 done，result 里却什么都没有**。
+    #[test]
+    fn parse_step_output_handles_both_forms_and_rejects_quoted_json() {
+        // observe_page 的形态：纯 JSON
+        let a = parse_step_output(r#"{"url":"https://os.cor3.gg/"}"#);
+        assert_eq!(
+            a.and_then(|v| v.get("url").and_then(|x| x.as_str()).map(str::to_string)),
+            Some("https://os.cor3.gg/".into()),
+            "纯 JSON 应当能解析"
+        );
+
+        // ext_state 的形态：`ext_state {json}`
+        let b = parse_step_output(r#"ext_state {"alarms":1,"on":["autoChoose"]}"#);
+        assert_eq!(
+            b.and_then(|v| v.get("alarms").and_then(|x| x.as_i64())),
+            Some(1),
+            "带前缀的 JSON 应当能解析"
+        );
+
+        // 被 Display 污染过的形态：引号包住了整个 JSON —— 必须返回 None
+        let bad = parse_step_output(r#"ext_state "{\"alarms\":1}""#);
+        assert!(
+            bad.is_none(),
+            "带引号包裹的串不该被当成解析成功 —— \
+             那会让下游以为读到了字段，实际是那一步什么都没读出来"
+        );
+
+        // 完全不是 JSON
+        assert!(parse_step_output("ok").is_none());
+        assert!(parse_step_output("").is_none());
+    }
+
     #[test]
     fn status_from_panel_needs_credits() {
         assert!(status_from_panel(r#"{"renown":3.5,"progress":"7"}"#).is_none());
