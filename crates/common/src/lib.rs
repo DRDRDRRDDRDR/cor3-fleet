@@ -513,6 +513,15 @@ impl Default for GuardPolicy {
                 "MESSENGER".into(),
                 "LOADOUT".into(),
                 "MARKET".into(),
+                // BROWSER 是桌面任务栏上的浏览器（`TabBarItem-BROWSER`），
+                // 2026-12-07 在 seq2 真号上只读确认过存在、可见、点得开。
+                //
+                // 它没进白名单是个实打实的漏洞：`docs/UI-GUIDE.md` 把
+                // 「游戏内 CORIE Browser 访问 corietech.corie」写成主线升级的入口，
+                // 而白名单里没有它 —— 于是任何照 UI-GUIDE 写的升级脚本都会在
+                // 第 0 步被「应用不在允许列表：BROWSER」拒掉，连试都试不了。
+                // 白名单漏一个应用，表现不是「不许点」，是「这类脚本根本写不出来」。
+                "BROWSER".into(),
             ],
         }
     }
@@ -878,14 +887,30 @@ fn validate_steps(value: Value, policy: &GuardPolicy) -> Result<Vec<Action>, Str
     Ok(steps)
 }
 
-/// `pending` 里每个名字都得「像函数名」且「真有步骤在调它」。
+/// `pending` 里每一项都得「说得清是哪一类未核实」，且「真有对应步骤」。
 ///
-/// 后半条看着挑剔，其实是防备注过期：验完函数名、脚本改好了，却忘了把名字从
-/// `pending` 里删掉——那份脚本会永远停在「待核实」，总管永远不派它，而没人知道为什么。
+/// 两种前缀：
+/// - `__cor3` 开头 —— 扩展函数名没在真实环境核对过。要求**真有 `helper_call` 在调它**，
+///   否则备注会过期：验完函数、脚本改好了，却忘了删名字，那份脚本永远停在「待核实」，
+///   总管永远不派它，而没人知道为什么。
+/// - `ui:` 开头 —— **界面流程没验证过**（点某处会不会真的跳、某个页面的选择器是什么、
+///   装完要不要二次确认）。这类脚本用的是通用动作（`ui_click`/`ui_type`/`ui_press_key`），
+///   没有任何 `helper_call` 可以「对应」，所以不能套用上面那条「必须被调用」的规则。
+///
+/// 为什么非加 `ui:` 不可：2026-12-07 之前这个机制只认 `__cor3*`，于是主线推进脚本
+/// （seq2 升 3.01→3.02 那套）**根本写不进脚本库** —— 它的问题不是函数名没核实，
+/// 是「回车之后会发生什么没人见过」。硬塞个假函数名进去会被这里拒掉，
+/// 结果就是这份脚本只能躺在 `docs/UI-GUIDE.md` 里当笔记，永远进不了可派清单。
+/// 一个只能表达「函数名没核实」的机制，会让整类缺口被藏起来。
 fn check_pending(pending: &[String], steps: &[Action]) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
+
+    /// `ui:` 后面至少要有点内容，光写 `ui:` 等于没写。
+    const UI_PREFIX: &str = "ui:";
+    const UI_MIN_REST: usize = 3;
+
     let called: Vec<&str> = steps
         .iter()
         .filter_map(|s| match s {
@@ -893,10 +918,23 @@ fn check_pending(pending: &[String], steps: &[Action]) -> Result<(), String> {
             _ => None,
         })
         .collect();
+
     for name in pending {
+        if let Some(rest) = name.strip_prefix(UI_PREFIX) {
+            if rest.trim().chars().count() < UI_MIN_REST {
+                return Err(format!(
+                    "pending 里有一条界面待核实项写得太短：{name}（`ui:` 后面要写清楚是哪个流程，\
+                     否则过几天没人知道要验什么）"
+                ));
+            }
+            // `ui:` 项不要求「有步骤对应」——它描述的是一次尚未执行过的流程，
+            // 正是这条脚本能不能派出去的全部理由。
+            continue;
+        }
         if !name.starts_with("__cor3") {
             return Err(format!(
-                "pending 里写了不像函数名的东西：{name}（helper_call 的函数名必须 __cor3 开头）"
+                "pending 里的 {name} 不像函数名，也不是界面待核实项：\
+                 两种写法——`__cor3Xxx`（扩展函数没核实）或 `ui:某流程`（界面流程没验证）"
             ));
         }
         if !called.contains(&name.as_str()) {
@@ -1365,6 +1403,65 @@ mod tests {
         assert!(parse_playbook(missing, &policy())
             .unwrap_err()
             .contains("缺少 steps"));
+    }
+
+    /// `ui:` 前缀让「界面流程没验证」能进脚本库。
+    ///
+    /// 这是补一个真实缺口：2026-12-07 之前 `pending` 只认 `__cor3*`，而 seq2 升级那套
+    /// 主线脚本的问题根本不是函数名没核实，是「回车之后会发生什么没人见过」。
+    /// 它硬塞不进脚本库，只能躺在 `docs/UI-GUIDE.md` 里当笔记 ——
+    /// **整类缺口因此被藏起来**，而藏起来的东西不会被修。
+    #[test]
+    fn ui_pending_marks_an_unverified_flow() {
+        // 一份主线脚本：点浏览器 → 输地址 → 回车。全是通用动作，没有任何 helper_call。
+        let raw = r#"{
+            "note":"seq2 升 3.01→3.02",
+            "pending":["ui:回车之后是否真的导航","ui:固件列表的选择器"],
+            "steps":[
+                {"do":"app_open","app":"BROWSER"},
+                {"do":"ui_type","selector":"[data-component-name=\"AddressBarInput\"]","text":"corietech.corie"},
+                {"do":"ui_press_key","key":"Enter"}
+            ]
+        }"#;
+        let book = parse_playbook(raw, &policy()).expect("ui: 项应当被接受");
+        assert!(!book.is_verified(), "有未验证的界面流程，就不该算已核实");
+        assert_eq!(book.pending.len(), 2);
+        assert_eq!(book.steps.len(), 3);
+    }
+
+    /// `ui:` 后面必须写清楚要验什么，否则过几天没人知道这条待办指什么。
+    #[test]
+    fn ui_pending_needs_a_readable_description() {
+        let vague = r#"{"pending":["ui:"],"steps":[{"do":"observe_status"}]}"#;
+        let err = parse_playbook(vague, &policy()).unwrap_err();
+        assert!(err.contains("太短"), "实际：{err}");
+
+        let vague2 = r#"{"pending":["ui:ab"],"steps":[{"do":"observe_status"}]}"#;
+        assert!(parse_playbook(vague2, &policy())
+            .unwrap_err()
+            .contains("太短"));
+    }
+
+    /// `ui:` 项**不需要**有步骤调用它；但 `__cor3` 项仍然需要。
+    /// 混在同一份脚本里时两种规则各管各的，不能互相放宽。
+    #[test]
+    fn ui_and_function_pending_use_different_rules() {
+        // ui: 项没有对应步骤 —— 合法
+        let ui_only =
+            r#"{"pending":["ui:点完之后会弹确认框吗"],"steps":[{"do":"observe_status"}]}"#;
+        assert!(parse_playbook(ui_only, &policy()).is_ok());
+
+        // __cor3 项没有对应步骤 —— 仍然不合法
+        let fn_only = r#"{"pending":["__cor3Gone"],"steps":[{"do":"observe_status"}]}"#;
+        assert!(parse_playbook(fn_only, &policy())
+            .unwrap_err()
+            .contains("没有任何一步在调用它"));
+
+        // 两者混写：ui 项不救 __cor3 项
+        let mixed = r#"{"pending":["ui:某流程","__cor3Gone"],"steps":[{"do":"observe_status"}]}"#;
+        assert!(parse_playbook(mixed, &policy())
+            .unwrap_err()
+            .contains("__cor3Gone"));
     }
 
     // ---- 参数快照 ----

@@ -259,21 +259,30 @@ mod tests {
     ///
     /// 这条守的是「没验过的函数名不许静默变成已验证」：谁把 `pending` 删了，
     /// 服务器下一轮就会把它派给六个真号，而函数名对不对没人知道。
+    ///
+    /// **2026-12-07 放宽了断言方向**：原来要求 `pending` 清单**恰好等于**这三份，
+    /// 于是加一份新的待核实脚本（`mainline-open-browser`）会让这条红——
+    /// 而它守的从来不是「不许新增」，是「已有的不许悄悄变成已验证」。
+    /// 现在改成「这三份必须都在、且都被标为待核实」，新增脚本不受影响；
+    /// 但谁删了其中任何一份的 `pending`，仍然会红。
     #[test]
     fn repo_steps_playbooks_stay_pending() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
         let s = scan(&dir, &GuardPolicy::default());
+
+        let required = [
+            "expedition-collect-steps",
+            "market-refresh-steps",
+            "valuable-sell-steps",
+        ];
         let names: Vec<&str> = s.pending.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "expedition-collect-steps",
-                "market-refresh-steps",
-                "valuable-sell-steps"
-            ],
-            "待核实的脚本清单变了：{:?}",
-            s.pending
-        );
+        for want in required {
+            assert!(
+                names.contains(&want),
+                "{want} 不在待核实清单里了——是不小心把 pending 删了？当前：{names:?}"
+            );
+        }
+
         for p in &s.pending {
             assert!(!p.functions.is_empty());
             assert!(

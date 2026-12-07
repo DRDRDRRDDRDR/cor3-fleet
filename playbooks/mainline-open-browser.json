@@ -1,0 +1,37 @@
+{
+  "note": "主线第一步：打开游戏内浏览器并输入升级地址。2026-12-07 在 seq2 真号上只读核对到 TabBarItem-BROWSER 存在且可见（76 个组件里的一个），docs/UI-GUIDE.md 也记录了 TabBarItem-BROWSER 可点开、AddressBarInput 可聚焦、用 CDP 真实键盘能输入 corietech.corie。**但回车之后会发生什么没人见过**——那是写操作，会真的导航。所以这份脚本只到「输入完成」为止，不含 ui_press_key，也不含任何点击安装固件的步骤。输入完就停下并截图，让人看一眼地址栏对不对。要接着走后面几步，先把 pending 里这两条验掉、把回车那一步加进来。",
+  "pending": [
+    "ui:回车之后是否真的导航到 corietech.corie",
+    "ui:corietech.corie 页面的固件列表选择器是什么"
+  ],
+  "steps": [
+    {
+      "do": "observe_status"
+    },
+    {
+      "do": "ui_click",
+      "selector": "[data-component-name=\"TabBarItem-BROWSER\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 2500
+    },
+    {
+      "do": "observe_page",
+      "fields": ["ui_components"]
+    },
+    {
+      "do": "ui_type",
+      "selector": "[data-component-name=\"AddressBarInput\"]",
+      "text": "corietech.corie"
+    },
+    {
+      "do": "wait",
+      "ms": 1000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "address-typed"
+    }
+  ]
+}

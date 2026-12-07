@@ -301,6 +301,12 @@ mod tests {
     }
 
     /// 仓库里的细化版脚本必须仍然是「待核实」，否则它们会被总管派到真号上。
+    ///
+    /// **2026-12-07 放宽了断言方向**：原来要求待核实清单**恰好等于**这三份，
+    /// 于是新增一份待核实脚本（`mainline-open-browser`，主线开浏览器）
+    /// 会让这条红。它守的是「已有的不许悄悄变成已验证」，不是「不许新增」。
+    /// 现在改成「这三份必须在场」，新增脚本不受影响；
+    /// 但谁删了其中任何一份的 `pending`，仍然会红。
     #[test]
     fn repo_pending_playbooks_are_exactly_the_three_step_versions() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
@@ -308,14 +314,25 @@ mod tests {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        assert_eq!(
-            pending,
-            vec![
-                "expedition-collect-steps".to_string(),
-                "market-refresh-steps".to_string(),
-                "valuable-sell-steps".to_string()
-            ],
-            "待核实清单变了：{pending:?}"
-        );
+
+        for want in [
+            "expedition-collect-steps",
+            "market-refresh-steps",
+            "valuable-sell-steps",
+        ] {
+            assert!(
+                pending.contains(&want.to_string()),
+                "{want} 不在待核实清单里了——是不小心把 pending 删了？当前：{pending:?}"
+            );
+        }
+
+        // 已核实清单里绝不能出现它们——那意味着它们会被总管派到真号上。
+        let verified = playbook_names_in(&dir);
+        for p in &pending {
+            assert!(
+                !verified.contains(p),
+                "{p} 既在待核实又在可派清单里，核实状态不一致"
+            );
+        }
     }
 }

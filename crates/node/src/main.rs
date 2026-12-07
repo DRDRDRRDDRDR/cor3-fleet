@@ -345,6 +345,26 @@ async fn verify_register_code(server: &str, code: &str) -> Result<(), String> {
 
 /// 检查扩展目录能不能被 Chrome `--load-extension` 加载。
 ///
+/// 把一份脚本的 `pending` 拆成「界面流程待验证」与「函数名待核实」两类。
+///
+/// 返回 `(界面项, 函数名)`，界面项已剥掉 `ui:` 前缀（它给人读，不该带机器前缀）。
+///
+/// 抽成独立函数是为了能单测：这段逻辑第一版写错——`partition` 返回
+/// `(匹配的, 不匹配的)`，我按 `(fns, uis)` 收，两类整个写反，
+/// 输出变成「3 处界面流程待现场验证：__cor3RequestExpeditions…」。
+/// 名字与类别错位比不分类更糟：读的人会去找一个根本不存在的函数。
+fn split_pending(items: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut uis = vec![];
+    let mut fns = vec![];
+    for it in items {
+        match it.strip_prefix("ui:") {
+            Some(rest) => uis.push(rest.to_string()),
+            None => fns.push(it.clone()),
+        }
+    }
+    (uis, fns)
+}
+
 /// 返回 `(是否通过, 给自检看的说明)`。
 ///
 /// 判据是目录里有没有 `manifest.json`——那是 Chrome 加载解包扩展的必要条件。
@@ -547,18 +567,35 @@ async fn self_check(
     }
     // 「能跑」和「验过」是两件事。函数名对不上时 helper_call 会在页面里报错、
     // 任务按 unknown 结束，一串 unknown 又会让那条工作流被停发——所以自检就把
-    // 「哪些名字还没在真实环境核对过」摆出来，别等六个号跑挂了再回头猜。
+    // 「哪些东西还没在真实环境核对过」摆出来，别等六个号跑挂了再回头猜。
+    //
+    // 两类待核实项分开说：`__cor3*` 是函数名没核，`ui:` 是界面流程没验过。
+    // 混成一句「函数名待现场核实」会让人以为 `ui:` 那些也是函数名，
+    // 然后去找一个根本不存在的函数。
     for b in &books.pending {
-        println!(
-            "[warn] 脚本 {:<24} {} 个函数名待现场核实：{}",
-            b.name,
-            b.functions.len(),
-            b.functions.join("、")
-        );
+        let (uis, fns) = split_pending(&b.functions);
+        if !fns.is_empty() {
+            println!(
+                "[warn] 脚本 {:<24} {} 个函数名待现场核实：{}",
+                b.name,
+                fns.len(),
+                fns.join("、")
+            );
+        }
+        if !uis.is_empty() {
+            println!(
+                "[warn] 脚本 {:<24} {} 处界面流程待现场验证：",
+                b.name,
+                uis.len()
+            );
+            for u in &uis {
+                println!("       · {u}");
+            }
+        }
         if let Some(note) = &b.note {
             println!("       备注：{note}");
         }
-        println!("       核实后从脚本的 pending 里删掉这些名字，总管才会派它");
+        println!("       核实后从脚本的 pending 里删掉对应项，总管才会派它");
     }
 
     let health = tcp_reachable(&fc.server);
@@ -617,6 +654,49 @@ async fn self_check(
 #[cfg(test)]
 mod example_config {
     use super::*;
+
+    /// `pending` 分成两类，分类不能混。
+    ///
+    /// 这条钉的是一个真犯过的错：`partition` 返回 `(匹配的, 不匹配的)`，
+    /// 而第一版把元组当成 `(fns, uis)` 收，于是 `ui:` 项被当成函数名打印，
+    /// 输出变成「3 处界面流程待现场验证：**__cor3RequestExpeditions**…」。
+    /// **名字与类别对不上比不分类更糟**——读的人会去找一个根本不存在的函数。
+    #[test]
+    fn pending_splits_into_ui_flows_and_function_names() {
+        let raw: Vec<String> = vec![
+            "__cor3RefreshAllMarketsSequential".into(),
+            "ui:回车之后是否真的导航".into(),
+            "__cor3AutoJobTake".into(),
+            "ui:固件列表的选择器是什么".into(),
+        ];
+        let (uis, fns) = split_pending(&raw);
+
+        assert_eq!(
+            fns,
+            vec!["__cor3RefreshAllMarketsSequential", "__cor3AutoJobTake"],
+            "函数名里不能混进 ui: 项"
+        );
+        assert_eq!(
+            uis,
+            vec!["回车之后是否真的导航", "固件列表的选择器是什么"],
+            "界面项要剥掉 ui: 前缀，直接给人读"
+        );
+
+        // 只有一类时，另一类必须是空的（不能把顺序搞混导致全进同一侧）
+        let only_fn = vec!["__cor3X".to_string()];
+        let (u, f) = split_pending(&only_fn);
+        assert!(u.is_empty(), "没有 ui: 项时界面侧应为空");
+        assert_eq!(f, vec!["__cor3X"]);
+
+        let only_ui = vec!["ui:某流程".to_string()];
+        let (u, f) = split_pending(&only_ui);
+        assert!(f.is_empty(), "没有函数名时函数侧应为空");
+        assert_eq!(u, vec!["某流程"]);
+
+        // 空输入不该 panic
+        let (u, f) = split_pending(&[]);
+        assert!(u.is_empty() && f.is_empty());
+    }
 
     fn example() -> &'static str {
         include_str!("../../../configs/node.example.json")
