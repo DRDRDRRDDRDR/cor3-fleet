@@ -493,9 +493,63 @@ impl Executor {
                 Ok(format!("open {app}"))
             }
             Action::AppClose { app } => {
-                cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
-                    .await
-                    .ok();
+                // 原来这里只派发一个 Escape 就返回 Ok，**而且完全忽略 `app` 参数**。
+                //
+                // 2026-12-08 实测的后果：`{"do":"app_close","app":"BROWSER"}` 报 done，
+                // 但 `Application-BROWSER` 依然在 DOM 里（组件数 88 前后不变）——
+                // **窗口根本没关**。于是后续「点 NETWORK_MAP」落在被遮住的区域，
+                // 画面完全不动，而任务依旧报 done。
+                //
+                // 这条坑很深：任务成功、日志干净、截图却什么都没变。
+                // 唯一能发现的地方是对比操作前后的组件数。
+                //
+                // 现在的做法：先派发 Escape（有些应用支持），再**按应用名找它的窗口**，
+                // 点里面的 `close-app-btn`，最后**回读确认真的没了**才报成功。
+                let _ = cdp
+                    .eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+
+                let js = format!(
+                    r#"(() => {{
+  const appName = {app};
+  // 应用窗口的统一标记是 `Application-<APP>`
+  const win = document.querySelector(`[data-component-name="Application-${{appName}}"]`);
+  if (!win) return {{ok: true, already: true}};
+  // 关闭按钮在窗口内部
+  const btn = win.querySelector('[data-component-name="close-app-btn"]')
+           || win.querySelector('.close-app-btn')
+           || document.querySelector('[data-component-name="close-app-btn"]');
+  if (!btn) return {{ok: false, reason: 'no-close-btn'}};
+  const r = btn.getBoundingClientRect();
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const mk = (t) => t.startsWith('pointer')
+    ? new PointerEvent(t, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
+    : new MouseEvent(t, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
+  for (const t of ['pointerdown','mousedown','pointerup','mouseup']) btn.dispatchEvent(mk(t));
+  btn.click();
+  return {{ok: true, clicked: true}};
+}})()"#,
+                    app = serde_json::to_string(app)?
+                );
+                let r = cdp.eval(&js).await?;
+                if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Err(anyhow!(
+                        "关不掉 {app}：{}",
+                        r.get("reason").and_then(Value::as_str).unwrap_or("未知")
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                // **回读确认**：窗口真的没了才算成功。
+                // 不回读的话，点了没反应也会报 done —— 那正是原来的毛病。
+                let probe = format!(
+                    r#"(() => !!document.querySelector('[data-component-name="Application-{}"]'))()"#,
+                    app.replace('"', "")
+                );
+                if cdp.eval(&probe).await?.as_bool() == Some(true) {
+                    return Err(anyhow!("{app} 的关闭按钮点了，但窗口还在"));
+                }
                 Ok(format!("close {app}"))
             }
             Action::TerminalCmd { cmd } => {
@@ -1009,7 +1063,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 10] = [
+const OBSERVE_FIELDS: [&str; 11] = [
     "url",
     "progress",
     "helper",
@@ -1020,6 +1074,15 @@ const OBSERVE_FIELDS: [&str; 10] = [
     "addressbar",
     "extension",
     "versions",
+    // `taskbar` 是 2026-12-08 加的：`ui_components` 按名字去重，
+    // **抓不到「同一个东西出现几次、各自锁没锁」**。
+    //
+    // 当时要在 seq2 上确认「点了 NETWORK_MAP 为什么没反应」：
+    // 截图里任务栏明显有几个图标带小锁，而 `ui_components` 只吐出一个
+    // `TabBarItem-NETWORK_MAP visible=true` —— 看着完全正常，点下去毫无反应。
+    //
+    // 这个字段把每个任务栏项的名字、能不能点、锁图标在不在，逐项列出来。
+    "taskbar",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1204,6 +1267,52 @@ fn observe_expr(field: &str) -> Option<&'static str> {
     alarms, alarmNames,
     warnings
   });
+})()"#
+        }
+        // 任务栏逐项状态：名字、能不能点、有没有锁图标。
+        //
+        // 为什么需要它：`ui_components` 按名字去重，只能告诉你
+        // 「`TabBarItem-NETWORK_MAP` 存在且 visible=true」——
+        // 而 seq2 上的真实情况是**它存在、看得见、点下去毫无反应**。
+        // 差异全在被去重掉的那部分：锁图标是独立的 DOM 节点，
+        // 它出现在哪个任务栏项身上，`ui_components` 一个字都不说。
+        //
+        // 判定「锁住」用的是**结构**（图标旁边有没有锁的节点），
+        // 不是坐标、不是颜色 —— 后者会随分辨率与主题变。
+        "taskbar" => {
+            r#"(() => {
+  const out = [];
+  const items = [...document.querySelectorAll('[data-component-name^="TabBarItem-"]')];
+  for (const it of items) {
+    const name = it.getAttribute('data-component-name') || '';
+    if (!/^TabBarItem-/.test(name)) continue;
+    const r = it.getBoundingClientRect();
+    const visible = r.width > 1 && r.height > 1;
+    // 锁图标可能在这个元素内部，也可能是它的兄弟/父级里的独立节点。
+    // 三种都查，因为不同应用的 DOM 结构不一样（实测 Loadout/Stash 是内部，
+    // 任务栏主项是外部浮层）。
+    const hasLockInside = !!it.querySelector('[class*="lock" i],[data-component-name*="Lock"]');
+    const parent = it.parentElement;
+    const hasLockSibling = !!(parent && parent.querySelector('[class*="lock" i],[data-component-name*="Lock"]'));
+    // 元素自身是否被标成禁用/不可点
+    const ariaDisabled = it.getAttribute('aria-disabled') === 'true';
+    const disabledClass = /disabled|locked|inactive/i.test(it.className || '');
+    // 有没有绑点击监听（React 会挂 __reactProps 之类），只读判断，不触发
+    let hasHandler = false;
+    try {
+      const keys = Object.keys(it).filter(k => k.startsWith('__react'));
+      hasHandler = keys.length > 0;
+    } catch (e) { hasHandler = false; }
+    out.push({
+      name, visible,
+      lockInside: hasLockInside,
+      lockNearby: hasLockSibling,
+      ariaDisabled, disabledClass, hasHandler,
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height)
+    });
+  }
+  return JSON.stringify({ count: out.length, items: out });
 })()"#
         }
         _ => return None,
@@ -1456,6 +1565,60 @@ mod tests {
     }
 
     /// 观察字段是封闭集合，只读且不碰页面状态。
+    /// `taskbar` 必须只读，且必须吐出「锁在不在」。
+    ///
+    /// 这个字段是 2026-12-08 逼出来的：`ui_components` 按名字去重，
+    /// seq2 上 `TabBarItem-NETWORK_MAP visible=true` 看着一切正常，
+    /// 点下去毫无反应 —— 而截图里那个图标明明带锁。
+    ///
+    /// **去重把「锁」这个关键信息洗掉了**：锁是独立 DOM 节点，
+    /// 不是任务栏项自己的属性，`ui_components` 只记名字，一个都不说。
+    ///
+    /// 测试钉三条：
+    /// 1. 只读：不 click、不改 value、不导航；
+    /// 2. 必须查锁（`Lock`），否则这字段和 `ui_components` 没区别；
+    /// 3. 必须同时看内部与邻近两种位置，因为结构随应用变。
+    #[test]
+    fn taskbar_reports_lock_state_and_is_read_only() {
+        let e = observe_expr("taskbar").expect("taskbar 应当被允许");
+        let low = e.to_lowercase();
+
+        assert!(
+            low.contains("lock"),
+            "必须查锁。不查锁的话，这字段和 ui_components 没区别 —— \
+             而 ui_components 正是把「带锁」这个信息洗掉的那个"
+        );
+        assert!(
+            e.contains("lockInside") && e.contains("lockNearby"),
+            "锁可能在这个元素内部，也可能是它的兄弟/父级里的独立节点，\
+             三种都要查（实测 Loadout/Stash 是内部，任务栏主项是外部浮层）"
+        );
+        // **输出必须直接来自查询结果，不许写死。**
+        //
+        // 这条是补的：我最初只断言表达式里出现 `Lock` 字样，
+        // 然后把 `lockInside: hasLockInside` 改成 `lockInside: false` 做反证 ——
+        // **测试照样绿**。因为查询代码还在，只是结果被扔了。
+        // 断言要落在「输出 → 查询变量」这条赋值上。
+        assert!(
+            e.contains("lockInside: hasLockInside") && e.contains("lockNearby: hasLockSibling"),
+            "输出必须直接来自查询变量。写成 `lockInside: false` 这种硬编码，\
+             查询跑了也白跑，而断言「表达式里有 Lock」是查不出来的"
+        );
+        assert!(e.contains("TabBarItem-"), "必须只扫任务栏项");
+
+        // 只读：这几个词一个都不许出现
+        for bad in [
+            ".click(",
+            "dispatchevent",
+            "location.reload",
+            "location.href =",
+            "window.open",
+            ".value =",
+        ] {
+            assert!(!low.contains(bad), "taskbar 表达式里出现了写操作：{bad}");
+        }
+    }
+
     #[test]
     fn observe_fields_are_closed_set() {
         for f in OBSERVE_FIELDS {
@@ -1750,6 +1913,57 @@ mod tests {
         assert!(
             e.contains("localStorage.key"),
             "要扫 localStorage —— 版本可能记在那里而不是 window 上"
+        );
+    }
+
+    /// `app_close` 必须真的关掉窗口，且必须**回读确认**。
+    ///
+    /// 这条钉的是 2026-12-08 发现的真 bug：
+    /// 原来 `app_close` 只往 document 派发一个 `Escape` 就返回 Ok，
+    /// **而且完全忽略 `app` 参数**。
+    ///
+    /// 实测后果：`{"do":"app_close","app":"BROWSER"}` 报 done，
+    /// 但 `Application-BROWSER` 依然在 DOM 里（组件数 88 前后不变）—— 窗口根本没关。
+    /// 于是后续「点 NETWORK_MAP」落在被遮住的区域，画面完全不动，任务依旧报 done。
+    ///
+    /// **这条坑很深**：任务成功、日志干净、截图却什么都没变。
+    /// 唯一能发现的地方是对比操作前后的组件数。
+    ///
+    /// 断言三件事：
+    /// 1. 必须用到 `app` 参数（拼 `Application-<APP>` 选择器）；
+    /// 2. 必须点 `close-app-btn`；
+    /// 3. 必须**回读确认**窗口真的没了，不能点完就报成功。
+    #[test]
+    fn app_close_really_closes_and_verifies() {
+        let src = include_str!("executor.rs");
+        let at = src
+            .find("Action::AppClose { app } =>")
+            .expect("找不到 AppClose 分支");
+        // 截到下一个动作分支（`TerminalCmd`），不按固定字符数 ——
+        // 固定长度会随注释增删而失效，截不到就变成假红。
+        let end = src[at..]
+            .find("Action::TerminalCmd { cmd } =>")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let tail = &src[at..end];
+        assert!(tail.len() > 500, "AppClose 分支太短，截取可能失效");
+
+        assert!(
+            tail.contains("Application-${{appName}}") || tail.contains("Application-{}"),
+            "必须用 app 参数拼 `Application-<APP>` 选择器 —— \
+             原来那版完全忽略 app，传什么都只按 Escape"
+        );
+        assert!(tail.contains("close-app-btn"), "必须点真正的关闭按钮");
+        // 回读确认的判据：`probe` 里必须真的去查 `Application-<APP>` 还在不在，
+        // 并且**查到还在就要报错**。
+        //
+        // 不能靠 `tail.contains("窗口还在")` —— 那句字符串在这里的断言消息里也出现，
+        // 删掉实现后测试照样绿（这个项目第 6 次踩「扫描器扫到自己」）。
+        assert!(
+            tail.contains("Application-{}") && tail.contains("as_bool() == Some(true)"),
+            "必须回读确认窗口真的没了：`probe` 查 `Application-<APP>` 是否还在，\
+             查到还在就报错。不回读的话，点了没反应也会报 done —— \
+             那正是原来的毛病：任务成功、日志干净、截图却什么都没变"
         );
     }
 

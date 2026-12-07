@@ -210,7 +210,82 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
 但**「回车之后发生什么」没有在真号上验证过**——那是写操作。
 
-## seq2 为什么没进服务器列表：界面正常，但数据层缺一块（2026-12-08 实测）
+## seq2 为什么没进服务器列表：NETWORK_MAP 被锁住（2026-12-08 定论）
+
+**根因确定：`TabBarItem-NETWORK_MAP` 在 seq2 上是锁住的，点不动。
+不是界面卡加载，不是版本号，不是等级，也不是 coretech 那条线。**
+
+### 决定性证据：三号任务栏逐项锁定状态
+
+新加只读字段 `taskbar`（`{"do":"observe_page","fields":["taskbar"]}`），
+逐项报告每个任务栏项的 `lockInside` / `lockNearby`。
+**这个字段是必须的** —— `ui_components` 按名字去重，seq2 上
+`TabBarItem-NETWORK_MAP visible=true` 看着完全正常，点下去毫无反应，
+而锁是独立 DOM 节点，`ui_components` 一个字都不说。
+
+| 号 | 等级 / 进度 | `__cor3SystemVersion` | NETWORK_MAP 锁定 | ServerTypeMap |
+|---|---|---|---|---|
+| seq1 | PATHFINDER · 111/200 | 3.02 | **未锁** | 6 个服务器 |
+| seq2 | FOUNDATION · **0/200** | **3.01** | **锁住（lockIn=True lockNear=True）** | **键不存在** |
+| seq3 | FOUNDATION · 132/200 | 3.02 | **未锁** | 6 个服务器 |
+
+截图：`data/evidence/2026-12-08/shot-seq2-183211.png`（seq2 桌面，任务栏第 4 个图标带锁）
+
+seq1 原始输出（节选）：
+```
+TabBarItem-NETWORK_MAP    vis=True  lockIn=False lockNear=False
+TabBarItem-EXPEDITIONS    vis=True  lockIn=True  lockNear=True
+```
+seq2 原始输出（节选）：
+```
+TabBarItem-NETWORK_MAP    vis=True  lockIn=True  lockNear=True   ← 就是它
+TabBarItem-EXPEDITIONS    vis=True  lockIn=True  lockNear=True
+```
+
+### 三条被推翻的解释
+
+**一、不是「等级不够」。**
+seq3 是 `FOUNDATION 132/200`，seq2 是 `FOUNDATION 0/200`，
+**同一个等级、同样的名字**，seq3 的 NETWORK_MAP 未锁、有 6 个服务器。
+等级相同而锁定状态不同，等级解释不了。
+
+**二、不是「stage 没过去」。**
+三个号的 `system-flow-progress` **内容完全一致**：
+```json
+{"sv2":{"stage":"os","completed":false,"updatedAt":"..."}}
+```
+只有时间戳不同（seq1 `11-10T09:23:33`、seq2 `11-09T15:26:16`、seq3 `11-09T15:26:22`）。
+同一份 progress，两种锁定状态。
+
+**三、不是「systemVersion 3.01」。**
+3.01 与 3.02 确实和锁状态同向（seq2 唯一 3.01、唯一锁住），
+但这是**相关性不是因果**：`__cor3SystemVersion` 是随主线推进一起变的，
+它自己不是开关。真正的开关见下一节。
+
+### 官方 wiki 怎么说（已上网核对，不靠记忆）
+
+`3ncy/cor3` 仓库 `hints.md` 原文，Network Map 的解锁提示：
+
+> **New program available: Network Map.**
+> It visually displays nearby servers and allows route construction between them.
+> ...
+> *After talking to [Aurana] and unlocking the Network Map tool.*
+
+所以 **Network Map 是「与 Aurana 对话后解锁的工具」**，
+不是一个靠等级、名望或版本号自动打开的开关。
+这解释了全部现象：seq1/seq3 走完了那段对话，seq2 没有 —— 于是工具一直锁着，
+`ServerTypeMap` 也就从来没被拉过一次（它是打开 NETWORK_MAP 之后才拉的数据）。
+
+### 这条对自动化的意义
+
+**seq2 缺的不是「点一下就好」，是缺一段剧情对话。**
+主线脚本要推进 seq2，入口是 **Messenger 里与 Aurana 的对话**，不是 NETWORK_MAP。
+NETWORK_MAP 锁着是**症状**，不是原因。
+
+**不要再做的事**：
+- ❌ 反复点 `TabBarItem-NETWORK_MAP` —— 它锁着，点多少次都不会开
+- ❌ 调 `systemVersion` —— 它是随主线推进的结果，不是开关
+- ❌ 按等级/名望去推断解锁 —— seq3 同等级、已解锁，反证成立
 
 ### 补查：coretech.corie/expertise 不是根因
 
@@ -298,27 +373,28 @@ seq2 的 `system-flow-progress` 是：
 `updatedAt` 停在 **2026-11-09**，而 seq3 是同时刻（`15:26:22`，晚 6 秒）但 seq3 已经升到 3.02。
 **说明 11-09 那天三个号一起走到这一步，seq3 过去了，seq2 没有。**
 
-### 下一步该试什么（按可行性）
+### 下一步该试什么（2026-12-08 已定论，此处只留结论）
 
-| 动作 | 为什么 | 风险 |
+**结论：seq2 的 NETWORK_MAP 是锁住的，缺一段与 Aurana 的剧情对话。**
+入口在 **Messenger**，不在 NETWORK_MAP 本身。见本节开头「NETWORK_MAP 被锁住」。
+
+沿途踩到并修掉的两个真 bug：
+
+| 问题 | 表现 | 现在 |
 |---|---|---|
-| 打开 `TabBarItem-NETWORK_MAP` 读界面 | 服务器列表就在这个应用里 | 只读 |
-| 对比 seq1 的 NETWORK_MAP | 看「已连接」与「未连接」的差异 | 只读 |
-
-**NETWORK_MAP 已经试过了，但没打开成功**：点 `TabBarItem-NETWORK_MAP` 时
-被 BROWSER 与 UPDATER 两个窗口挡着，点击落在被遮住的区域，画面完全没变。
-「先关掉挡路窗口」这条路当时也走不通 —— `app_close` 走同一份白名单，
-而 `UPDATER` 不在里面（已在 2026-12-08 补进去，见 CHANGELOG）。
-**所以 NETWORK_MAP 的界面至今没看到，这是下一步最该做的事。**
+| `app_close` 只派发 `Escape`、**完全忽略 `app` 参数**、不回读 | 报 `done`，窗口还在；后续点击落在被遮住区域，画面不动而任务报成功 | 按 `Application-<APP>` 找窗口 → 点 `close-app-btn` → **回读确认窗口真没了才报成功** |
+| 白名单改了代码不生效 | 补了 `UPDATER`/`NETWORK_MAP`、重建二进制、重启，仍报「应用不在允许列表」 | 服务器读的是 `data/cor3-state.json` 里**已落盘**的 policy；用 `PUT /api/admin/policies` 热更新 |
 
 **已排除的方向**：
 
 - ❌ **点 coretech.corie 的三个专业领域** —— seq1 从没去过那页，照样有 6 个服务器。
-  那三个选项选错可能影响后续主线，却对真正的问题毫无帮助（见文首「补查」）
-- ❌ 调 `systemVersion` —— 没有任何证据表明它可独立调节
+  那三个选项选错可能影响后续主线，却对真正的问题毫无帮助（见「补查」）
+- ❌ **按等级/名望推断解锁** —— seq3 同是 `FOUNDATION`，132/200，NETWORK_MAP 未锁。
+- ❌ **按 `system-flow-progress` 的 stage 推断** —— 三个号内容完全一致，只有时间戳不同。
+- ❌ 调 `systemVersion` —— 它是随主线推进的结果，不是开关
 - ❌ 用 `helper_call __cor3ServerTypeMap` 读 —— 它是值不是函数，
   会抛错并被计成 `unknown`，连几次把账号推进 `blocked`（我这次就把好的 seq1/seq3 推进去了）
-- ❌ 猜「点某个按钮就能好」—— 先看 NETWORK_MAP 实际显示什么
+- ❌ 反复点 `TabBarItem-NETWORK_MAP` —— 锁着，点多少次都不会开
 
 ## seq2 接不了单的真因：ServerTypeMap 是空的（2026-12-08 决定性实测）
 

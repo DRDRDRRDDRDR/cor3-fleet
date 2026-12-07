@@ -5,6 +5,55 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-08 04:30 **seq2 没进服务器列表的根因定死了：NETWORK_MAP 是锁住的。**
+  不是卡加载、不是版本号、不是等级、不是 coretech 那条线。
+  **决定证据来自新加的只读字段 `taskbar`** —— 逐项报告每个任务栏项的
+  `lockInside` / `lockNearby`。
+  **这个字段是必须的**：`ui_components` 按名字去重，seq2 上
+  `TabBarItem-NETWORK_MAP visible=true` 看着完全正常、点下去毫无反应，
+  而锁是独立 DOM 节点，`ui_components` 一个字都不说。
+  - 截图 `data/evidence/2026-12-08/shot-seq2-183211.png`（任务栏第 4 个图标带锁）
+  **三号对照**：
+  | 号 | 等级/进度 | systemVersion | NETWORK_MAP | ServerTypeMap |
+  |---|---|---|---|---|
+  | seq1 | PATHFINDER 111/200 | 3.02 | **未锁** | 6 个服务器 |
+  | seq2 | FOUNDATION **0/200** | **3.01** | **锁住** | **键不存在** |
+  | seq3 | FOUNDATION 132/200 | 3.02 | **未锁** | 6 个服务器 |
+  **三条被推翻的解释**：
+  1. **不是等级不够**。seq3 与 seq2 同为 `FOUNDATION`，seq3 未锁、有 6 个服务器。
+     等级相同而锁定状态不同，等级解释不了。
+  2. **不是 stage 没过**。三号 `system-flow-progress` 内容完全一致
+     （`{"sv2":{"stage":"os","completed":false,...}}`），只有时间戳不同。
+  3. **不是 systemVersion 3.01**。3.01 与锁状态确实同向，但那是**相关性不是因果**
+     —— 它随主线推进一起变，自己不是开关。
+  **官方 wiki 核对**（`3ncy/cor3` 的 `hints.md` 原文）：
+  > New program available: Network Map. ...
+  > *After talking to [Aurana] and unlocking the Network Map tool.*
+  **所以 Network Map 是「与 Aurana 对话后解锁的工具」**，不是靠等级/名望/版本号自动打开的开关。
+  seq1/seq3 走完了那段对话，seq2 没有 —— 工具一直锁着，
+  `ServerTypeMap` 也就从来没被拉过一次（它是打开 NETWORK_MAP 之后才拉的数据）。
+  **对自动化的意义**：seq2 缺的不是「点一下就好」，是**缺一段剧情对话**。
+  主线脚本要推进 seq2，入口在 **Messenger 里与 Aurana 的对话**，不是 NETWORK_MAP。
+  NETWORK_MAP 锁着是**症状**，不是原因。
+  **顺带修掉一个真 bug：`app_close` 从来没真的关过窗口。**
+  原来只往 `document` 派发一个 `Escape` 就返回 Ok，
+  **而且完全忽略 `app` 参数** —— 传什么都只按 Escape，也不回读。
+  实测后果：`{"do":"app_close","app":"BROWSER"}` 报 `done`，
+  但 `Application-BROWSER` 依然在 DOM 里（组件数 88 前后不变），窗口根本没关。
+  于是后续「点 NETWORK_MAP」落在被遮住的区域，**画面完全不动而任务依旧报 done**。
+  这条坑很深：任务成功、日志干净、截图却什么都没变；**唯一能发现的地方是对比操作前后的组件数**。
+  现在的做法：按 `Application-<APP>` 找窗口 → 点 `close-app-btn` →
+  **回读确认窗口真的没了才报成功**。实测修好后 `Application-BROWSER` 消失，
+  只剩 `TabBarItem-BROWSER`（任务栏图标，正确的）。
+  **新守卫测试** `taskbar_reports_lock_state_and_is_read_only`：
+  钉三条 —— 只读（不 click / 不改 value / 不导航）、必须查锁、
+  **输出必须直接来自查询变量**。
+  最后这条是补的：我最初只断言「表达式里出现 Lock」字样，
+  然后把 `lockInside: hasLockInside` 改成 `lockInside: false` 做反证 ——
+  **测试照样绿**，因为查询代码还在、只是结果被扔了。
+  改成断言赋值链后，反证精确报「输出必须直接来自查询变量」。
+  测试 279 → **281**，零 warning、fmt 零差异、clippy 干净。
+
 - 2026-12-08 04:00 **`allowed_apps` 改了代码不等于改了运行态 —— 服务器读的是落盘的 policy**。
   补完 `UPDATER` / `NETWORK_MAP` 白名单、重建二进制、重启进程，
   结果**仍然报「应用不在允许列表：BROWSER」**。
