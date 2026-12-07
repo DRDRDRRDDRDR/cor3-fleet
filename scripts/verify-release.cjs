@@ -22,24 +22,52 @@ if (!fs.existsSync(zip)) {
 }
 
 // ---- 从源码里取「应当出现」的特征 ----
-// 不是手写清单，而是从源码里抓：新的动作名、新的观察字段。
-// 这样加功能时不用记得改这个脚本，它自己会跟上。
-const commonLib = fs.readFileSync(path.resolve(__dirname, '..', 'crates', 'common', 'src', 'lib.rs'), 'utf8');
-const features = [];
+// 不是手写清单，而是从源码里抓。加功能时不必记得改这个脚本，它自己会跟上。
+//
+// 2026-12-07 补了两类来源，因为原来只抓动作名与观察字段，**漏掉了当时新增的功能**：
+// `verify-code` 路由、`ENV_OVERRIDES` 的环境变量名、扩展目录的 manifest 检查，
+// 一个都不在射程里 —— 脚本说「18 个特征全在、与源码一致」，
+// 而那几轮加的东西二进制里其实一个都没有（那次是靠时间戳拦下来的）。
+// 「校验通过」不等于「真的验了想验的东西」，这类盲区比没有校验更危险。
+const nodeFeatures = [];   // 只该出现在 cor3-node.exe 里
+const serverFeatures = [];  // 只该出现在 cor3-server.exe 里
 
-// 动作名：Action::Xxx => "xxx"
+// 1) 动作名：Action::Xxx => "xxx"
+const commonLib = fs.readFileSync(path.resolve(__dirname, '..', 'crates', 'common', 'src', 'lib.rs'), 'utf8');
 for (const m of commonLib.matchAll(/Action::\w+\s*\{\s*\.\.\s*\}\s*=>\s*"([a-z_]+)"/g)) {
-  features.push(m[1]);
+  nodeFeatures.push(m[1]);
 }
-// 观察字段（从 node 的 OBSERVE_FIELDS 抓）
+
+// 2) 观察字段：node 的 OBSERVE_FIELDS
 const nodeExec = fs.readFileSync(path.resolve(__dirname, '..', 'crates', 'node', 'src', 'executor.rs'), 'utf8');
 const osm = nodeExec.match(/const OBSERVE_FIELDS: \[&str; \d+\] = \[([\s\S]*?)\];/);
 if (osm) {
-  for (const m of osm[1].matchAll(/"([a-zA-Z_]+)"/g)) features.push(m[1]);
+  for (const m of osm[1].matchAll(/"([a-zA-Z_]+)"/g)) nodeFeatures.push(m[1]);
 }
 
-const unique = [...new Set(features)].filter(f => f.length >= 4);
-console.log(`从源码取到 ${unique.length} 个特征:`, unique.join(', '));
+// 3) 节点的环境变量覆盖清单：ENV_OVERRIDES 里的 ("COR3_XXX", "字段")
+const nodeMain = fs.readFileSync(path.resolve(__dirname, '..', 'crates', 'node', 'src', 'main.rs'), 'utf8');
+const eom = nodeMain.match(/const ENV_OVERRIDES: \[\(&str, &str\); \d+\] = \[([\s\S]*?)\];/);
+if (eom) {
+  for (const m of eom[1].matchAll(/"((?:COR3_)[A-Z0-9_]+)"/g)) nodeFeatures.push(m[1]);
+}
+
+// 4) 服务器路由：`.route("/api/...", ...)` 的最后一段
+//    只取最后一段（`verify-code`），不取整条路径 —— 二进制里字符串常量的
+//    拼接方式不保证整条路径连续出现，取一段更稳。
+const apiRs = fs.readFileSync(path.resolve(__dirname, '..', 'crates', 'server', 'src', 'api.rs'), 'utf8');
+for (const m of apiRs.matchAll(/\.route\("(\/api\/[a-z0-9/_-]+)"/g)) {
+  const tail = m[1].split('/').filter(Boolean).pop();
+  if (tail && tail.length >= 4) serverFeatures.push(tail);
+}
+
+// 5) 扩展目录检查要用的文件名
+if (nodeMain.includes('manifest.json')) nodeFeatures.push('manifest.json');
+
+const uniqNode = [...new Set(nodeFeatures)].filter(f => f.length >= 4);
+const uniqServer = [...new Set(serverFeatures)].filter(f => f.length >= 4);
+console.log(`从源码取到 ${uniqNode.length} 个节点特征:`, uniqNode.join(', '));
+console.log(`以及 ${uniqServer.length} 个服务器路由:`, uniqServer.join(', '));
 
 // ---- 解压 ----
 const tmp = path.join(process.env.TEMP || '/tmp', 'verify-release-' + Date.now());
@@ -66,17 +94,28 @@ if (!fs.existsSync(nodeExe)) {
 }
 
 // ---- 在二进制里找特征 ----
-const bytes = fs.readFileSync(nodeExe);
-const text = bytes.toString('latin1');
+// 节点特征只在 cor3-node.exe 里找，服务器路由只在 cor3-server.exe 里找。
+// 早先版本只用一份清单扫 node，于是 `overview`/`policies` 这类服务器路由
+// 永远报「缺失」——那是假阳性，会把真问题淹掉。
+const nodeText = fs.readFileSync(nodeExe).toString('latin1');
+const serverExe = path.join(binDir, 'cor3-server.exe');
+if (!fs.existsSync(serverExe)) {
+  console.error('包里没有 cor3-server.exe');
+  process.exit(1);
+}
+const serverText = fs.readFileSync(serverExe).toString('latin1');
 
-const missing = unique.filter(f => !text.includes(f));
+const missing = [
+  ...uniqNode.filter(f => !nodeText.includes(f)).map(f => `node: ${f}`),
+  ...uniqServer.filter(f => !serverText.includes(f)).map(f => `server: ${f}`),
+];
 if (missing.length) {
   console.error('\n包里缺少这些来自源码的特征（说明二进制是旧代码）：');
   for (const m of missing) console.error('  ✗', m);
   console.error('\n先跑 cargo build --release 再重新打包。');
   process.exit(1);
 }
-console.log(`\n✓ 全部 ${unique.length} 个特征都在二进制里，与源码一致`);
+console.log(`\n✓ 节点 ${uniqNode.length} 个 + 服务器 ${uniqServer.length} 个特征都在对应二进制里，与源码一致`);
 
 // ---- 摘要 + 与 SHA256SUMS.txt 对账 ----
 const buf = fs.readFileSync(zip);

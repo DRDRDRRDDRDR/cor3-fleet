@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "cor3-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "cor3-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "tracing-subscriber",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "cor3-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "cor3-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
