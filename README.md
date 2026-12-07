@@ -29,6 +29,10 @@
 
 Windows x64，免安装，无运行时依赖。
 
+> **怎么确认下载的包是当前代码？** 见 [docs/RELEASE.md](docs/RELEASE.md) 里的校验方法。
+> 发版方每次都要跑 `scripts/verify-release.cjs`，它会到二进制里找源码新增的特征字符串，
+> 找不全就拒绝发布。
+
 ### 0.1 参数只在这几处传
 
 三个密钥最容易串，这里一次说清（逐段演练见 [`docs/DEPLOY.md`](docs/DEPLOY.md)）：
@@ -185,6 +189,7 @@ docs/        部署、网关、复盘、游戏知识
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) —— 网关口径与故障切换演练
 - [`docs/RUNTIME.md`](docs/RUNTIME.md) —— 运行时行为：自动刷怎么跑、面板、协议、两条硬规矩
 - [`docs/UI-GUIDE.md`](docs/UI-GUIDE.md) —— 游戏内界面操作手册：怎么定位组件、怎么点、怎么输入
+- [`docs/RELEASE.md`](docs/RELEASE.md) —— 发布流程：构建、打包、校验、替换资产
 - [`playbooks/README.md`](playbooks/README.md) —— 怎么加脚本、怎么核实待核实的函数
 - [`CHANGELOG.md`](CHANGELOG.md) —— 每一轮的改动与踩坑记录
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) —— 推送与网络运维时的故障记录
