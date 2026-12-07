@@ -110,9 +110,18 @@ impl Action {
     /// `ui_press_key` 允许按的键（封闭清单）。
     ///
     /// 刻意不含 `F5`/`F12`/`F11`：刷新会丢登录态（G10 已经在禁导航），
-    /// 调试器不该被脚本打开。也不含 `Backspace`——2026-12-07 实测游戏内浏览器的
-    /// 地址栏只吃字符输入，删除键完全没反应，放进来只会让人以为能用。
-    pub const PRESS_KEYS: [&'static str; 4] = ["Enter", "Tab", "Escape", "Space"];
+    /// 调试器不该被脚本打开。
+    ///
+    /// **`Backspace` 是 2026-12-07 补进来的，之前漏了，代价很大。**
+    /// 原先这里写着「实测游戏内浏览器的地址栏只吃字符输入，删除键完全没反应」——
+    /// 那句话是错的：`Backspace` 根本没进过这个白名单，脚本**从来没有**删除能力，
+    /// 于是「输入框里已有的内容」一直清不掉，地址栏只会越堆越长
+    /// （`CORIEcorietech.coriecoretech.corie` 这种）。
+    /// 我把「工具做不到」写成了「游戏不让做」，还据此下了「地址栏不可用」的结论。
+    /// 用户手动按两下退格就删干净了。
+    ///
+    /// **教训**：写「实测证明不可行」之前，先确认工具真的能做那个动作。
+    pub const PRESS_KEYS: [&'static str; 5] = ["Enter", "Tab", "Escape", "Space", "Backspace"];
 
     /// `helper_call` 的必需参数个数（按位置）。
     ///
@@ -1109,36 +1118,59 @@ mod tests {
     /// `ui_press_key` 只能按封闭清单里的键。
     ///
     /// 这是登录态的防线：`F5` 刷新会让游戏重走授权（G10 已经在禁导航），
-    /// `F12` 不该被脚本打开调试器。也不放 `Backspace`——
-    /// 2026-12-07 实测游戏内浏览器地址栏只吃字符输入，删除键完全没反应，
-    /// 放清单里只会让人以为能用。
+    /// `F12` 不该被脚本打开调试器。
+    ///
+    /// **`Backspace` 是 2026-12-07 从「拒绝」挪到「允许」的，这条改动有代价。**
+    /// 原先它被拒，理由写的是「实测游戏内浏览器地址栏只吃字符输入，删除键完全没反应」。
+    /// 那句话是错的：`Backspace` 根本没进白名单，脚本从来没有删除能力，
+    /// 于是地址栏里已有的内容清不掉，只会越堆越长（`CORIEcorietech.coriecoretech.corie`）。
+    /// 用户手动按两下退格就删干净了 —— 我把「工具做不到」写成了「游戏不让做」。
     #[test]
     fn ui_press_key_is_a_closed_set() {
         let p = GuardPolicy::default();
-        for k in ["Enter", "Tab", "Escape", "Space"] {
+        for k in ["Enter", "Tab", "Escape", "Space", "Backspace"] {
             assert!(
                 check_action(&Action::UiPressKey { key: k.into() }, &p).is_ok(),
                 "{k} 应当允许"
             );
         }
-        for k in [
-            "F5",
-            "F12",
-            "F11",
-            "Backspace",
-            "Delete",
-            "enter",
-            "",
-            "Control+W",
-        ] {
+        for k in ["F5", "F12", "F11", "Delete", "enter", "", "Control+W"] {
             assert!(
                 check_action(&Action::UiPressKey { key: k.into() }, &p).is_err(),
-                "{k} 不该被允许（刷新/调试器/删除键都是坑，大小写也不放宽）"
+                "{k} 不该被允许（刷新/调试器都是坑，大小写也不放宽）"
             );
         }
         // 错误信息要把可选值列出来，否则写脚本的人只能试
         let err = check_action(&Action::UiPressKey { key: "F5".into() }, &p).unwrap_err();
         assert!(err.contains("Enter"), "错误信息里应当列出可选键：{err}");
+    }
+
+    /// 清空输入框必须有路可走。
+    ///
+    /// 这条钉的是「工具能力缺口伪装成游戏限制」这一类错误：
+    /// 2026-12-07 之前 `Backspace` 不在白名单里，脚本清不掉地址栏已有内容，
+    /// 我据此写下「地址栏删不掉」的结论并写进文档 —— 而用户手动按两下就删了。
+    ///
+    /// 断言方向刻意反过来：**`Backspace` 必须在允许清单里**，
+    /// 谁把它删掉，这条就会红，提醒他先想清楚「是游戏不让删，还是我们没这个能力」。
+    #[test]
+    fn backspace_must_stay_available_for_clearing_inputs() {
+        let p = GuardPolicy::default();
+        assert!(
+            Action::PRESS_KEYS.contains(&"Backspace"),
+            "Backspace 被移出白名单了。清空输入框靠它 —— \
+             删之前先确认：是游戏真的不处理删除键，还是我们又把自己的能力缺口当成了游戏限制？"
+        );
+        assert!(
+            check_action(
+                &Action::UiPressKey {
+                    key: "Backspace".into()
+                },
+                &p
+            )
+            .is_ok(),
+            "Backspace 应当能过校验"
+        );
     }
 
     #[test]

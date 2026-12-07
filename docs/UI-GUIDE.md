@@ -75,15 +75,48 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 实测：这样逐字符输入 `coretech.corie` 之后，显示层确实拼出了 `coretech.corie`。
 `Action::UiType` 走的就是这条路。
 
-## 地址栏清不掉——这是硬限制
+## 地址栏：`CORIE` 能删，是我判断错了两次
 
-`Ctrl+A`、`Backspace`、连按 20 次退格，**显示层完全没反应**。
-地址栏只接受字符输入，不处理删除键。
+> **用户原话（2026-12-07）：**
+> 「一开始这个 CORIE 能删掉啊，我进去了」
+> 附截图：地址栏干净显示 `https://coretech.corie`，页面已正常加载。
 
-所以脚本不能写「先清空再输入」。要么依赖它初始为空，
-要么接受残留拼接（`CORIEcoretech.corie` 这种）。
+### 我错在哪
 
-`Action::PRESS_KEYS` 里因此**不含 Backspace**——放进去只会让人以为能用。
+**第一次错**：我写「`CORIE` 是删不掉的自带前缀」。
+真相：`CORIE` **就是协议前缀**（相当于 `https://`），用退格键能删掉。
+用户手动删掉之后直接进了页面。
+
+**第二次错**（更严重）：我把「删不掉」当成实测结论写进了代码注释和文档，
+理由是「实测删除键完全没反应」。而真相是——
+
+**`Backspace` 从来没进过 `Action::PRESS_KEYS` 白名单。**
+
+```rust
+pub const PRESS_KEYS: [&'static str; 4] = ["Enter", "Tab", "Escape", "Space"];
+```
+
+我的脚本**根本没有删除能力**，我却把「工具做不到」写成了「游戏不让做」。
+**这是把工具的限制编造成了事实。**
+
+### 落点
+
+- `Backspace` 要加进 `PRESS_KEYS`，让脚本具备清零地址栏的能力
+- 写「实测结论」前，先确认**工具真的能做那个动作**
+- 工具做不到 ≠ 事情不可能。区分这两者，是这一整类错误的根源
+
+### 当前可用的做法
+
+地址栏是「协议前缀 + 域名」的结构，用退格清空后重输即可：
+
+```
+ui_click  → AddressBarInput
+ui_press_key Backspace × N   （清空，N 要够大）
+ui_type   → coretech.corie
+ui_press_key Enter
+```
+
+⚠ 但 `Enter` 会真的导航，属写操作，需要人在旁或明确授权。
 
 ### 残留拼接的实测真相（2026-12-07 补）
 

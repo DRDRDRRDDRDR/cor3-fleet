@@ -557,6 +557,9 @@ impl Executor {
                     "Tab" => cdp.press_tab().await?,
                     "Escape" => cdp.press_escape().await?,
                     "Space" => cdp.press_space().await?,
+                    // 清空输入框要它。2026-12-07 之前白名单里没有这个键，
+                    // 脚本清不掉地址栏已有内容，只会越堆越长。
+                    "Backspace" => cdp.press_backspace().await?,
                     other => return Err(anyhow!("不认识的按键 {other}")),
                 }
                 Ok(format!("press {key}"))

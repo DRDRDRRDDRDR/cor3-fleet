@@ -327,6 +327,19 @@ impl Cdp {
         self.press_key_raw(" ", "Space", 32, Some(" ")).await
     }
 
+    /// 退格键。清空输入框用。
+    ///
+    /// **为什么会有这个方法**：2026-12-07 之前 `PRESS_KEYS` 里没有 `Backspace`，
+    /// 于是脚本永远清不掉地址栏里已有的内容 —— 只会越堆越长
+    /// （`CORIEcorietech.coriecoretech.corie`）。
+    /// 当时我把它误判成「游戏内地址栏不处理删除键」，实际是**工具压根没这个能力**。
+    /// 用户手动按两下就删干净了。
+    ///
+    /// 不给 `text`：退格不产生字符，带上会让浏览器当成可输入内容。
+    pub async fn press_backspace(&mut self) -> Result<()> {
+        self.press_key_raw("Backspace", "Backspace", 8, None).await
+    }
+
     /// 派发一次完整按键（keyDown + keyUp）。
     ///
     /// `text` 只有会产生字符的键才给（Enter 给 `\r`、空格给空格）；
@@ -358,14 +371,58 @@ impl Cdp {
         Ok(())
     }
 
+    /// 把焦点真正放到「能接收键盘」的元素上。
+    ///
+    /// **为什么不是一句 `el.focus()` 就完事**（2026-12-07 实测踩到）：
+    /// 游戏内浏览器地址栏的结构是外层 `div[data-component-name="AddressBarInput"]`
+    /// 里面套一个定位在 `-9999px`、`opacity:0` 的 `<input>`。
+    /// 对**外层 div** 调 `el.focus()` 什么都不会发生 —— `div` 默认不可聚焦，
+    /// 焦点也不会自动传给子 `<input>`。于是 CDP 的 `Input.dispatchKeyEvent`
+    /// 全部落到文档根上，地址栏一个字符都没收到。
+    ///
+    /// 这个 bug 的表现极具误导性：**显示层（`span`）会更新，看起来像输进去了**，
+    /// 但隐藏 `input` 的 `value` 始终是空串。也就是说真正驱动导航的那个值没变。
+    /// 只读 `addressbar` 字段能一眼看穿：`shown` 有内容而 `inputValue` 是空串。
+    ///
+    /// 现在的做法：先试试元素自己能不能聚焦（`<input>`/`<textarea>`/`contenteditable`
+    /// 直接就能），不能就往里找第一个可聚焦的后代，再聚焦它。
+    /// 都没有就退回 `el.focus()`（有些自定义组件自己实现了 tabindex），
+    /// 但**把「聚焦到哪一层」写进返回值**，免得再出现「以为聚焦了其实没有」。
     pub async fn focus(&mut self, selector: &str) -> Result<()> {
         let js = format!(
-            r#"(() => {{ const el = document.querySelector({sel}); if(!el) return false; el.focus(); return true; }})()"#,
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return {{ok:false, reason:'not-found'}};
+  const focusable = (n) => {{
+    if (!n) return false;
+    const tag = (n.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') return true;
+    return n.isContentEditable === true || n.getAttribute('contenteditable') === 'true';
+  }};
+  // 1) 自己就是可聚焦的可编辑元素
+  if (focusable(el)) {{
+    el.focus();
+    return {{ok: document.activeElement === el, via:'self', tag: el.tagName}};
+  }}
+  // 2) 往后代里找第一个可编辑元素（地址栏就是这种：外层 div 套隐藏 input）
+  const inner = el.querySelector('input, textarea, [contenteditable="true"]');
+  if (focusable(inner)) {{
+    inner.focus();
+    return {{ok: document.activeElement === inner, via:'child', tag: inner.tagName}};
+  }}
+  // 3) 兜底：元素自己有 tabindex 也能聚焦
+  el.focus();
+  return {{ok: document.activeElement === el, via:'self-raw', tag: el.tagName}};
+}})()"#,
             sel = serde_json::to_string(selector)?
         );
-        let ok = self.eval(&js).await?;
-        if ok.as_bool() != Some(true) {
-            return Err(anyhow!("找不到可聚焦的元素：{selector}"));
+        let r = self.eval(&js).await?;
+        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            let why = r
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("焦点落不下去");
+            return Err(anyhow!("聚焦失败 {selector}：{why}（{r}）"));
         }
         Ok(())
     }
@@ -520,6 +577,55 @@ mod tests {
         assert!(
             !body.contains("SECS_PER_SHOT"),
             "SECS_PER_SHOT 只给截图用，普通命令不该拿到它"
+        );
+    }
+
+    /// `focus` 必须能穿透到内层可编辑元素，否则键盘事件全落空。
+    ///
+    /// 这条钉的是一个**极难察觉的真 bug**（2026-12-07 实测）：
+    /// 游戏内浏览器地址栏是「外层 `div[data-component-name=AddressBarInput]`
+    /// + 内层定位在 `-9999px` 的隐藏 `<input>`」。
+    /// 原实现只对**外层 div** 调 `el.focus()` —— div 默认不可聚焦，
+    /// 焦点不会传给子 input，于是 `Input.dispatchKeyEvent` 全部落到文档根上。
+    ///
+    /// 表现特别阴险：**显示层（span）会更新，看起来像输进去了**，
+    /// 但隐藏 input 的 `value` 永远是空串 —— 而真正驱动导航的是那个 value。
+    /// 只读 `addressbar` 字段能一眼看穿：`shown` 有内容、`inputValue` 是空串。
+    ///
+    /// 断言的是**实现里必须有的行为**，不跑 JS（那要真浏览器）：
+    /// 1. 必须优先判断元素自己是否可编辑；
+    /// 2. 必须有「往里找第一个 input/textarea/contenteditable」这一步；
+    /// 3. 必须用 `document.activeElement` 验证焦点真的落下去了，
+    ///    不能像原来那样 `el.focus(); return true` 直接报成功。
+    #[test]
+    fn focus_reaches_the_inner_editable_element() {
+        let src = include_str!("cdp.rs");
+        let body = src
+            .split("pub async fn focus(")
+            .nth(1)
+            .expect("找不到 focus")
+            .split("/// 把自己的焦点真正放到")
+            .next()
+            .unwrap_or("");
+
+        assert!(
+            body.contains("isContentEditable") || body.contains("contenteditable"),
+            "focus 必须认得 contenteditable —— 地址栏里的可编辑元素不止 input"
+        );
+        assert!(
+            body.contains("querySelector('input, textarea"),
+            "focus 必须往内层找可编辑元素：地址栏就是外层 div 套隐藏 input，\
+             只聚焦外层会被浏览器忽略"
+        );
+        assert!(
+            body.contains("document.activeElement"),
+            "必须用 activeElement 验证焦点真的落下了。\
+             原来那版 `el.focus(); return true` 会谎报成功"
+        );
+        assert!(
+            body.contains("via"),
+            "要把「聚焦到哪一层」带出来（self/child），\
+             否则下次又只能靠猜"
         );
     }
 }
