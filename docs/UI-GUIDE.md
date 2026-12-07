@@ -212,6 +212,31 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 
 ## seq2 为什么没进服务器列表：界面正常，但数据层缺一块（2026-12-08 实测）
 
+### 补查：coretech.corie/expertise 不是根因
+
+seq2 的浏览器停在 `https://coretech.corie/expertise`，
+页面是「CORE3 / 专业领域 / **选择用户**：基础研究 / 应用科学 / 空间技术」，
+**三个选项都没选中**，右上角是「**登录**」按钮（说明该站未登录）。
+
+截图：`data/evidence/2026-12-08/exp-seq2-174524.png`
+
+**一度以为这是根因，但对照推翻了它：**
+
+| 号 | 浏览器地址栏 | ServerTypeMap |
+|---|---|---|
+| seq1 | `CORIE`（空白，从没导航过） | **6 个服务器** |
+| seq2 | `https://coretech.corie/expertise` | **键不存在** |
+
+**seq1 从没去过 coretech.corie，照样有 6 个服务器、version 3.02。**
+seq1 的截图：`data/evidence/2026-12-08/exp-seq1-174608.png`
+
+所以「coretech 选专业领域」**不是进服务器列表的前置**。
+seq2 停在那页是**之前操作留下的残留**，与市场问题无关。
+
+**这条对照的价值**：它排除了一条看起来很像的岔路。
+如果不做这个对照，很可能就去点那三个选项了 —— 而那是写操作，
+且选错可能影响后续主线，却对真正的问题毫无帮助。
+
 ### 侦察方法
 
 seq2 与 seq1 各截图一次 + 读 `ui_components` + 读 `versions`。**全程只读，没点任何按钮。**
@@ -277,14 +302,22 @@ seq2 的 `system-flow-progress` 是：
 
 | 动作 | 为什么 | 风险 |
 |---|---|---|
-| 先打开 `TabBarItem-NETWORK_MAP`，读它的界面 | 服务器列表就在这个应用里；如果它显示「未连接」，方向就锁定了 | 只读，无风险 |
-| 对比 seq1 的 NETWORK_MAP 界面 | 看「已连接」与「未连接」的差异 | 只读 |
-| 若 NETWORK_MAP 里有「连接」按钮 | 那才是真正需要点的入口 | 属写操作，需人在旁 |
+| 打开 `TabBarItem-NETWORK_MAP` 读界面 | 服务器列表就在这个应用里 | 只读 |
+| 对比 seq1 的 NETWORK_MAP | 看「已连接」与「未连接」的差异 | 只读 |
 
-**不要再做的事**：
+**NETWORK_MAP 已经试过了，但没打开成功**：点 `TabBarItem-NETWORK_MAP` 时
+被 BROWSER 与 UPDATER 两个窗口挡着，点击落在被遮住的区域，画面完全没变。
+「先关掉挡路窗口」这条路当时也走不通 —— `app_close` 走同一份白名单，
+而 `UPDATER` 不在里面（已在 2026-12-08 补进去，见 CHANGELOG）。
+**所以 NETWORK_MAP 的界面至今没看到，这是下一步最该做的事。**
 
+**已排除的方向**：
+
+- ❌ **点 coretech.corie 的三个专业领域** —— seq1 从没去过那页，照样有 6 个服务器。
+  那三个选项选错可能影响后续主线，却对真正的问题毫无帮助（见文首「补查」）
 - ❌ 调 `systemVersion` —— 没有任何证据表明它可独立调节
-- ❌ 用 `helper_call __cor3ServerTypeMap` 读 —— 它是值不是函数，会抛错并被计成 `unknown`，连几次把账号推进 `blocked`（我这次就把好的 seq1/seq3 推进去了）
+- ❌ 用 `helper_call __cor3ServerTypeMap` 读 —— 它是值不是函数，
+  会抛错并被计成 `unknown`，连几次把账号推进 `blocked`（我这次就把好的 seq1/seq3 推进去了）
 - ❌ 猜「点某个按钮就能好」—— 先看 NETWORK_MAP 实际显示什么
 
 ## seq2 接不了单的真因：ServerTypeMap 是空的（2026-12-08 决定性实测）
