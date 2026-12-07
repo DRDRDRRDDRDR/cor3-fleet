@@ -230,10 +230,16 @@ pub async fn run(
                     ServerMsg::Error { message } => {
                         tracing::warn!(%message, "服务器返回错误");
                     }
-                    ServerMsg::Task { task: None } => {}
-                    ServerMsg::Task { task: Some(task) } => {
+                    ServerMsg::Task { task: None, .. } => {}
+                    ServerMsg::Task {
+                        task: Some(task),
+                        frozen,
+                    } => {
+                        // frozen 必须一路传到 guard：节点不认识账号表，
+                        // 只靠服务器告诉我们这个号此刻能不能写。
                         let halt =
-                            handle_task(&task, &cfg, &executor, &mut guard, &sink, &spool).await;
+                            handle_task(&task, frozen, &cfg, &executor, &mut guard, &sink, &spool)
+                                .await;
                         if halt {
                             halted = true;
                             tracing::error!("本节点已停止领取任务，等待人工处理");
@@ -250,6 +256,7 @@ pub async fn run(
 #[allow(clippy::too_many_arguments)]
 async fn handle_task(
     task: &Task,
+    frozen: bool,
     cfg: &NodeConfig,
     executor: &Arc<Executor>,
     guard: &mut Guard,
@@ -272,7 +279,7 @@ async fn handle_task(
 
     tracing::info!(task = %task.id, account = %task.account, "开始执行任务");
     let outcome = executor
-        .run_task(task, &acc.alias, &acc.env_id, guard)
+        .run_task(task, frozen, &acc.alias, &acc.env_id, guard)
         .await;
 
     if let Some(hit) = &outcome.guard_hit {

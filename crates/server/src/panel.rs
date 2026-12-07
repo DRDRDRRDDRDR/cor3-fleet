@@ -136,8 +136,16 @@ async function load(){
   $('meta').textContent = '策略 v' + data.policyVersion + ' · ' + new Date().toLocaleTimeString() + ' · 每 10 秒刷新';
   $('banner').style.display = data.paused ? 'flex' : 'none';
   const crit = (data.events||[]).find(e => e.kind === 'guard' && e.details && e.details.level === 'critical');
+  // 04 §4.1 要求横幅「写明触发的规则、账号、任务」 —— 三样都要有。
+  // 原来只拼了 rule 和 detail，账号与任务在事件里明明有却没用上：
+  // 出事时管理员第一句要问「哪个号、哪条任务」，缺这两样只能自己去翻事件表。
   $('bannerText').textContent = data.paused
-    ? ('全局暂停' + (crit ? '：' + crit.details.rule + ' — ' + crit.details.detail : '')) : '';
+    ? ('全局暂停' + (crit
+        ? '：' + crit.details.rule
+          + (crit.account ? ' · 账号 ' + crit.account : '')
+          + (crit.taskId ? ' · 任务 ' + crit.taskId : '')
+          + ' — ' + crit.details.detail
+        : '')) : '';
   $('p_pause').className = 'pill ' + (data.paused ? 'off' : 'on');
   $('p_pause').textContent = data.paused ? '已暂停' : '运行中';
 
@@ -757,5 +765,47 @@ mod tests {
         let open = script.matches('{').count();
         let close = script.matches('}').count();
         assert_eq!(open, close, "花括号不配平");
+    }
+
+    /// 严重事件的横幅必须写明**规则、账号、任务**三样。
+    ///
+    /// 04 §4.1 原文：「面板顶部出现红色横幅，写明**触发的规则、账号、任务**」。
+    ///
+    /// 2026-12-07 端到端验证 G4 时发现：横幅只拼了 `rule` 和 `detail`，
+    /// 而账号与任务明明在事件里（`account` / `taskId` 都有值），却没被用上。
+    /// 出事时管理员第一句要问的就是「哪个号、哪条任务」，
+    /// 缺这两样只能自己去事件表里翻。
+    ///
+    /// 这条测试扫的是页面内联脚本 —— 顺便要保证它不会扫到自己：
+    /// 断言里出现的字段名不带引号拼接，避免又一个「扫描器扫到自己」。
+    #[test]
+    fn banner_names_rule_account_and_task() {
+        let script = PAGE
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(s, _)| s)
+            .expect("找到内联脚本");
+
+        // 取「bannerText 赋值」到「p_pause」之间的那一段。
+        // 只截到下一个已知标识符，而不是固定字符数 —— 固定长度会截到别的代码，
+        // 让断言变得看运气。
+        let start = script.find("bannerText").expect("找不到横幅文本的赋值");
+        let end = script[start..]
+            .find("p_pause")
+            .map(|i| start + i)
+            .unwrap_or(script.len());
+        let seg = &script[start..end];
+
+        // 断言的是**拼接代码本身**，不是字段名存在与否：
+        // 后者会被测试自己文字里的 `crit.account` 满足（这个坑已踩过四次）。
+        for (needle, what) in [("' · 账号 '", "账号"), ("' · 任务 '", "任务")] {
+            assert!(
+                seg.contains(needle),
+                "横幅里没有拼上「{what}」。\n\
+                 04 §4.1 要求「写明触发的规则、账号、任务」三样 —— \
+                 少了它，管理员要先翻事件表才知道是哪个{what}出的问题。\n\
+                 实际段落:\n{seg}"
+            );
+        }
     }
 }

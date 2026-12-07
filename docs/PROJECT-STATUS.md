@@ -41,7 +41,7 @@
 | 2 | 网关：供应商池、模型限制、预算、长度上限 | ✅ | **用 LiteLLM，不自研**（用户明确要求） |
 | 3 | 节点通信：注册、长连接、心跳、回执落盘、断线补发 | ✅ | `link.rs`；spool 补发有测试 |
 | 4 | 环境管理 + 三个观察动作 | ✅ | `observe_status`/`observe_shot`/`observe_page` 都在真号跑通 |
-| 5 | 护栏 G1–G9 全部实现 | ✅ | 代码齐（G1–G8 + G10 在 `guard.rs`、G9 在 `store.rs:1049`）。**逐条验收记录见下方 §2.1** |
+| 5 | 护栏 G1–G9 全部实现 | ✅ | 代码齐；逐条验收见 §2.1；**严重事件端到端见 §2.2** |
 
 ### 可用期（步 6–9）
 
@@ -102,12 +102,83 @@
 
 **仍需真机才能验的部分（诚实标注）**：
 
-- G4 的「冻结状态由服务器下发」链路：测试验的是 `Guard::check(frozen=true)` 的行为，
-  没有验「服务器下发冻结后节点真的收到」。这条要等步 10 六号全开时才自然覆盖。
-- 严重事件的完整处理链（节点暂停 → 服务器全局暂停 → 面板红色横幅 → 人填理由恢复）：
-  代码都在（`panel.rs:406` 要求填理由、`api.rs` 的 `op:"pause"`），
-  但没有一次端到端的「故意触发 → 看到全局暂停 → 手工恢复」记录。
-  **这是步 5 唯一还缺的一环**，等步 10 有真实流量时补。
+- G4 的「冻结状态由服务器下发」链路：**已完成，见 §2.2**
+- 严重事件的完整处理链：**已完成，见 §2.2**
+
+---
+
+## 2.2 严重事件端到端记录（步 5 的最后一环）
+
+**04 §4.1 要求的五步全链路**，2026-12-07 23:17 在 seq3 上真实跑通一次。
+
+### 为什么用 G4 而不是 G1
+
+G1（`terminal_cmd: restore`）在**入队时**就被服务器 `validate_task` 拦下了：
+
+```
+入队失败: {"error":"终端命令被禁止：restore"}
+```
+
+这是**刻意的双层防护**（`check_action` 的注释写着「部署时少拷一个文件之类的错，
+能一路跑到任务跑起来才发现」），但副作用是：
+**G1 的严重事件链路在正常 API 路径下永远触发不了**。
+
+要验节点侧的 Critical 链路，得找一条「入队时能过、执行时违规」的动作 ——
+G4（冻结）正好符合：冻结状态可以在任务入队**之后**改。
+
+### 修复了一个真缺口才跑通
+
+第一次跑时 `guard.check(action, **false**)` —— 节点的 `frozen` 参数**写死成 false**，
+因为 `Task` 结构里没这个字段、`ServerMsg::Task` 也不带。
+结果 **G4 在节点侧永远不触发**，冻结只是个摆设：
+服务器只在入队时判，入队后再冻结就拦不住。
+
+修法：`ServerMsg::Task` 加 `frozen` 字段，服务器从 `account.read_only` 取值下发，
+节点一路传到 `guard.check`。两条测试钉住（`frozen_flag_reaches_the_guard`、
+`server_sends_the_frozen_flag`），反证验证过。
+
+### 五步证据
+
+| 步 | 04 要求 | 实际证据 |
+|---|---|---|
+| 1 | 节点拒绝该动作，不向浏览器发送任何内容 | 任务 `blocked`，`{"rule":"G4","step":0,"error":"账号已冻结，拒绝执行 ui_click"}` |
+| 2 | 节点断开浏览器、停止领任务、状态变「暂停」 | 节点日志：`严重护栏事件，节点停止领取任务 rule="G4"` + `本节点已停止领取任务，等待人工处理` |
+| 3 | 节点通知服务器 | 事件表出现 `kind:"guard"`、`source:"node:node-a"`、`seq:109791` |
+| 4 | 服务器进入全局暂停 | `/api/admin/overview` 返回 `paused: true` |
+| 5 | 面板红色横幅写明规则、账号、任务 | `全局暂停：G4 · 账号 seq3 · 任务 g4-final — 账号已冻结，拒绝执行 ui_click` |
+| 6 | 只有人能恢复，且必须填说明 | `op:"resume"` + reason → `{"ok":true,"paused":false}` |
+
+### 顺带修的面板缺口
+
+横幅原来只拼了 `rule` 与 `detail`。
+**账号与任务明明在事件里（`account` / `taskId` 都有值），却没被用上。**
+04 §4.1 明确要求「写明触发的规则、账号、任务」。
+
+已补上，测试 `banner_names_rule_account_and_task` 钉住。
+反证：删掉那两行拼接 → `横幅里没有拼上「账号」`。
+
+### 复现步骤（完整可复制）
+
+```bash
+# 1. 全局暂停（制造「入队后冻结」的时序）
+POST /api/admin/control  {"op":"pause","reason":"..."}
+
+# 2. 入队写任务（此时未冻结，能过 validate_task）
+POST /api/admin/tasks
+  {"id":"g4-final","account":"seq3","kind":"daily",
+   "actions":[{"do":"ui_click","selector":"[...]"}]}
+
+# 3. 冻结该账号
+POST /api/admin/accounts
+  {"alias":"seq3","nodeId":"node-a","envId":"...","frozen":true}
+
+# 4. 恢复全局，让节点领这条已冻结账号的任务
+POST /api/admin/control  {"op":"resume","reason":"..."}
+
+# 5. 观察：任务 blocked / rule=G4 / paused=true / 面板红幅
+# 6. 人工恢复（必须带理由）
+POST /api/admin/control  {"op":"resume","reason":"验证完成，恢复运行"}
+```
 
 ---
 

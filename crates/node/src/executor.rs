@@ -235,6 +235,9 @@ impl Executor {
     pub async fn run_task(
         &self,
         task: &Task,
+        // ??????????????????? ??
+        // ???????????????G4 ????
+        frozen: bool,
         alias: &str,
         env_id: &str,
         guard: &mut Guard,
@@ -269,7 +272,7 @@ impl Executor {
         };
 
         for (idx, action) in task.actions.iter().enumerate() {
-            if let Err(hit) = guard.check(action, false) {
+            if let Err(hit) = guard.check(action, frozen) {
                 let state = if hit.is_critical() {
                     TaskState::Blocked
                 } else {
@@ -1396,5 +1399,143 @@ mod tests {
         assert!(status_from_panel(r#"{"renown":3.5,"progress":"7"}"#).is_none());
         assert!(status_from_panel("页面还在加载").is_none());
         assert!(status_from_panel("").is_none());
+    }
+
+    /// 护栏必须在**执行之前**检查。顺序反了就是真事故。
+    ///
+    /// 这条钉的是 `run_task` 里的两行相对位置：
+    ///
+    /// ```text
+    /// for (idx, action) in task.actions.iter().enumerate() {
+    ///     if let Err(hit) = guard.check(action, false) { ... return Outcome { ... } }   // ← 先查
+    ///     let step_result = self.execute(...).await;                                    // ← 后做
+    /// ```
+    ///
+    /// **为什么值得单独一条测试**：`restore` 那类清档命令一旦漏过护栏，
+    /// 后果是不可逆的丢档。而「先查后做」这个顺序在代码里只是两个相邻语句，
+    /// 谁为了「把日志打全一点」把 execute 提到 check 之前，编译器不会报错，
+    /// 测试也不会红 —— 除非有这条。
+    ///
+    /// 断言方式：取 `for (idx, action)` 到第一次 `self.execute(` 之间的源码，
+    /// 要求 `guard.check` 出现在这段里。这比数行号稳（加注释不会让它红），
+    /// 又比「跑一遍看结果」快（不需要真浏览器）。
+    #[test]
+    fn guard_runs_before_any_action_executes() {
+        let src = include_str!("executor.rs");
+        let loop_at = src
+            .find("for (idx, action) in task.actions.iter().enumerate()")
+            .expect("找不到逐动作执行的循环 —— 循环写法变了就要同步改这条测试");
+        let exec_at = src[loop_at..]
+            .find("self\n                .execute(")
+            .or_else(|| src[loop_at..].find("self.execute("))
+            .expect("找不到 execute 调用");
+        let window = &src[loop_at..loop_at + exec_at];
+
+        assert!(
+            window.contains("guard.check(action"),
+            "护栏检查没有出现在「执行动作」之前。\n\
+             这是清档事故的防线：顺序反了，restore 会先打到浏览器再被拦，等于没拦。\n\
+             实际 window:\n{window}"
+        );
+    }
+
+    /// G4 必须在节点侧真能触发 —— `frozen` 要从服务器一路传到 `guard.check`。
+    ///
+    /// **这条钉的是一个真实缺口**（2026-12-07 发现）：
+    /// 节点侧 `guard.check(action, frozen)` 的第二个参数原本**写死成 `false`**，
+    /// 因为 `Task` 结构里没有这个字段、`ServerMsg::Task` 也不带。
+    /// 结果 G4 在节点侧永远不触发。
+    ///
+    /// 服务器侧 `validate_task` 虽然会拦，但那是在**入队时**判的。
+    /// 如果账号是在任务入队**之后**才被冻结，这条任务照样会跑到浏览器上执行写操作 ——
+    /// 冻结形同虚设。
+    ///
+    /// 断言三件事，缺一条这个洞就还在：
+    /// 1. `run_task` 有 `frozen` 参数
+    /// 2. `guard.check` 用的是它，不是字面量 `false`
+    /// 3. `handle_task` 与 `link.rs` 都把它传下来了
+    #[test]
+    fn frozen_flag_reaches_the_guard() {
+        let exec_src = include_str!("executor.rs");
+        assert!(
+            exec_src.contains("frozen: bool"),
+            "run_task 必须接收 frozen 参数"
+        );
+        // **不能直接扫 include_str! 找 `guard.check(action, false)`** ——
+        // 这条断言自己的文字里就含那个串，扫到自己，永远红。
+        // 这个坑在这个项目已经踩到第四次（前三次：文档守卫识别不出常量表、
+        // 发布校验扫到自己的注释、架构守卫扫到自己）。
+        //
+        // 改成只看「真正以 if let 开头的调用行」，注释和字符串都不匹配。
+        let real_calls: Vec<&str> = exec_src
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| l.starts_with("if let Err(hit) = guard.check(action"))
+            .collect();
+        assert!(
+            !real_calls.is_empty(),
+            "找不到真正的 guard.check 调用行 —— 循环写法变了就要同步改这条测试"
+        );
+        for line in &real_calls {
+            assert!(
+                line.contains("frozen"),
+                "guard.check 的调用行写死了其它值：{line}\n\
+                 必须是 frozen —— 写死 false 的话 G4 在节点侧永远不触发"
+            );
+        }
+
+        let link_src = include_str!("link.rs");
+        assert!(
+            link_src.contains("frozen: bool"),
+            "handle_task 必须接收 frozen"
+        );
+        assert!(
+            link_src.contains("run_task(task, frozen,"),
+            "handle_task 必须把 frozen 传给 run_task"
+        );
+        assert!(
+            link_src.contains("frozen,"),
+            "link.rs 从 ServerMsg::Task 解出 frozen 后要往下传"
+        );
+    }
+
+    /// 服务器必须真的下发 frozen，否则节点收到的永远是默认 `false`。
+    #[test]
+    fn server_sends_the_frozen_flag() {
+        let api_src = include_str!("../../server/src/api.rs");
+        assert!(
+            api_src.contains("ServerMsg::Task { task, frozen }"),
+            "服务器下发任务时要带 frozen 字段"
+        );
+        assert!(
+            api_src.contains("read_only"),
+            "frozen 的值要来自账号的 read_only"
+        );
+
+        let common_src = include_str!("../../common/src/lib.rs");
+        assert!(
+            common_src.contains("frozen: bool"),
+            "ServerMsg::Task 里必须有 frozen 字段"
+        );
+    }
+
+    ///
+    /// 补的是上一条的另一面：检查在执行前，但检查失败后如果只是 `continue`，
+    /// 后面的动作照样会跑 —— 而 `restore` 之后往往紧跟一个 `y` 确认，
+    /// 那才是真正落刀的动作。
+    #[test]
+    fn guard_rejection_returns_instead_of_continuing() {
+        let src = include_str!("executor.rs");
+        let at = src
+            .find("if let Err(hit) = guard.check(action")
+            .expect("找不到 guard.check 的 Err 分支");
+        // 取这之后的 900 字符，足够覆盖整个 Err 块
+        let tail = &src[at..(at + 900).min(src.len())];
+        assert!(
+            tail.contains("return Outcome"),
+            "护栏拒绝后必须 `return Outcome`，不能 `continue`。\n\
+             否则 restore 被拦了，后面紧跟的 `y` 确认还是会执行 —— 那才是落刀那一下。\n\
+             实际:\n{tail}"
+        );
     }
 }

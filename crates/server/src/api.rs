@@ -273,10 +273,20 @@ async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String
             NodeMsg::Claim => {
                 let max_actions = st.store.policy().max_actions_per_task;
                 let task = st.store.claim_for_node(&node_id, now, max_actions);
+                // 冻结状态由服务器下发：节点不认识账号表，自己查不到。
+                // 这一步不能省 —— 节点侧 G4 靠它才能真触发。
+                let frozen = task
+                    .as_ref()
+                    .and_then(|t| st.store.account(&t.account))
+                    .map(|a| a.read_only)
+                    .unwrap_or(false);
                 if let Some(t) = &task {
-                    tracing::info!(node = %node_id, task = %t.id, account = %t.account, "下发任务");
+                    tracing::info!(
+                        node = %node_id, task = %t.id, account = %t.account,
+                        frozen, "下发任务"
+                    );
                 }
-                let reply = ServerMsg::Task { task };
+                let reply = ServerMsg::Task { task, frozen };
                 if let Ok(t) = serde_json::to_string(&reply) {
                     if socket.send(Message::Text(t.into())).await.is_err() {
                         break;
