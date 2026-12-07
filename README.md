@@ -212,6 +212,115 @@ LiteLLM 的 router 会当成同一模型的两个 deployment：平时分流，�
 
 模型碰不到键盘：它只能从封闭的 11 种动作里挑，且必须先过 `validate_task`。
 
+## 还没做
+
+> 这一节在 2026-12-07 的 README 重构里被误删，现在从 git 历史恢复。
+> 它是**待办的唯一记录处**——主线卡在哪、哪几份脚本等核实、哪两条预期等真号回答。
+> 删掉它等于把这些欠账藏起来，所以下面保留原文，只在需要时追加进展。
+
+
+- 脚本库目前是 JSON（`playbooks/*.json`），不是 YAML。
+- 游戏主线的具体脚本：需要按攻略逐个实测补齐。
+- **细粒度脚本：函数名已核对完，执行效果还没验。** `market-refresh-steps` / `valuable-sell-steps` /
+  `expedition-collect-steps` 三份里的 11 个 `__cor3*` 名字，2026-12-06 已在 seq1 真号页面上
+  逐个核对过——**名字全对，但参数形状错了 8 个**（接单只传了单号、卖货全按无参调用、
+  `__cor3CollectAll` 其实要远征 ID 而不是「收全部」）。三个 bug 都修了，并加了硬拦截
+  （`HELPER_MIN_ARGS` + `check_helper_args`），少传参数现在会在 `--check` 和任务执行两处被拒，
+  不再发出畸形 WS 帧后静默成功。
+  它们仍标着 `pending`、总管不派——拦路的东西变了：从「名字没核」变成「**执行效果没验**」。
+  这三份都有接单/卖货/收取这类写操作，而硬约束是不对真实账号执行写操作。
+  解禁条件：在真号上手工下发一次，确认账本真的动了，再把名字从 `pending` 删掉。
+  现在在跑的仍然是 6 个 `ext_trigger` 脚本那一套（刷新市场、接单、解任务、收远征全在扩展里跑）。
+- **两条预期等着真号上的一句话。** ①`valuable-seller` 卖完 30 秒后读到的余额是不是**当场**涨了
+  （不是的话，这条预期得改成「下一次 `auto-jobs` 之后再比」）；②`collect-all` 收远征与佣兵到底
+  给不给余额（给才配得一条 `credits > before`，不给就永远不写）。两件都只能上真号看，
+  所以现在都没写死：卖的那条已经写了（它本来就该涨），收的那条空着。
+  **2026-12-07 进展**：②的技术障碍已拆掉——调度器的 `collect-all` 补了 `ObserveStatus`，
+  回执从此带 `credits`、账本会记 delta。**下一步只需让它跑几轮，然后看账本里
+  `collect-all` 那些行的 `delta` 是不是恒为 0**：恒为 0 就是「不给余额」，
+  有正数就是「给」。这个问题不再需要人盯着，数据自己会说话。
+
+### 主线卡在哪（2026-12-06 实测）
+
+三个 A 机环境都开着，CDP 直连读到的真实状态：
+
+| 号 | 系统版本 | 余额 | 名望 | 主线阶段 |
+|---|---|---|---|---|
+| seq1 | **3.02** | 21,173 | 10.45 [90/200] | `sv2.stage=os` 未过（11-10 起没动） |
+| seq2 | **3.01** | 3,600 | 10 [0/200] | `sv2.stage=os` 未过（11-09 起没动） |
+| seq3 | **3.02** | 23,986 | 10.525 [105/200] | `sv2.stage=os` 未过（11-09 起没动） |
+
+- **seq2 的 3.01 是真缺口**：市场要求 3.02，它连单都接不了。升法见
+  `docs/03-GAME-DOMAIN-KNOWLEDGE.md`「B 机 seq4/seq6 systemVersion 3.01 → 3.02」——
+  游戏内 CORIE Browser 访问 `corietech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
+- 三个号余额都在涨（扩展在接单），但 `system-flow-progress` 从 11-09/11-10 起就没更新过，
+  说明**扩展只赚钱、不推主线**。主线推进目前在系统里没有任何自动化路径。
+- 唯一验收口径（`svc-corie.cor3.gg/api/launcher/ranks/current` → `type = the_pillar`）仍然 401：
+  页面里确实有 `cor3_access_token`（1819 字符 JWT），但直接拿它调接口回 `Invalid access token`，
+  `/api/users/me` 回 400。说明那个 token 不是这个接口要的，验收通道仍未打通。
+
+### 三个 blocked 账号的真正原因（2026-12-06 总管自己诊断出来的）
+
+接通网关后跑第一轮总管，它拒给 seq1/seq2/seq3 排任务，理由是：
+
+> 三者最近一次监视任务都是 `observe_shot` 在第 1 步报「调试命令 Page.captureScreenshot 超时（20 秒）」，
+> 页面状态未知，需要先恢复可视化观察通道再排任务。
+
+这是**观察通道坏了**，不是游戏坏了。三个号都在 A 机，而 `node-a` 当时 `online=false`
+（`lastSeen` 停在 12-06 20:06）；`node-b` 是在线的。
+
+**2026-12-07 已修掉根因，两层**（细节见 `CHANGELOG.md` 里 12-07 那几条）：
+
+1. **不再判死任务**：截图失败记 `screenshot-failed` 后继续，不再让 `no_progress` +1。
+   原来失败一次就 `failed`，连三次 `blocked`（G9）——这就是三个号卡死的链条。
+2. **不再挂起**：真因是页面 `visibilityState = hidden`（BitBrowser 放后台），
+   Chromium 不为隐藏页面合成新帧，而 `captureScreenshot` 默认要等「下一帧」，
+   于是随机挂到超时。改成 **`Page.startScreencast` 等一帧**（浏览器主动推流，不等索取），
+   实测 273/222/220ms，连发 6 次全过、最慢 6.1 秒。
+   超时也从统一 20 秒拆成「普通命令 20 / 截图 45」，只放宽截图那一档。
+
+**仍需人工做的部分**：
+
+- 把 **A 机的 cor3-node 进程拉起来**（`lastSeen` 要能刷新到当前时间）；
+- 起来后手工发一条 `observe_shot` 任务，确认能出图（下面这条命令就是）。
+
+```bash
+curl -X POST http://127.0.0.1:27070/api/admin/tasks \
+  -H "Authorization: Bearer $COR3_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"shot-1","requestKey":"seq1/manual/shot-1","account":"seq1","kind":"observe",
+       "actions":[{"do":"observe_status"},{"do":"observe_shot","tag":"smoke"}]}'
+```
+
+- 确认出图后，账号还在 `blocked` 的话用 `/api/admin/control` 的 `revoke` 清掉，或者等它自然恢复
+  （`TaskState::Done` 会把 `no_progress` 清零，状态也会回 `idle`）。
+
+**还没解释的**：为什么窗口会在后台变成 `hidden`。screencast 让截图不再依赖可见性，
+所以这一条不影响功能，但如果哪天需要做「真实点击某处」这类依赖可视坐标的操作，
+隐藏窗口的坐标可能对不上——那时再查 BitBrowser 的窗口摆放策略。
+
+### 接网关之后要盯的三件事
+
+1. **预算闸**：`COR3_PLANNER_DAILY_LIMIT` 默认 48 次/天，按「一次总管运行」计数。
+   网关层的 `max_budget` 需要 PostgreSQL 才生效（见 `docs/GATEWAY.md` 的说明），
+   所以真正管钱的是这个闸。
+2. **调度器与总管并存**：`COR3_SCHEDULER` 与 `COR3_PLANNER` 是两条独立的路，
+   同时开会各派各的。第一次试点时先 `pause` 调度器，只看总管产出，确认口径再放开。
+3. **节点在线与否决定风险**：`node-b` 在线时，调度器派的 `collect-all` / `refresh-markets`
+   会**真的写账号**。没盯着的时候宁可先 `paused=true`。
+
+### expect 的 `than: "before"` 现在有明确口径
+
+判定基准是**本任务开始那一刻**的余额（`TaskRow.before_credits`，在 `claim_for_node`
+转 `running` 时快照），不是账号上一次任务的读数。
+
+这两者差得很远：`valuable-seller` 每 6 小时跑一次，中间的 `auto-jobs` 可能已经赚了几千 CR。
+拿旧读数当基准，卖货会因为「余额比几小时前高」被判达标，而涨的钱其实与卖货无关。
+**看账本时别只看 `met`**：一条 `met: true` 只说明「余额比本任务开始时多了」，
+不说明「是这件事赚的」。真要归因，得对着 `delta` 与同期别的任务一起看。
+
+老任务（`e595768` 之前入队的）没有这个字段，判定会退回旧口径——退回去至少不比以前差，
+但那些任务的 `met` 可信度低，别用它们下结论。
+
 ## 常见问题
 
 **节点连不上服务器** —— 先看 `--check` 的「服务器端口可达」，再看两边的 `COR3_REGISTER_CODE` 是否一致。

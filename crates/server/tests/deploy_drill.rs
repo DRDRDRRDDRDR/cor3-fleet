@@ -356,3 +356,32 @@ fn env_scanner_sees_names_in_const_tables() {
         );
     }
 }
+
+/// README 里必须有「还没做」这一节。
+///
+/// 这条是**事故后补的**：2026-12-07 把 README 从 1894 行砍到 203 行那次，
+/// 「还没做」与「主线卡在哪」整段被误删且没人发现——它不在任何测试的射程里。
+/// 结果是最该被看见的欠账（seq2 的 3.01 缺口、三份待核实脚本、两条待真号回答的预期）
+/// 从门面上消失了，直到第二天翻 git 历史才找回来。
+///
+/// 只钉「标题在」，不钉具体条目：待办会随进展增删，写死内容会让每条都变成改测试的负担。
+/// 但几个关键小节的名字要留着——它们是欠账的分类，删掉分类等于让人重新想一遍该记什么。
+#[test]
+fn readme_keeps_the_todo_section() {
+    let readme = read("README.md");
+    assert!(
+        readme.contains("## 还没做"),
+        "README 缺「还没做」——那是待办的唯一记录处，删掉等于把欠账藏起来"
+    );
+    for sub in ["### 主线卡在哪", "### 接网关之后要盯的三件事"] {
+        assert!(
+            readme.contains(sub),
+            "README 缺小节「{sub}」——它记的是主线缺口与上线后要盯的事，不能跟着重构一起没"
+        );
+    }
+    // 「还没做」里至少要提到那几份等现场核实的脚本，否则这一节就空了
+    assert!(
+        readme.contains("market-refresh-steps") || readme.contains("valuable-sell-steps"),
+        "「还没做」里没提任何待核实的脚本，这一节可能只剩个空壳"
+    );
+}
