@@ -210,6 +210,83 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
 但**「回车之后发生什么」没有在真号上验证过**——那是写操作。
 
+## seq2 为什么没进服务器列表：界面正常，但数据层缺一块（2026-12-08 实测）
+
+### 侦察方法
+
+seq2 与 seq1 各截图一次 + 读 `ui_components` + 读 `versions`。**全程只读，没点任何按钮。**
+
+- seq2 截图：`data/evidence/2026-12-08/ui-seq2-171726.png`
+- seq1 截图：`data/evidence/2026-12-08/ui-seq1-171759.png`
+
+### 界面本身是「正常」的，不是卡加载
+
+seq2 的桌面完整渲染：余额 3,600 CR、进度 `[0/200]`、段位 FOUNDATION、
+任务栏 12 项齐全（BROWSER / RADIO / WEATHER / NETWORK_MAP / CODEX /
+DISK_READER / MESSENGER / UPDATER / NOTEBOOK / TERMINAL / EXPEDITIONS + 1 个 ID 项）。
+
+**没有任何「加载中」「错误」「重连」的痕迹。** 所以不是网络卡住、不是页面没渲染。
+
+### 组件对比：seq2 多的全是窗口，少的是三项 UI 状态
+
+| 方向 | 内容 |
+|---|---|
+| seq2 有 · seq1 无（46 项） | 全是 `Application-BROWSER` / `Application-UPDATER` / `PatchNote*` —— 就是「浏览器 + Updater 窗口开着」 |
+| seq1 有 · seq2 无（4 项） | `ShortcutIndicatorContentUpdated` / `TabBarItemIsCountMessenger` / `TabBarItemDecision` / `InfoTooltipText` |
+
+**关键否定**：`TabBarItemDecision` 只有 seq1 有，**seq3 也没有** ——
+而 seq3 的 `ServerTypeMap` 有 6 个服务器、systemVersion 是 3.02。
+所以**它不可能是进服务器列表的必要条件**，只是个临时 UI 状态。
+
+### 真正的差异在数据层，不在界面
+
+| 项 | seq1 | seq2 | seq3 |
+|---|---|---|---|
+| `__cor3ServerTypeMap` | 6 个服务器 | **键不存在** | 6 个服务器 |
+| `__cor3LastMarketId` | 有 | **无** | 有 |
+| 市场函数（`__cor3RefreshMarket` 等） | 有 | **有** | 有 |
+
+**seq2 的市场函数全都在**（`__cor3RefreshAllMarketsSequential`、`__cor3RequestMarket`、
+`__cor3IsMarketUnreachable` 等 23 个），说明扩展加载正常。
+
+**缺的是数据：`__cor3ServerTypeMap` 这个键在 `window` 上根本不存在。**
+
+### 结论：这不是「界面要人点一下」的问题
+
+三条判断依据：
+
+1. **界面完整**：没有加载层、没有错误提示、没有重连按钮
+2. **扩展完整**：市场函数 23 个全在
+3. **只缺数据**：`ServerTypeMap` 与 `LastMarketId` 两个键不存在
+
+`ServerTypeMap` 是**从服务器拉回来的数据**（6 个 CEDRT 服务器的名字与防御率），
+不是本地算出来的。它不存在说明 **seq2 从未成功完成过一次「拉取服务器列表」的请求**。
+
+### 为什么可能一直失败
+
+seq2 的 `system-flow-progress` 是：
+
+```json
+{"sv2":{"stage":"os","completed":false,"updatedAt":"2026-11-09T15:26:16.343Z"}}
+```
+
+`updatedAt` 停在 **2026-11-09**，而 seq3 是同时刻（`15:26:22`，晚 6 秒）但 seq3 已经升到 3.02。
+**说明 11-09 那天三个号一起走到这一步，seq3 过去了，seq2 没有。**
+
+### 下一步该试什么（按可行性）
+
+| 动作 | 为什么 | 风险 |
+|---|---|---|
+| 先打开 `TabBarItem-NETWORK_MAP`，读它的界面 | 服务器列表就在这个应用里；如果它显示「未连接」，方向就锁定了 | 只读，无风险 |
+| 对比 seq1 的 NETWORK_MAP 界面 | 看「已连接」与「未连接」的差异 | 只读 |
+| 若 NETWORK_MAP 里有「连接」按钮 | 那才是真正需要点的入口 | 属写操作，需人在旁 |
+
+**不要再做的事**：
+
+- ❌ 调 `systemVersion` —— 没有任何证据表明它可独立调节
+- ❌ 用 `helper_call __cor3ServerTypeMap` 读 —— 它是值不是函数，会抛错并被计成 `unknown`，连几次把账号推进 `blocked`（我这次就把好的 seq1/seq3 推进去了）
+- ❌ 猜「点某个按钮就能好」—— 先看 NETWORK_MAP 实际显示什么
+
 ## seq2 接不了单的真因：ServerTypeMap 是空的（2026-12-08 决定性实测）
 
 **这一节回答了「seq2 到底缺什么」，结论与 systemVersion 的关系需要重新理解。**
