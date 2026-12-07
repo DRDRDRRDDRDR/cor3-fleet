@@ -78,11 +78,31 @@ if (missing.length) {
 }
 console.log(`\n✓ 全部 ${unique.length} 个特征都在二进制里，与源码一致`);
 
-// ---- 摘要 ----
+// ---- 摘要 + 与 SHA256SUMS.txt 对账 ----
 const buf = fs.readFileSync(zip);
-const sha = require('crypto').createHash('sha256').update(buf).digest('hex').toUpperCase();
+const crypto = require('crypto');
+const sha = crypto.createHash('sha256').update(buf).digest('hex').toUpperCase();
 console.log('SHA256:', sha);
 console.log(`大小: ${(buf.length / 1024 / 1024).toFixed(2)}MB`);
+
+// 同目录若有 SHA256SUMS.txt，必须与实测值一致。
+// 这一步防的是「改了包却忘了更新摘要」——那种情况下发布页上写的是旧值，
+// 下载者照着校验会报不一致，看着像文件被篡改，实际是发版方漏了一步。
+const sumsPath = path.join(path.dirname(zip), 'SHA256SUMS.txt');
+if (fs.existsSync(sumsPath)) {
+  const line = fs.readFileSync(sumsPath, 'utf8').trim();
+  const declared = (line.split(/\s+/)[0] || '').toUpperCase();
+  if (declared !== sha) {
+    console.error(`\nSHA256SUMS.txt 与实测不一致：`);
+    console.error(`  文件里写的: ${declared || '(空)'}`);
+    console.error(`  实际算出来: ${sha}`);
+    console.error('说明包改过但摘要没更新，下载者会以为文件被篡改。重新跑 pack-release.cjs。');
+    process.exit(1);
+  }
+  console.log('✓ SHA256SUMS.txt 与实测一致');
+} else {
+  console.log('（同目录没有 SHA256SUMS.txt，跳过对账）');
+}
 
 // 清理
 fs.rmSync(tmp, { recursive: true, force: true });

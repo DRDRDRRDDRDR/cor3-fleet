@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const OUT = path.join(ROOT, 'dist', 'release');
@@ -105,12 +106,34 @@ for (const f of ['config.yaml', '.env.example']) {
   fs.copyFileSync(path.join(ROOT, 'gateway', f), path.join(stage, 'gateway', f));
 }
 
-// ---- 3) 压缩 + 摘要 ----
-// 用 PowerShell 的 Compress-Archive 太重，这里走系统 tar 的 zip 模式不通用，
-// 直接用 node 自带能力没有 zip，所以让调用方压。这里给出待压缩目录与建议命令。
-console.log(`已组装: ${stage}`);
-console.log('接下来压缩（PowerShell）：');
-console.log(`  Compress-Archive -Path "${stage}" -DestinationPath "${stage}-win-x64.zip" -Force`);
-console.log('');
-console.log('压完务必验证二进制里有没有本次新增的功能：');
-console.log('  见 scripts/verify-release.cjs');
+// ---- 3) 压缩 ----
+// Node 没有内置 zip，Windows 上调用 PowerShell 的 Compress-Archive；
+// 非 Windows 走 zip 命令。**压完立刻算摘要并写 SHA256SUMS**，
+// 不让"手动补一步"成为可能漏掉的环节。
+// crypto 与 execFileSync 在文件顶部已经 require 过，这里不重复声明。
+const zipName = `cor3-fleet-${VERSION}-win-x64.zip`;
+const zipPath = path.join(OUT, zipName);
+fs.rmSync(zipPath, { force: true });
+
+if (process.platform === 'win32') {
+  execFileSync('powershell', ['-NoProfile', '-Command',
+    `Compress-Archive -Path '${stage}' -DestinationPath '${zipPath}' -Force`], { stdio: 'pipe' });
+} else {
+  execFileSync('zip', ['-qr', zipPath, path.basename(stage)], { cwd: OUT, stdio: 'pipe' });
+}
+
+const buf = fs.readFileSync(zipPath);
+const sha = crypto.createHash('sha256').update(buf).digest('hex');
+console.log(`\n已打包: ${zipPath}`);
+console.log(`  大小: ${(buf.length / 1024 / 1024).toFixed(2)}MB`);
+console.log(`  SHA256: ${sha}`);
+
+// SHA256SUMS 用 sha256sum 的通用格式：`<小写 hex>  <文件名>`
+// （两个空格是 GNU coreutils 的约定，`sha256sum -c` 认这个格式，
+//   PowerShell 的 Get-FileHash 不认文件、只认单个路径，所以文档里两种写法都给。）
+const sumsPath = path.join(OUT, 'SHA256SUMS.txt');
+fs.writeFileSync(sumsPath, `${sha}  ${zipName}\n`, 'utf8');
+console.log(`  摘要已写入: ${sumsPath}`);
+
+console.log('\n下一步（必须跑，不过不能发）：');
+console.log(`  node scripts/verify-release.cjs ${zipPath}`);
