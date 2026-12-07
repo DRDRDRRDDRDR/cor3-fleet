@@ -1,0 +1,33 @@
+{
+  "note": "主线·打开更新器（只读侦察版）。2026-12-08 在 seq2 真号上实测过：点 TabBarItem-UPDATER 能打开 # 更新器 窗口，读出 29 个 Updater 相关组件与更新说明正文，截图落在 data/evidence/2026-12-08/upd-probe-1-163912.png。**这份脚本刻意不含任何确认/执行/安装按钮**：Updater 里根本没有密码输入框（整页唯一的 Input 是背景浏览器的 AddressBarInput），所以我原先设想的「输入密码→执行更新」这一步在本号上不存在。这份脚本只做一件事——把更新器当前显示什么记录下来，供人判断下一步该点哪里。等真正确认了升级动作再补后半段。",
+  "pending": [
+    "ui:更新器里到底有没有可点的「执行更新」按钮",
+    "ui:UpdaterApplicationVersionTrigger 下拉后列表长什么样",
+    "ui:点更新后会不会二次确认、会不会真的改 systemVersion"
+  ],
+  "steps": [
+    {
+      "do": "observe_status"
+    },
+    {
+      "do": "ui_click",
+      "selector": "[data-component-name=\"TabBarItem-UPDATER\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 2500
+    },
+    {
+      "do": "observe_page",
+      "fields": ["ui_components"]
+    },
+    {
+      "do": "observe_page",
+      "fields": ["text"]
+    },
+    {
+      "do": "observe_shot",
+      "tag": "updater-opened"
+    }
+  ]
+}

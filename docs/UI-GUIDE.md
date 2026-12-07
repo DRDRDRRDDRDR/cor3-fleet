@@ -210,26 +210,89 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
 但**「回车之后发生什么」没有在真号上验证过**——那是写操作。
 
-## seq2 的系统版本升级（3.01 → 3.02）
+## Updater 应用的真实界面（2026-12-08 实测）
 
-背景：市场要求 3.02，seq2 停在 3.01，连单都接不了。升法见
-`03-GAME-DOMAIN-KNOWLEDGE.md`：游戏内 CORIE Browser 访问 `coretech.corie`，
-装 CST-HR23 Rev.B 的 v.1.16.05 固件。
+**这一节推翻了我之前两处错误判断，先看结论再看细节。**
 
-**已验证的部分**（只读）：
-1. `TabBarItem-BROWSER` 存在且可见，点击能打开浏览器；
-2. `AddressBarInput` 能聚焦，能用真实键盘输入 `coretech.corie`；
-3. 输入过程中页面 URL 保持 `os.cor3.gg`，不产生任何游戏状态变化。
+### 实测做了什么
 
-**没验证的部分**（写操作，需要人在旁）：
-4. 回车之后会不会真的导航；
-5. `coretech.corie` 页面长什么样、固件列表的选择器是什么；
-6. 安装固件会不会有二次确认、装完版本号怎么刷新。
+在 seq2 真号上：点 `TabBarItem-UPDATER` → 等 2.5 秒 → 读 `ui_components` 与 `text` → 截图。
+**全程只读，没点任何确认/执行按钮。**
 
-**因此没有把升级脚本放进 `playbooks/`。**
-`pending` 这个机制只接受 `__cor3*` 函数名（它表达的是「这个扩展函数没核实过」），
-表达不了「这个界面流程没验证」——硬塞进去会被 `check_pending` 拒掉。
-这份侦察结论放在这里，等人确认第 4–6 步之后再写正式脚本。
+任务 `upd-probe-1`，4 步全 done。
+截图：`data/evidence/2026-12-08/upd-probe-1-163912.png`
+
+### 真实组件清单（29 个 Updater 相关）
+
+```
+Application-UPDATER                  应用窗口本体
+UpdaterApplication                   窗口容器
+UpdaterApplicationTop                顶部条
+UpdaterApplicationTopRight           右上角
+UpdaterApplicationVersionTrigger     版本下拉（当前 3.104.9）
+ChamferedTabs / ChamferedTab         两个 tab：更新历史 / 更新器
+UpdaterPatchNote                     更新说明容器
+UpdaterPatchNoteContent              说明正文
+PatchNoteHeader / Title / Date       标题区
+PatchNoteSubtitle                    副标题
+PatchNoteTextBlock                   正文段
+PatchNoteFeatureBlock                特性块
+PatchNoteChangeGroup*                变更分组（Header/Icon/Name/Line）
+```
+
+### 推翻的第一件事：Updater 里没有密码输入框
+
+**整页唯一的 Input 是 `AddressBarInput`**，那是背景浏览器留下的，不属于 Updater。
+Updater 自身只有一个 `UpdaterApplicationVersionTrigger`（版本下拉）和一个更新说明区。
+
+所以「Aurana 给一个密码，用它打开 Updater 执行更新」这个说法**在本账号上不成立**。
+可能是：
+- 那个密码用在别处（不是 Updater）；
+- 或者这一步已经被游戏改版去掉了；
+- 或者只在特定条件下（完成某个前置任务后）Updater 才显示密码框。
+
+**在没有新的现场证据之前，不要照那句攻略去找密码框。**
+
+### 推翻的第二件事：版本号不是 3.01/3.02，是 3.104.9
+
+界面上 `UpdaterApplicationVersionTrigger` 显示 **`3.104.9`**，
+更新说明标题是 `Update 3.104.9`、日期 `03.11.2026`，
+内容是 `Continue Act 3 with "Herald's Trail"`（Quest 305）。
+
+**`3.104.9` 与 `3.01` / `3.02` 不是同一个编号体系。**
+前者是游戏客户端版本（COR3 OS 的发行版号），后者是
+`localStorage['system-flow-progress']` 里的阶段标记（`sv2.stage=os`）。
+
+**这两个是不同的东西，我之前把它们混成一件事了。**
+
+### 与市场拦截的关系待查
+
+`03-GAME-DOMAIN-KNOWLEDGE.md` 说 seq4/seq6 因为 `systemVersion 3.01 < 3.02` 被市场拒。
+但 seq2 现在 Updater 显示 3.104.9 —— 如果那真是 systemVersion，它早该过 3.02 了。
+
+**所以要么：**
+- 市场看的是另一个字段（不是 Updater 显示的这个）；
+- 要么 `systemVersion` 记在别处，需要通过别的方式读。
+
+**下一步该做的**：直接读 `__cor3SystemVersion` 的真实返回值
+（上一轮试过 `helper_call __cor3SystemVersion` 但任务停在 queued，
+因为那时 `ext_trigger` 的返回值还没进 result，已在本轮修好）。
+
+### 已确认可用的组件选择器
+
+| 用途 | 选择器 |
+|---|---|
+| 打开 Updater | `[data-component-name="TabBarItem-UPDATER"]` |
+| 关 Updater | `close-app-btn`（在 `Application-UPDATER` 内部） |
+| 版本下拉 | `[data-component-name="UpdaterApplicationVersionTrigger"]` |
+| 更新说明正文 | `[data-component-name="UpdaterPatchNoteContent"]` |
+| 切 tab | `[data-component-name="ChamferedTab"]`（两个，按顺序） |
+
+## 旧的「输入地址栏升级」路径（已作废）
+
+> 下面这段是 2026-12-07 写的，**已被上面的实测推翻**。
+> 保留是因为它记录了「怎么走到错误结论」的过程，对以后判断有参考价值。
+
 
 ## 顺手发现的东西
 
