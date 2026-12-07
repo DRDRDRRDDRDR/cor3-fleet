@@ -1,0 +1,144 @@
+name: Release
+
+# 打 tag（v*）时自动：构建 → 打包 → 校验 → 发 GitHub Release。
+#
+# 为什么要有这个：在此之前，发布是一串手工步骤（构建、打包、校验、上传、写 notes），
+# 全靠人记得跑。2026-12-07 就出过两次「Release 里的二进制比源码旧」——
+# 第一次落后三小时，第二次落后六个功能提交。两次都是事后核对才发现的。
+#
+# 这个 workflow 把「发版」变成推一个 tag 就完事，人不会再漏步骤。
+# 但**构建出来的东西仍然要走 verify-release.cjs**：它能证明二进制里
+# 确实含着当前源码的新功能，这是「构建成功」证明不了的。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（必须已存在，如 v0.2.0）'
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  release:
+    # 发布物是 Windows x64 可执行文件，必须在 Windows 上构建 ——
+    # Linux 交叉编译出来的 exe 我们没在这台机器之外验证过能不能跑，
+    # 而这个项目的用户全在 Windows 上。宁可用最直接的路径。
+    runs-on: windows-latest
+    permissions:
+      # 发 Release 与上传资产需要写权限；用内置 GITHUB_TOKEN，不引入额外密钥。
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 决定 tag
+        id: tag
+        shell: bash
+        run: |
+          # tag 推送时用 github.ref_name；手动触发时用输入
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            T="${{ github.event.inputs.tag }}"
+          else
+            T="${{ github.ref_name }}"
+          fi
+          echo "tag=$T" >> "$GITHUB_OUTPUT"
+          echo "将要发布: $T"
+
+      - name: 版本一致性检查
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        # tag 写 v0.2.0，Cargo.toml 也必须是 0.2.0。
+        # 对不上就别发 —— 否则用户下载到的包叫 0.2.0、里面跑起来自报 0.1.0，
+        # 或者更糟：标签是新的、内容还是旧的。
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          WANT="${TAG#v}"
+          echo "Cargo.toml 版本: $VER"
+          echo "tag 期望版本:   $WANT"
+          if [ "$VER" != "$WANT" ]; then
+            echo "::error::版本不一致：Cargo.toml 是 $VER，tag 是 $TAG"
+            exit 1
+          fi
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 跑测试
+        # 发布前必须绿。CI 的 test job 已经在 push 时跑过，
+        # 但那个是分支上的提交；tag 可能指向别的提交，所以这里再跑一遍。
+        run: cargo test --all
+
+      - name: Release 构建
+        run: cargo build --release -p cor3-server -p cor3-node
+
+      - name: 打包（含 SHA256SUMS）
+        run: node scripts/pack-release.cjs
+
+      - name: 校验二进制与源码一致
+        shell: bash
+        # 这一步是整个 workflow 的核心。它会：
+        # 1. 从源码抓所有动作名、观察字段、环境变量、服务器路由、manifest.json
+        # 2. 解开 zip，到两个 exe 的字节里逐个找
+        # 3. 缺一个就非零退出，并点名缺了什么
+        # 4. 顺带核对 SHA256SUMS.txt 与实际包是否一致
+        #
+        # 没有这一步，「构建成功」只能说明它编译过了，
+        # 不能说明这个 exe 就是当前源码编出来的。
+        run: |
+          set -euo pipefail
+          # 用「本次版本号」精确拼路径，不用 glob ——
+          # 万一 runner 上还留着别的版本的 zip，glob 会匹配到多个，
+          # verify 就可能验了错的那个，而日志里看不出区别。
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          ZIP="dist/release/cor3-fleet-${VER}-win-x64.zip"
+          test -f "$ZIP" || { echo "::error::找不到 $ZIP"; ls -la dist/release/; exit 1; }
+          node scripts/verify-release.cjs "$ZIP"
+
+      - name: 发布到 GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          ZIP="dist/release/cor3-fleet-${VER}-win-x64.zip"
+          test -f "$ZIP" || { echo "::error::找不到 $ZIP"; exit 1; }
+
+          # 已存在就删掉重发 —— 重跑同一个 tag 时不该因为资产同名而失败。
+          # 删的是「这一版」的 release，不影响别的版本。
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "已存在 $TAG 的 release，先删除重发"
+            gh release delete "$TAG" --yes --cleanup-tag=false
+          fi
+
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --notes "由 CI 自动构建并校验。二进制与源码一致性已由 scripts/verify-release.cjs 验证（含 SHA256SUMS 对账）。
+
+回执里的测试数与提交号见本次 workflow 日志。" \
+            "$ZIP" \
+            dist/release/SHA256SUMS.txt
+
+          echo "发布完成: $TAG"
+
+      - name: 上传产物（排查用）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # 失败时也能拿到 zip 与日志去查；成功时也没坏处。
+          name: release-${{ steps.tag.outputs.tag }}
+          path: |
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt
+          retention-days: 7
