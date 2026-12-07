@@ -5,6 +5,59 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-08 05:00 **解锁 NETWORK_MAP 差哪一步，逐条对照查清了：seq2 的 Aurana 对话停在 `10.11` 的「Will do」。**
+  **两侧对话差异（只读逐条比对）**：
+  | | seq2（锁着） | seq1（已解锁） |
+  |---|---|---|
+  | 最后一条玩家消息 | `Will do, thank you for your help.` `10.11.2026` | 同一条 + 后续全部 |
+  | 之后 Aurana 回复 | **没有** | 有，`18.11.2026` 起一大段 |
+  | `DialogCardCDecision` | **没有** | **有** |
+  | `MessageTemplates*` | **没有** | **有** |
+  | `ChamferedButton*` | **没有** | **有** |
+  截图 seq2 `data/evidence/2026-12-08/opt2-seq2-191831.png`；
+  seq1 `data/evidence/2026-12-08/msg3-seq1-191451.png`。
+  **那条解锁消息的原文（seq1，`18.11.2026`）**：
+  > Actually! Let me show you something. ... **I'm adding a NETWORK MAP to your system.**
+  **这就是开关本身**：不是等级、不是版本号、不是点 NETWORK_MAP 图标，
+  是 **Aurana 在对话里把工具发给你**。
+  **为什么 seq2 推不动**：它停在 Aurana 这段要求上 ——
+  > Go through all the files as thoroughly as possible, **find his profile in the DATABASE**,
+  > and **check the link he left in one of the screenshots**. **Please contact me after you do all that.**
+  三件事一件都没做，于是 Aurana 不会发下一条，NETWORK_MAP 永远不出现。
+  **`PERSON` 命令在哪 —— 最容易走错的地方（已上网核对 wiki 原文）**：
+  > Also, **locate Chris Tong's profile using the Database in Messenger.**
+  > Use the command: `PERSON Chris Tong`.
+  > **The actual command is `PERSON Christopher Tong`**
+  **它属于 Messenger 里的「DATABASE」对话（`CORIE 数据库` 机器人），不是终端。**
+  实测反证：seq2 终端 `help` 列出的是
+  `help / my ID / clear / sysinfo / scan / scp / connect / reboot / restore`
+  —— **里面没有 `PERSON`**。截图 `data/evidence/2026-12-08/term-seq2-193450.png`。
+  **三个新的操作坑（本轮实测踩到，都已加守卫测试）**：
+  1. **`open_app` 按 innerText 找中文显示名，认不出英文应用名。**
+     `{"do":"app_open","app":"TERMINAL"}` 报「桌面上找不到应用 TERMINAL」——
+     终端标题是中文「终端」，`innerText` 里没有 `TERMINAL`。
+     失败被记 `unknown`，**连几次把账号推进 `blocked`**（本轮 seq2 被推了两次）。
+     现在报错里直接写明「改用 ui_click + TabBarItem-XXX」。
+  2. **`ui_click` 给 `text` 点 Messenger 侧栏也会 not-found。**
+     侧栏是 `DialogCard` 结构，没有可直接点中的文字节点。
+     同样记 `unknown`、同样会推 blocked。
+  3. **`ui_components` 会截断且按名字去重。**
+     seq2 的 `total=121` 但 `items` 只有 120（`truncated=true`）；
+     浏览器与 Updater 开着时前 40 个名额被占，**Messenger 的 40 多个组件全被挤出可见范围**。
+     我一度据此判断「seq2 没有 Messenger 组件」，关掉窗口后全在。
+     **判据：看到 `truncated=true` 就不能断言「组件不存在」。**
+  **新增守卫测试三条**：
+  - `app_open_failure_tells_you_to_use_tabbar_selector` ——
+    报错必须提示改用 TabBarItem 选择器，且必须说清根因是 innerText；
+  - `ui_components_reports_truncation` —— 必须同时吐 `total` 与 `truncated`；
+  - 已有的 `taskbar_reports_lock_state_and_is_read_only` 继续守着锁定状态。
+  **反证**：把 `truncated` 改名 → 精确报「必须报 truncated ——
+  不报的话，看到 120 条会以为是全部，于是把被截断挤掉误判成组件不存在」。
+  测试 281 → **283**，零 warning、fmt 零差异、clippy 干净。
+  **双机状态**：A 机三号 idle；seq2 本轮被 unknown 推了两次 blocked，均已用
+  `POST /api/admin/control {"op":"unblock"}` 恢复（理由已留痕）。
+  B 机 node-b 仍 0.1.0 旧版。
+
 - 2026-12-08 04:30 **seq2 没进服务器列表的根因定死了：NETWORK_MAP 是锁住的。**
   不是卡加载、不是版本号、不是等级、不是 coretech 那条线。
   **决定证据来自新加的只读字段 `taskbar`** —— 逐项报告每个任务栏项的

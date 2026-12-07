@@ -287,6 +287,87 @@ NETWORK_MAP 锁着是**症状**，不是原因。
 - ❌ 调 `systemVersion` —— 它是随主线推进的结果，不是开关
 - ❌ 按等级/名望去推断解锁 —— seq3 同等级、已解锁，反证成立
 
+## 解锁 NETWORK_MAP 差哪一步：对话停在 `10.11` 的「Will do」（2026-12-08 逐条对照）
+
+### 两侧对话的差异（只读，逐条比对）
+
+| | seq2（锁着） | seq1（已解锁） |
+|---|---|---|
+| 最后一条玩家消息 | **`Will do, thank you for your help.`** `10.11.2026` | 同一条 + 后续全部 |
+| 之后有没有 Aurana 回复 | **没有** | 有，`18.11.2026` 起一大段 |
+| 侧栏最后一条摘要 | `Will do, thank you for your help.` `19.11.2026` | `Once you've connected to the target server...` `13h` |
+| 对话条数 | 到 `10.11` 为止 | 多出 `18.11` 与 `13h` 两批 |
+| 组件 `DialogCardCDecision` | **没有** | **有** |
+| 组件 `MessageTemplates*` | **没有** | **有**（`Title` / `List` / `Item`） |
+| 组件 `ChamferedButton*` | **没有** | **有** |
+
+截图：seq2 `data/evidence/2026-12-08/opt2-seq2-191831.png`
+seq1 `data/evidence/2026-12-08/msg3-seq1-191451.png`
+
+**注意侧栏日期与对话内容不一致**：seq2 侧栏摘要写 `19.11.2026`，
+点进去对话正文却停在 `10.11.2026`。日期是「最后活跃时间」，不是「最后一条已读消息」。
+
+### 那条解锁消息的原文（seq1，`18.11.2026`）
+
+> **Actually! Let me show you something.** We have been developing that for you
+> to use for a bit. ... **I'm adding a NETWORK MAP to your system.**
+> It's a new feature that helps you navigate all the servers you will find.
+
+**这就是开关本身**：不是等级、不是版本号、不是点 NETWORK_MAP 图标，
+是 **Aurana 在对话里把工具发给你**。
+
+### 为什么 seq2 推不动这一步
+
+seq2 的 `10.11.2026` 停在 Aurana 这段要求上：
+
+> Go through all the files as thoroughly as possible,
+> **find his profile in the DATABASE**, and **check the link he left in one of the screenshots**.
+> **Please contact me after you do all that.** I'll be waiting.
+
+三件事，一件都没做。于是 Aurana 不会发下一条，NETWORK_MAP 永远不出现。
+
+**`PERSON` 命令在哪 —— 这是最容易走错的地方（已上网核对 wiki 原文）：**
+
+> New files have been added to the Chris_Tong_Intel folder — review their contents.
+> Also, **locate Chris Tong's profile using the Database in Messenger.**
+> Use the command: `PERSON Chris Tong`.
+> After chatting with [Aurana] for the first time after disembarking from the ship.
+> **The actual command is `PERSON Christopher Tong`.**
+
+**`PERSON` 属于 Messenger 里的「DATABASE」对话（`CORIE 数据库` 那个机器人），不是终端。**
+
+实测反证：seq2 的终端 `help` 列出的可用命令是
+`help` / `my ID` / `clear` / `sysinfo` / `scan` / `scp` / `connect` / `reboot` / `restore`
+—— **里面没有 `PERSON`**。截图 `data/evidence/2026-12-08/term-seq2-193450.png`。
+
+所以顺序是：
+
+| # | 做什么 | 在哪 |
+|---|---|---|
+| 1 | 读完 `Chris_Tong_Intel` 里的全部文件 | 桌面文件夹 |
+| 2 | `PERSON Christopher Tong` 查档案 | **Messenger → CORIE 数据库**（不是终端） |
+| 3 | 看截图里那个链接（指向一个坏掉的服务器） | 文件里的截图 |
+| 4 | 回 Aurana 说做完了 | Messenger → Aurana |
+| 5 | Aurana 发 NETWORK_MAP，工具解锁 | —— |
+
+### 三个新的操作坑（本轮实测踩到）
+
+**一、`open_app` 按 `body.innerText` 找文字，认不出英文应用名。**
+`{"do":"app_open","app":"TERMINAL"}` 报 `桌面上找不到应用 TERMINAL：{"ok":false,"reason":"not-found"}`。
+终端在界面上显示的是中文「终端」，`innerText` 里没有 `TERMINAL` 这个词。
+**正确做法：`ui_click` + `[data-component-name="TabBarItem-TERMINAL"]`。**
+
+**二、`ui_click` 给 `text` 点 Messenger 侧栏也会 not-found。**
+侧栏是 `DialogCard` 结构，没有可直接点中的文字节点。
+失败会被计 `unknown`，**连几次就把账号推进 `blocked`**（本轮 seq2 被推进两次）。
+**正确做法：用组件选择器，或先 `observe_page` 拿到真实结构再决定。**
+
+**三、`ui_components` 会截断，且按名字去重。**
+seq2 的 `total=121` 但 `items` 只有 120（`truncated=true`）；
+浏览器与 Updater 开着时，前 40 个名额被它们占掉，**Messenger 组件会被挤出可见范围**。
+我一度因此误判「seq2 没有 Messenger 组件」。
+**判据：读组件前先关掉无关窗口；看到 `truncated=true` 就不要断言「这个组件不存在」。**
+
 ### 补查：coretech.corie/expertise 不是根因
 
 seq2 的浏览器停在 `https://coretech.corie/expertise`，

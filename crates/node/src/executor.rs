@@ -917,7 +917,18 @@ impl Executor {
     }
 
     async fn open_app(&self, cdp: &mut Cdp, app: &str) -> Result<()> {
-        // 桌面图标：先看是否已经在前台（body 里有应用特征），没有才点
+        // 桌面图标：先看是否已经在前台（body 里有应用特征），没有才点。
+        //
+        // ⚠ **只对界面上的文字名有效，对英文应用名无效。**
+        // 2026-12-08 实测：`{"do":"app_open","app":"TERMINAL"}` 报
+        // `桌面上找不到应用 TERMINAL：{"ok":false,"reason":"not-found"}` ——
+        // 终端窗口标题是中文「终端」，`body.innerText` 里根本没有 `TERMINAL` 这个词。
+        //
+        // 而这个失败会被记成 `unknown`，**连几次就把账号推进 `blocked`**。
+        // 本轮 seq2 就这样被推了两次。
+        //
+        // **用任务栏图标一律走 `ui_click` + `[data-component-name="TabBarItem-XXX"]`**，
+        // 那是语义标识，不随界面语言变。
         let probe = format!(
             r#"(() => document.body && document.body.innerText.includes({}))()"#,
             serde_json::to_string(app)?
@@ -927,7 +938,11 @@ impl Executor {
         }
         let r = cdp.eval(&click_by_text_js(app)).await?;
         if r.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(anyhow!("桌面上找不到应用 {app}：{r}"));
+            return Err(anyhow!(
+                "桌面上找不到应用 {app}：{r}\n\
+                 注意：`app_open` 按 innerText 找中文显示名，英文应用名多半找不到。\
+                 开任务栏应用请用 ui_click + [data-component-name=\"TabBarItem-{app}\"]。"
+            ));
         }
         tokio::time::sleep(Duration::from_millis(900)).await;
         Ok(())
@@ -1480,6 +1495,70 @@ mod tests {
     /// 但只调 `el.click()` 时灵时不灵——组件多数监听 pointer/mouse 的按下抬起。
     /// 补全 `pointerdown → mousedown → pointerup → mouseup → click` 之后 100% 触发
     /// （点 UPDATER 真的弹出更新器窗口，`close-app-btn` 真的关掉它）。
+    /// 开任务栏应用必须能走 `ui_click` + `TabBarItem-XXX`，因为 `app_open` 认不出英文名。
+    ///
+    /// 钉的是 2026-12-08 实测踩到的坑：
+    /// `{"do":"app_open","app":"TERMINAL"}` 报 `桌面上找不到应用 TERMINAL` ——
+    /// 终端窗口标题是中文「终端」，`body.innerText` 里没有 `TERMINAL` 这个词。
+    /// 失败被记成 `unknown`，**连几次把账号推进 `blocked`**（本轮 seq2 被推了两次）。
+    ///
+    /// 这条测试守两件事：
+    /// 1. 报错信息里要**明确告诉人该怎么改**，否则下一个人还得再踩一次；
+    /// 2. `ui_click` 必须支持 `[data-component-name="TabBarItem-XXX"]` 这种语义选择器。
+    #[test]
+    fn app_open_failure_tells_you_to_use_tabbar_selector() {
+        let src = include_str!("executor.rs");
+        let at = src.find("async fn open_app").expect("找不到 open_app");
+        let end = src[at..]
+            .find("/// 在终端里输入一条命令")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let body = &src[at..end];
+
+        assert!(
+            body.contains("TabBarItem-"),
+            "报错必须提示改用 ui_click + TabBarItem-XXX。\
+             不提示的话，下一个人还得再踩一次「英文名找不到」"
+        );
+        assert!(
+            body.contains("innerText"),
+            "必须说清根因是按 innerText 找显示名 —— 否则看报错只会以为是「应用没开」"
+        );
+
+        // ui_click 的选择器分支要真的用 querySelector 走 data-component-name
+        let click_at = src
+            .find("Action::UiClick { selector, text } =>")
+            .expect("找不到 UiClick 分支");
+        let click_body = &src[click_at..(click_at + 2000).min(src.len())];
+        assert!(
+            click_body.contains("querySelector"),
+            "ui_click 必须支持 CSS 选择器 —— TabBarItem-XXX 就是靠它定位的"
+        );
+    }
+
+    /// `ui_components` 会截断（`truncated=true`），不能拿它断言「组件不存在」。
+    ///
+    /// 2026-12-08 实测踩到：seq2 的 `total=121` 但 `items` 只有 120；
+    /// 浏览器与 Updater 开着时前 40 个名额被它们占掉，
+    /// **Messenger 的 40 多个组件全被挤出了可见范围**。
+    /// 我一度据此判断「seq2 没有 Messenger 组件」，关掉窗口后它们全在。
+    ///
+    /// 这条守的是：表达式必须把 `total` 与 `truncated` **一起吐出来**，
+    /// 让读的人能立刻看出「你看到的不是全部」。
+    #[test]
+    fn ui_components_reports_truncation() {
+        let e = observe_expr("ui_components").expect("ui_components 应当被允许");
+        assert!(
+            e.contains("truncated"),
+            "必须报 truncated —— 不报的话，看到 120 条会以为是全部，\
+             于是把「被截断挤掉」误判成「组件不存在」"
+        );
+        assert!(
+            e.contains("total"),
+            "必须报 total（去重后的真实总数），才能和 items 的长度对比"
+        );
+    }
+
     #[test]
     fn ui_click_dispatches_full_pointer_sequence() {
         let src = include_str!("executor.rs");
