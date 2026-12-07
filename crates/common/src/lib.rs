@@ -1738,6 +1738,56 @@ mod tests {
         assert!(parse_playbook(good, &GuardPolicy::default()).is_ok());
     }
 
+    /// 仓库里**每一份**脚本都必须过格式检查。
+    ///
+    /// 这条是 2026-12-08 补的。原来只校验 3 份 `-steps` 脚本（见下面那条），
+    /// 而仓库里有 11 份 —— 剩下 8 份（含两个主线脚本）写错了没人发现，
+    /// 要等节点在真号上跑到那一步才报错。
+    ///
+    /// 04 文档 §8.3 步 11 的完成标志原文就是：
+    /// **「每个新脚本上线前通过格式检查」**。只查三份不够格叫「每个」。
+    ///
+    /// 自动遍历目录而不是写死清单：**新加的脚本自动被覆盖**，
+    /// 否则每加一个都要记得回来改这行 —— 那正是「上线前检查」形同虚设的原因。
+    #[test]
+    fn every_repo_playbook_passes_format_check() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let mut checked = 0;
+        let mut names: Vec<String> = Vec::new();
+
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| {
+            panic!("读不到 playbooks 目录 {}：{e}", dir.display());
+        }) {
+            let path = entry.expect("目录项读失败").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            // `-steps` 系列由下面那条专门的测试带着真实参数形状校验，
+            // 这里也照样过一遍基础格式 —— 两条测试各有分工，不冲突。
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("读不到 {}：{e}", path.display()));
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
+            if let Err(e) = parse_playbook(&raw, &GuardPolicy::default()) {
+                panic!("{name} 不合规：{e}");
+            }
+            names.push(name);
+            checked += 1;
+        }
+
+        // 目录是空的、或者路径写错了，上面会全绿 —— 那才是最坏的情况：
+        // 一个「检查全部脚本」的测试，实际一个都没检查。
+        assert!(
+            checked >= 11,
+            "只查到 {checked} 份脚本（{names:?}）。\
+             数量明显变少说明扫描路径失效了 —— \
+             这种测试最坏的结果不是红，是「扫了个空目录却全绿」"
+        );
+    }
+
     /// 仓库里那三份 `-steps` 脚本的参数形状必须与真实签名对得上。
     ///
     /// 这条钉的是**已经核过的事实**：2026-12-06 在 seq1 真号页面读出的签名是
