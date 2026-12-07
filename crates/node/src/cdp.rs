@@ -584,12 +584,12 @@ mod tests {
     ///
     /// 这条钉的是一个**极难察觉的真 bug**（2026-12-07 实测）：
     /// 游戏内浏览器地址栏是「外层 `div[data-component-name=AddressBarInput]`
-    /// + 内层定位在 `-9999px` 的隐藏 `<input>`」。
-    /// 原实现只对**外层 div** 调 `el.focus()` —— div 默认不可聚焦，
+    /// 加内层定位在 `-9999px` 的隐藏 `<input>`」。
+    /// 原实现只对外层 div 调 `el.focus()`，而 div 默认不可聚焦，
     /// 焦点不会传给子 input，于是 `Input.dispatchKeyEvent` 全部落到文档根上。
     ///
     /// 表现特别阴险：**显示层（span）会更新，看起来像输进去了**，
-    /// 但隐藏 input 的 `value` 永远是空串 —— 而真正驱动导航的是那个 value。
+    /// 但隐藏 input 的 `value` 永远是空串，而真正驱动导航的是那个 value。
     /// 只读 `addressbar` 字段能一眼看穿：`shown` 有内容、`inputValue` 是空串。
     ///
     /// 断言的是**实现里必须有的行为**，不跑 JS（那要真浏览器）：
