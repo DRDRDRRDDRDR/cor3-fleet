@@ -50,6 +50,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(panel_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/node/register", post(register))
+        // 只验注册码对不对，不建节点、不建账号。
+        //
+        // 为什么单独开这个：`cor3-node --check` 需要「注册码是否正确」这个信息，
+        // 但不能真的注册——那会在服务器上留下一个节点与若干账号行，
+        // 而自检的本意是「不改变任何状态地看一眼」。
+        // 实测过的坑：注册码写错时 `--check` 全部 [ok] 退出码 0，
+        // 真启动却立刻 `注册被拒绝：403`，每 5 秒重试一次，永远起不来。
+        // 用户照着「自检全绿」去部署，会以为问题在别处。
+        .route("/api/node/verify-code", post(verify_code))
         .route("/api/node/ws", get(ws_upgrade))
         .route("/api/admin/overview", get(overview))
         .route("/api/admin/log", get(log_tail))
@@ -92,6 +101,29 @@ struct AccountBrief {
 struct RegisterResp {
     token: String,
     policy_version: u32,
+}
+
+/// 只验注册码，不产生任何状态。
+///
+/// 与 `register` 的差别只有一点：**不写节点、不写账号、不发事件**。
+/// 服务器没设注册码时一律放行（与 `register` 的判断保持一致），
+/// 否则自检会说「错」而真启动却能连上，两处口径分叉。
+async fn verify_code(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>, Response> {
+    let code = req
+        .get("registerCode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !st.register_code.is_empty() && code != st.register_code {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "bad register code"})),
+        )
+            .into_response());
+    }
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn register(

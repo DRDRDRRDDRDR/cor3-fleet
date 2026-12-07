@@ -260,3 +260,84 @@ async fn critical_guard_pauses_everything() {
         .unwrap();
     assert_eq!(ov["paused"], false);
 }
+
+/// 注册码校验端点：对码 200、错码 403，且**不产生任何状态**。
+///
+/// 这个端点是为 `cor3-node --check` 加的。加之前实测过：
+/// 注册码写错时自检全部 `[ok]`、退出码 0，真启动却立刻
+/// `注册被拒绝：403 Forbidden` 并每 5 秒重试——用户看到"自检全绿"
+/// 会去查网络和防火墙，实际只是注册码多打了个字符。
+///
+/// 「不产生状态」是硬要求：自检不该在服务器上留下节点与账号行。
+/// 下面用 overview 的节点数/账号数做前后对比来钉住这一点。
+#[tokio::test]
+async fn verify_code_endpoint_checks_without_side_effects() {
+    let base = start_server().await;
+    let http = reqwest::Client::new();
+
+    let count_of = |ov: &Value, key: &str| -> usize {
+        ov.get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    let ov: Value = http
+        .get(format!("{base}/api/admin/overview"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nodes_before = count_of(&ov, "nodes");
+    let accounts_before = count_of(&ov, "accounts");
+
+    // 对码：200
+    let ok = http
+        .post(format!("{base}/api/node/verify-code"))
+        .json(&json!({"registerCode": CODE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200, "正确注册码应当通过");
+
+    // 错码：403
+    let bad = http
+        .post(format!("{base}/api/node/verify-code"))
+        .json(&json!({"registerCode": "definitely-wrong"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 403, "错误注册码应当被拒");
+
+    // 缺字段：也按错码处理，不能因为没传就放行
+    let missing = http
+        .post(format!("{base}/api/node/verify-code"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 403, "没带 registerCode 应当被拒");
+
+    // 关键：三次调用之后，节点与账号数一个都没变
+    let ov: Value = http
+        .get(format!("{base}/api/admin/overview"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        count_of(&ov, "nodes"),
+        nodes_before,
+        "校验注册码不该注册节点"
+    );
+    assert_eq!(
+        count_of(&ov, "accounts"),
+        accounts_before,
+        "校验注册码不该建账号"
+    );
+}

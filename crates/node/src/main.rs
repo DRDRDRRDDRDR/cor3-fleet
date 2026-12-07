@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
     ));
 
     if check_mode {
-        return self_check(&fc, &executor, &log_target, &overridden);
+        return self_check(&fc, &executor, &log_target, &overridden).await;
     }
 
     let node_cfg = NodeConfig {
@@ -303,7 +303,47 @@ fn apply_env_overrides(
     }
 }
 
-fn self_check(
+/// 问服务器「这个注册码对不对」，不产生任何状态。
+///
+/// **必须是 async**：`main` 本身是 `async fn`，`self_check` 在 tokio 上下文里跑。
+/// 早先版本在这里现建了一个 runtime 再 `block_on`，直接 panic：
+/// `Cannot start a runtime from within a runtime`——那条错误只有在真机上跑才会看到，
+/// `cargo test` 里因为没有外层 runtime 反而是绿的。
+///
+/// 三种结果要区分清楚，否则又变成「报错但看不出为什么」：
+/// - 2xx：注册码对；
+/// - 403：注册码错（这是本函数存在的意义）；
+/// - 404：服务器是旧版本，没有这个接口——提示一并升级，但不说成「注册码错」；
+/// - 其他：原样报出来。
+async fn verify_register_code(server: &str, code: &str) -> Result<(), String> {
+    let url = format!("{}/api/node/verify-code", server.trim_end_matches('/'));
+    let body = serde_json::json!({ "registerCode": code });
+
+    let resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?
+        .post(&url)
+        .json(&body)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN => Err(
+            "服务器拒绝：注册码不对。核对服务器上的 COR3_REGISTER_CODE 与 node.json 的 registerCode"
+                .to_string(),
+        ),
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => Err(format!(
+            "服务器没有 /api/node/verify-code（{} 可能是旧版本，请一并升级）",
+            server
+        )),
+        Ok(r) => Err(format!("服务器返回 {}", r.status())),
+        Err(e) => Err(format!("请求失败：{e}")),
+    }
+}
+
+async fn self_check(
     fc: &FileConfig,
     executor: &Executor,
     log_target: &LogTarget,
@@ -415,6 +455,33 @@ fn self_check(
     let health = tcp_reachable(&fc.server);
     line("服务器端口可达", health, fc.server.clone());
     ok &= health;
+
+    // 注册码是否正确。**这一步以前没有，是这轮补的**：
+    // 实测注册码写错时 `--check` 全部 [ok]、退出码 0，真启动却立刻
+    // `注册被拒绝：403 Forbidden` 并每 5 秒重试，永远起不来。
+    // 用户看到"自检全绿"会以为问题在别处（网络、防火墙、配置文件），
+    // 实际只是注册码多打了个字符。
+    //
+    // 只调 `verify-code`，不调 `register`：自检不该在服务器上留下节点与账号。
+    if health {
+        match verify_register_code(&fc.server, &fc.register_code).await {
+            Ok(()) => line(
+                "注册码",
+                true,
+                if fc.register_code.is_empty() {
+                    "未设置（服务器也允许空注册码时正常）".to_string()
+                } else {
+                    "服务器认可".to_string()
+                },
+            ),
+            Err(e) => {
+                line("注册码", false, e);
+                ok = false;
+            }
+        }
+    } else {
+        println!("[skip] {:<28} 服务器端口不通，注册码无从验证", "注册码");
+    }
 
     // 令牌不存在不算失败：首次正常启动会用注册码换一个，自检只看它读得到读不到
     match std::fs::read_to_string(&fc.token_file) {
