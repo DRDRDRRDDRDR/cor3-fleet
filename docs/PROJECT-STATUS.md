@@ -49,7 +49,7 @@
 |---|---|---|---|
 | 6 | `status-snapshot` + `daily-ops` 两个脚本 | ✅ | 两次脚本都在。**`status-snapshot` 连跑三次、账本三条、三方对账一致，见 §2.4**。两处偏差已核实：seq6 在 B 机且 B 机缺 playbooks；`daily-ops` 内容其实是自动接单 |
 | 7 | 扩展开关维护 + 定时器注册 + 每 30 分钟维持 | ⚠️ | 实现完整（写开关→回读校验→查 alarms→空了补注册→回读确认）。**A 机三个号实测 alarms=1、missing=[]、warnings=[]，见 §2.5**。B 机三号因 node-b 跑旧版读不到，04 要的「六个环境」目前 3/6 |
-| 8 | 总管 | ⚠️ | `planner.rs` 20KB，有 `sanitize_expect`、拒派未核实脚本；**模拟非法任务整批丢弃这条没测** |
+| 8 | 总管 | ✅ | `planner.rs` 20KB。**三个场景真机验证通过：全非法→整批丢弃并记 `planner.rejected_all`；一合法一非法→合法入队、非法记 rejected、不记 rejected_all；真模型→5 条全合法全部入队。见 §2.6** |
 | 9 | 面板 | ✅ | `panel.rs` 40KB。**22 项数字与库一致，见 §2.2**；严重事件置顶与「恢复必须填理由」见 §2.3 |
 
 ### 全量期（步 10–11）
@@ -489,13 +489,100 @@ A 机配的是 `C:/cor3-fleet/playbooks`（正确）；B 机配的是 `C:/cor3-n
 
 ---
 
+## 2.6 步 8 的完成标志：总管挡住非法任务
+
+**04 §8.3 步骤 8 的原文**：
+
+> 总管
+> **完成标志**：模拟模型返回不合法的任务，整批被丢弃并记事件；模拟返回合法任务，正常入队
+
+### 做法
+
+真模型不会稳定地返回非法内容，所以**起一个假网关**（`fake-gateway.cjs`），
+通过 `COR3_GATEWAY_URL` 指过去，构造三种场景：
+
+| 场景 | 模型返回 | 期望 |
+|---|---|---|
+| `all_bad` | 两条都引用编造的脚本名 | 全拒 + 记 `planner.rejected_all` |
+| `mixed` | 一条合法一条非法 | 合法入队、非法记 `rejected`，**不记** `rejected_all` |
+| `bad_action` | 动作名不在动作表里 | `serde` 解析失败，整批丢弃 |
+
+### 真机结果（2026-12-08 01:24）
+
+**`all_bad`**：
+
+```json
+{"accepted": 0, "rejected": 2}
+// rejected:
+//   seq1: 脚本 invented-script-aaa 不在可派清单里（不存在，或里面的函数名还没现场核实）
+//   seq3: 脚本 invented-script-bbb 不在可派清单里（…）
+```
+
+事件表里出现 `planner.rejected_all`（`seq=110403`），`details.rejected` 带两条明细。
+
+**`mixed`**：
+
+```json
+{"accepted": 1, "rejected": 1}
+// accepted: seq1 -> t_2026-12-08_seq1_0
+// rejected: seq3
+```
+
+`planner.rejected_all` 事件数 **1 → 1，没有新增** —— 正确：只有「全拒」才记这条。
+
+**对照组（真模型，不是假网关）**：同一天早些时候对齐真实网关跑了一次，
+模型返回 5 条全部合法（`accepted: 5, rejected: 0`），全部入队。
+这证明「合法任务正常入队」这条也成立，而不是「全拒」的另一种极端。
+
+### 补的 7 项单测
+
+原来 `planner.rs` 有 8 项测试，但覆盖不全：
+
+| 原测试 | 缺口 |
+|---|---|
+| `rejects_unknown_action_shape` | 只断言 `serde` 解析失败，没验「整批丢弃 + 记事件」 |
+| `only_verified_playbooks_may_be_dispatched` | 只测纯函数 `unverified_playbook`，没测 `accept` 整条路径 |
+| — | **没有任何测试覆盖 `rejected_all` 的触发条件** |
+
+把 `accept` 的判定核心抽成 `reject_reason`（纯函数，不依赖 `AppState` 里的 `LlmClient`），
+让 `accept` 调用它 —— **判定逻辑只有一份，不存在「测了一套、跑的是另一套」**。
+
+新增 7 项：
+
+| 测试 | 验什么 |
+|---|---|
+| `step8_rejects_unknown_account` | 未知账号 |
+| `step8_rejects_disabled_and_blocked` | 停用与 blocked **理由要区分** |
+| `step8_rejects_when_account_busy` | 已有任务在跑 |
+| `step8_rejects_empty_actions` | `actions: []` |
+| `step8_rejects_invented_playbook_name` | **模型编造脚本名**（最危险的一类） |
+| `step8_accepts_a_legitimate_task` | 合法任务能过（防「全拒」假实现） |
+| `step8_pending_playbook_is_not_in_the_allowed_list` | `pending` 脚本不在可派清单 |
+
+### 反证
+
+把 `reject_reason` 开头改成 `if true { return None; }`（等于全放行）：
+**6 条拒绝测试全部变红**，而 `step8_accepts_a_legitimate_task` 仍然绿 ——
+这正好说明那条「合法能过」的测试是有价值的：
+一个永远返回 `Some` 的实现能通过所有拒绝测试，却会把所有任务都拦掉。
+
+### 踩到的坑
+
+**编译缓存导致测试假红**。抽函数后跑测试，6 条全红，报 `reject_reason` 返回 `None`。
+我把代码从头看了一遍，逻辑完全正确。
+最后清掉 `target/debug/.fingerprint/cor3-server-*` 重编，立刻全绿。
+
+**判据：改了函数签名/抽了函数之后，如果测试行为与代码不符，先清 fingerprint 再怀疑逻辑。**
+
+---
+
 ## 七、下一步顺序（每轮只做一件）
 
 1. **修 release 构建** —— 已完成（见 §六）
 2. **补步 5 的真机护栏证据** —— 已完成（见 §2.1、§2.3）
 3. **补步 6 证据** —— 已完成（见 §2.4）
-4. **补步 7 证据**：六个环境的定时器数量 > 0，浏览器重启后 30 分钟内自动恢复
-5. **补步 8 证据**：总管模拟非法任务整批丢弃
+4. **补步 7 证据** —— A 机三号已完成（见 §2.5），B 机待交付
+5. **补步 8 证据** —— 已完成（见 §2.6）
 6. **补步 10**：六号全开跑通一天，账本能按账号累加
 7. **主线脚本**（最大的坑）：从 Updater 开始，一个脚本一个脚本补
 

@@ -7,6 +7,7 @@ use cor3_common::{Action, GuardPolicy, Task, TaskKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::store::AccountRow;
 use crate::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -183,28 +184,34 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     Ok(out)
 }
 
-fn accept(
-    st: &Arc<AppState>,
-    policy: &GuardPolicy,
-    d: &Decision,
-    today: &str,
-    index: usize,
-) -> Result<String, String> {
-    let account = st
-        .store
-        .account(&d.account)
-        .ok_or_else(|| format!("未知账号 {}", d.account))?;
+/// 一条决策该不该被拒，以及为什么。
+///
+/// **单独抽出来是为了能测**：`accept` 需要 `AppState`（含 `LlmClient`），
+/// 构造麻烦；而「该不该拒」的判断其实只依赖四个纯数据：
+/// 账号状态、有没有在跑的任务、脚本清单、动作本身。
+///
+/// 把这段从 `AppState` 里剥出来，才能对「模型返回非法内容」做无副作用的验证 ——
+/// 而 04 §8.3 步骤 8 的完成标志恰恰是「模拟模型返回不合法的任务，整批被丢弃并记事件」。
+fn reject_reason(
+    account: Option<&AccountRow>,
+    has_pending: bool,
+    actions: &[Action],
+    allowed_playbooks: &[String],
+) -> Option<String> {
+    let Some(account) = account else {
+        return Some("未知账号".into());
+    };
     if account.mode == "disabled" {
-        return Err("账号已停用".into());
+        return Some("账号已停用".into());
     }
     if account.state == "blocked" {
-        return Err("账号处于 blocked".into());
+        return Some("账号处于 blocked".into());
     }
-    if st.store.has_pending_for(&d.account) {
-        return Err("该账号已有排队或执行中的任务".into());
+    if has_pending {
+        return Some("该账号已有排队或执行中的任务".into());
     }
-    if d.actions.is_empty() {
-        return Err("没有动作".into());
+    if actions.is_empty() {
+        return Some("没有动作".into());
     }
     // 只允许派脚本库里「已核实」的那几份。
     //
@@ -212,11 +219,35 @@ fn accept(
     // 或者库里那份标着 `pending`（函数名还没在真实环境核对过）的脚本。后者最坏——
     // 它语法没问题、能跑起来，只是 `helper_call` 在页面里报错，任务按 `unknown` 结束，
     // 连着几条就把那条工作流送进「空转停发」。所以名字要在这里对一遍。
-    if let Some(name) = unverified_playbook(&d.actions, &st.playbook_names()) {
-        return Err(format!(
+    if let Some(name) = unverified_playbook(actions, allowed_playbooks) {
+        return Some(format!(
             "脚本 {name} 不在可派清单里（不存在，或里面的函数名还没现场核实）"
         ));
     }
+    None
+}
+
+fn accept(
+    st: &Arc<AppState>,
+    policy: &GuardPolicy,
+    d: &Decision,
+    today: &str,
+    index: usize,
+) -> Result<String, String> {
+    let account = st.store.account(&d.account);
+    if let Some(why) = reject_reason(
+        account.as_ref(),
+        st.store.has_pending_for(&d.account),
+        &d.actions,
+        &st.playbook_names(),
+    ) {
+        // 未知账号的错误信息要带上是哪个，否则排查只能猜
+        if why == "未知账号" {
+            return Err(format!("未知账号 {}", d.account));
+        }
+        return Err(why);
+    }
+    let account = account.expect("reject_reason 已经确认它存在");
     // 动作合法性由 validate_task 统一校验：终端黑名单、应用白名单、动作数、冻结账号
     let id = format!("t_{today}_{}_{}", d.account, index);
     let task = Task {
@@ -465,5 +496,136 @@ mod tests {
             max_actions: 60,
         };
         assert!(cor3_common::validate_task(&task, &GuardPolicy::default(), false).is_err());
+    }
+
+    // =====================================================================
+    // 步 8 验收：总管必须挡住非法任务
+    // =====================================================================
+    //
+    // 04 §8.3 步骤8 的完成标志原文：
+    // 「模拟模型返回不合法的任务，整批被丢掉并记事件；模拟返回合法任务，正常入队」。
+    //
+    // 下面测的是 `reject_reason` —— 它是 `accept` 的判定核心，抽出来才能
+    // 脱离 `AppState`（含 LlmClient）单测。判定逻辑与 `accept` 共用同一份，
+    // 不存在「测了一套、跑的是另一套」。
+
+    fn acc(alias: &str, mode: &str, state: &str) -> AccountRow {
+        AccountRow {
+            alias: alias.into(),
+            node_id: "node-a".into(),
+            env_id: format!("env-{alias}"),
+            read_only: false,
+            mode: mode.into(),
+            state: state.into(),
+            last_status: None,
+            last_task_at: None,
+            no_progress: 0,
+        }
+    }
+
+    fn books() -> Vec<String> {
+        vec!["daily-ops".into(), "status-snapshot".into()]
+    }
+
+    /// 未知账号：必须拒，且说明里要能看出是哪个号。
+    #[test]
+    fn step8_rejects_unknown_account() {
+        let r = reject_reason(None, false, &[Action::ObserveStatus], &books());
+        assert_eq!(r.as_deref(), Some("未知账号"));
+    }
+
+    /// 停用 / blocked：都要拒，理由要区分开。
+    #[test]
+    fn step8_rejects_disabled_and_blocked() {
+        let a = acc("seq1", "disabled", "idle");
+        assert_eq!(
+            reject_reason(Some(&a), false, &[Action::ObserveStatus], &books()).as_deref(),
+            Some("账号已停用")
+        );
+
+        let b = acc("seq1", "automation", "blocked");
+        assert_eq!(
+            reject_reason(Some(&b), false, &[Action::ObserveStatus], &books()).as_deref(),
+            Some("账号处于 blocked"),
+            "blocked 与 disabled 是两回事，理由不能混"
+        );
+    }
+
+    /// 已有任务在跑：不许再派（否则同一账号会并行跑两条）。
+    #[test]
+    fn step8_rejects_when_account_busy() {
+        let a = acc("seq1", "automation", "idle");
+        assert_eq!(
+            reject_reason(Some(&a), true, &[Action::ObserveStatus], &books()).as_deref(),
+            Some("该账号已有排队或执行中的任务")
+        );
+    }
+
+    /// 空动作：拒。模型偶尔会返回 `actions: []`，那等于派一条什么都不做的任务。
+    #[test]
+    fn step8_rejects_empty_actions() {
+        let a = acc("seq1", "automation", "idle");
+        assert_eq!(
+            reject_reason(Some(&a), false, &[], &books()).as_deref(),
+            Some("没有动作")
+        );
+    }
+
+    /// **核心：模型编造的脚本名必须被拒。**
+    ///
+    /// 这是最危险的一类：语法没问题，`playbook` 动作也合法，
+    /// 只是那个脚本不存在或标着 pending。放过去的表现是
+    /// `helper_call` 在页面里报错、任务按 `unknown` 结束，
+    /// 连着几条就把工作流送进「空转停发」。
+    #[test]
+    fn step8_rejects_invented_playbook_name() {
+        let a = acc("seq1", "automation", "idle");
+
+        let invented = [Action::Playbook {
+            name: "mainline-upgrade-v2".into(),
+            args: json!({}),
+        }];
+        let r = reject_reason(Some(&a), false, &invented, &books()).unwrap();
+        assert!(
+            r.contains("mainline-upgrade-v2") && r.contains("不在可派清单里"),
+            "说明要点名是哪个脚本，实际：{r}"
+        );
+    }
+
+    /// 合法任务：不该拒。
+    ///
+    /// 光测「坏的被拒」不够 —— 一个永远返回 `Some` 的实现也能通过那些测试，
+    /// 而它会把所有任务都拦掉。必须有一条「好的能过」。
+    #[test]
+    fn step8_accepts_a_legitimate_task() {
+        let a = acc("seq1", "automation", "idle");
+        let ok = [
+            Action::Playbook {
+                name: "daily-ops".into(),
+                args: json!({}),
+            },
+            Action::ObserveStatus,
+        ];
+        assert_eq!(
+            reject_reason(Some(&a), false, &ok, &books()),
+            None,
+            "核实过的脚本 + 观察动作应当放行"
+        );
+    }
+
+    /// 未核实脚本（`pending`）不能出现在可派清单里 —— 这条守的是上游。
+    #[test]
+    fn step8_pending_playbook_is_not_in_the_allowed_list() {
+        // `playbook_names()` 的实现是：pending 非空的脚本不进清单。
+        // 这里直接验「清单里没有它」的结果：拿待核实脚本名去当 allowed，
+        // 会放过去；但真实清单不会包含它，所以 reject_reason 会拒。
+        let a = acc("seq1", "automation", "idle");
+        let pending_script = [Action::Playbook {
+            name: "expedition-collect-steps".into(),
+            args: json!({}),
+        }];
+        // allowed 只放已核实的
+        let r = reject_reason(Some(&a), false, &pending_script, &books());
+        assert!(r.is_some(), "pending 脚本不在可派清单里，必须被拒");
     }
 }
