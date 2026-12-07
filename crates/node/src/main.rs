@@ -343,6 +343,28 @@ async fn verify_register_code(server: &str, code: &str) -> Result<(), String> {
     }
 }
 
+/// 检查扩展目录能不能被 Chrome `--load-extension` 加载。
+///
+/// 返回 `(是否通过, 给自检看的说明)`。
+///
+/// 判据是目录里有没有 `manifest.json`——那是 Chrome 加载解包扩展的必要条件。
+/// 只看"目录存在"不够：一个空目录、或者把 `src/` 而不是扩展根目录填进来，
+/// 都会让浏览器静默不加载，而 `--check` 一路绿。
+fn check_extension_dir(dir_str: &str) -> (bool, String) {
+    let dir = std::path::Path::new(dir_str);
+    let manifest = dir.join("manifest.json");
+    if !dir.is_dir() {
+        return (false, format!("{dir_str} 不是目录"));
+    }
+    if !manifest.is_file() {
+        return (
+            false,
+            format!("{dir_str} 里没有 manifest.json（Chrome 加载扩展必须有它）"),
+        );
+    }
+    (true, dir_str.to_string())
+}
+
 async fn self_check(
     fc: &FileConfig,
     executor: &Executor,
@@ -378,6 +400,28 @@ async fn self_check(
         .unwrap_or(false);
     line("指纹浏览器密钥", key_ok, fc.bitbrowser_key_file.clone());
     ok &= key_ok;
+
+    // 扩展目录。**这一项以前完全不检查，是这轮补的**：
+    // `extensionDir` 非空时会被原样拼进 BitBrowser 的 `--load-extension=`
+    // 与 `--disable-extensions-except=` 两个启动参数（见 `BitBrowser::open`）。
+    // 路径写错的话，浏览器照样能被打开、`--check` 也照样全绿，
+    // 但扩展根本没加载 —— 页面上的 `__cor3*` 函数一个都没有，
+    // 任务会以「页面上没有 __cor3CollectAll，扩展可能没加载」失败。
+    // 那种错误看着像游戏改版，实际只是路径少了一层。
+    //
+    // 判据是 `manifest.json` 在不在：那是 Chrome 能 `--load-extension` 的必要条件。
+    // 空字符串是**正常配置**（扩展预装在 BitBrowser 环境里，不靠启动参数注入），
+    // 不作为失败，只说清楚"不注入、用环境里预装的"。
+    if fc.extension_dir.trim().is_empty() {
+        println!(
+            "[info] {:<28} 未设置（不注入扩展，用 BitBrowser 环境里预装的）",
+            "扩展目录"
+        );
+    } else {
+        let (ok_dir, detail) = check_extension_dir(&fc.extension_dir);
+        line("扩展目录", ok_dir, detail);
+        ok &= ok_dir;
+    }
 
     let spool = std::path::Path::new(&fc.spool_dir);
     let spool_ok = std::fs::create_dir_all(spool).is_ok()
@@ -511,6 +555,73 @@ mod example_config {
 
     fn example() -> &'static str {
         include_str!("../../../configs/node.example.json")
+    }
+
+    /// 扩展目录检查：只有「目录存在 + 里面有 manifest.json」才算通过。
+    ///
+    /// 这条补的是一个真实盲区：`extensionDir` 非空时会被拼进
+    /// `--load-extension=` 启动参数，路径写错时浏览器照样能打开、
+    /// `--check` 照样全绿，但扩展没加载，页面上的 `__cor3*` 一个都没有，
+    /// 任务会报「扩展可能没加载」——看着像游戏改版，实际是路径少了一层。
+    #[test]
+    fn extension_dir_requires_a_manifest() {
+        let root = std::env::temp_dir().join(format!("cor3-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("empty-dir")).unwrap();
+        std::fs::create_dir_all(root.join("good")).unwrap();
+        std::fs::write(root.join("good").join("manifest.json"), "{}").unwrap();
+
+        // 1) 目录不存在：不通过，且说明里点出「不是目录」
+        let missing = root.join("nope");
+        let (okm, why) = check_extension_dir(missing.to_str().unwrap());
+        assert!(!okm, "不存在的路径不该通过");
+        assert!(why.contains("不是目录"), "说明要能看出是哪类问题：{why}");
+
+        // 2) 目录存在但空：不通过，且点名缺 manifest.json
+        let empty = root.join("empty-dir");
+        let (oke, why) = check_extension_dir(empty.to_str().unwrap());
+        assert!(!oke, "没有 manifest.json 的目录不该通过");
+        assert!(
+            why.contains("manifest.json"),
+            "说明要点出缺的是 manifest.json：{why}"
+        );
+
+        // 3) 正常扩展目录：通过
+        let good = root.join("good");
+        let (okg, _) = check_extension_dir(good.to_str().unwrap());
+        assert!(okg, "有 manifest.json 的目录应当通过");
+
+        // 4) 把文件当目录传进来：不通过（不能因为「路径存在」就放行）
+        let as_file = root.join("good").join("manifest.json");
+        let (okf, _) = check_extension_dir(as_file.to_str().unwrap());
+        assert!(!okf, "文件路径不该被当成扩展目录");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 空字符串是**正常配置**，不该被当成错误。
+    ///
+    /// `dist/node-b/node.json` 里 `extensionDir` 就是空的——
+    /// 那种部署方式靠 BitBrowser 环境里预装的扩展，不走启动参数注入。
+    /// 自检对它的输出是 `[info] 未设置…`，不参与 ok/fail 判断。
+    #[test]
+    fn empty_extension_dir_is_not_a_failure() {
+        // 这个测试钉的是「self_check 里对空串走 info 分支」这个约定。
+        // 用源码断言而不是调用 self_check，因为后者需要真的去连服务器。
+        let src = include_str!("main.rs");
+        let branch = src
+            .split("if fc.extension_dir.trim().is_empty()")
+            .nth(1)
+            .expect("找不到空串分支");
+        let head = branch.split("} else {").next().unwrap_or("");
+        assert!(
+            head.contains("[info]"),
+            "空扩展目录应当走 info 分支而不是 fail：{head}"
+        );
+        assert!(
+            !head.contains("ok &="),
+            "空扩展目录不该影响自检总结果：{head}"
+        );
     }
 
     fn sample_config() -> FileConfig {
