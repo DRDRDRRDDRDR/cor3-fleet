@@ -108,6 +108,15 @@ Step10 买 Porter-Lite r4 约 13225 CR（Step9 的钱正好够）
 
 **B 机 seq4/seq6 systemVersion 3.01 → 3.02**：游戏内 CORIE Browser 访问 `corietech.corie`，装 CST-HR23 Rev.B 的 v.1.16.05 固件。
 
+> ⚠ **这个域名没有出处，2026-12-07 实测存疑。**
+> 全仓库搜 `corietech`，唯一来源就是本行，没有链接、没有截图、没有原文引用。
+> 而实测下来这条路两头都堵：地址栏有删不掉的 `CORIE` 前缀（显示成
+> `CORIEcorietech.corie`，且显示层与隐藏 input 不同步），浏览器书签里 5 条
+> （见 `UI-GUIDE.md`）也没有 `corietech.corie`。
+> **在重新核对攻略原文之前，不要把「访问 corietech.corie」当成已有结论。**
+> 更可能的情况是：攻略里的真实入口不是地址栏输入，而是某个应用/页面里的按钮。
+> 核对方向：`fragmentaryorderwiki.com` 的 ACT 攻略与 System Upgrades 页面。
+
 **Daily Ops**：终端 `daily`；三种轮换 daily diagnostics / waveform interceptions / forensic audits；信号解码小游戏按整除性区分 Morse 或 Binary 后提交。⚠ 冲突：wiki 写 00:00 GMT 重置，旧文档实测「本地 08:00」——两者其实是同一时刻（UTC 0 点 = 北京 08:00），不是冲突。Discipline 成就要连续 15 天。
 
 **参考站点**：`fragmentaryorderwiki.com`（Daily Ops、Terminal Commands、ACT 攻略）。

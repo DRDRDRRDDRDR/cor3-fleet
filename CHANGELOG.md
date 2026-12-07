@@ -5,6 +5,49 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 20:30 **推翻了「接受残留拼接」这条结论：输入地址栏这条路根本走不通**。
+  上一轮把 `ui:` 机制做通了、主线脚本也进了库，但同期的截图露了馅：
+  `ui_type` 往 `AddressBarInput` 打完 `corietech.corie`，显示成 `CORIEcorietech.corie`。
+  当时按 `UI-GUIDE` 的原话判断成「接受残留拼接」。这轮加了个只读的 `addressbar`
+  观察字段去读精确值，**实测把这个判断推翻了**。
+  seq2 真号实测：
+  ```
+  shown      = "CORIEcorietech.corie"
+  inputValue = ""
+  url        = "https://os.cor3.gg/"
+  ```
+  三条都关键：
+  1. `CORIE` 是地址栏自带前缀，删不掉；回车会去 `CORIEcorietech.corie`，一个不存在的地址。
+  2. **`inputValue` 是空串而 `shown` 有内容** —— 显示层与隐藏 input 不同步。
+     早先记过「DOM 写 value 显示层纹丝不动」，现在反过来也成立：真实键盘只更新了显示层。
+     而回车时浏览器取哪个值是未定义的，两种都不对。
+  3. `url` 仍停在 `os.cor3.gg`，全程没有导航。
+  **结论：不要用「输入地址栏 + 回车」这条路。** 在 `CORIE` 前缀可清除之前，
+  每个方向都堵着：清不掉前缀、显示层与 input 不同步、回车行为未定义。
+  `UI-GUIDE` 那句「接受残留拼接」已改写成实测真相 —— 它把一条走不通的路
+  写成了可接受的瑕疵，照着做会白跑一轮。
+  **书签这条路也验了，同样不通**：用 `observe_page` 的 `text` 字段读出浏览器书签共 5 条
+  （`archive.corie` / `forum.corie` / `private-club.pmc.corie` / `welcome.corie` /
+  `infinite_memory.corie`），**`corietech.corie` 不在里面**。而且这 5 条在 89 个组件里
+  没有 `data-component-name`，只有外层容器 `browser-app-right-side`，
+  要按文字点就得依赖中文显示名，随语言变、不稳定。
+  **顺带发现一个更根本的问题**：全仓库搜 `corietech`，唯一来源是
+  `docs/03-GAME-DOMAIN-KNOWLEDGE.md` 那一行，**没有链接、没有截图、没有原文引用**。
+  已在该行加了警示：在重新核对攻略原文之前，不要把「访问 corietech.corie」当成已有结论。
+  更可能的情况是：真实入口不是地址栏输入，而是某个应用/页面里的按钮。
+  新增 `addressbar` 观察字段（只读）：把 `shown` / `inputValue` / `barPresent` / `url`
+  一起吐出来。**刻意不自己判「前缀是什么」** —— 写死 `prefix:"CORIE"` 会在地址栏
+  换前缀时给出看起来像「已经验过了」的错误结论。测试钉住两条：只读、不猜。
+  `mainline-open-browser` 改成不再输入地址栏：先读 `addressbar` 状态、再打开浏览器、
+  列组件与文本、截图。只到「把结构记录下来」为止。
+  **构建环境有个真问题，这轮花了很久才定位**：release 构建随机报
+  `kernel32.dll_imports.lib` 找不到。根因是 PATH 里 `mingw64\bin` 那份
+  `as.exe`/`ld.exe`/`dlltool.exe` **全部退出码 `0xC0000135`**（`STATUS_DLL_NOT_FOUND`，
+  零输出直接崩），而 `self-contained` 里**没有 `as.exe`**，release 的 thin LTO
+  需要 dlltool 生成 import lib 时就会失败。debug profile 不走 LTO，能编过 ——
+  这轮的真号验证用的就是 debug 二进制。要修得换一份能跑的 binutils（属安装类动作，交还用户）。
+  测试 249 → **250**，零 warning、fmt 零差异、clippy 干净。
+
 - 2026-12-07 19:40 **双机执行链首次真正跑通**，同时修掉 `blocked` 账号的死锁。
   按方案 B 的第一优先级把 A 机执行链拉起来，过程中**推翻了上一轮的判断**。
   **推翻的判断**：上一轮报告写「B 机 34251 三次握手成功但 HTTP 零响应、node-b 没跑」。

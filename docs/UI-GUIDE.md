@@ -123,6 +123,38 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 - 先点地址栏已有内容、看是否能全选替换（`ui_press_key` 目前只有 Enter/Tab/Escape/Space）。
 - 用浏览器历史返回（`TopBarHistoryNavigateButtons` 存在）。
 
+### 书签这条路也验证过了：走不通（2026-12-07）
+
+用 `observe_page` 的 `text` 字段把浏览器打开后的整页文本读出来，书签只有 **5 条**：
+
+| 显示名 | 地址 |
+|---|---|
+| Astrocrop 档案馆 | `https://archive.corie/main` |
+| 胡桃夹子论坛 | `https://forum.corie/main` |
+| Private Club PMC | `https://private-club.pmc.corie` |
+| CORIE 系统 | `https://welcome.corie` |
+| 无限记忆 | `https://infinite_memory.corie/main` |
+
+**`corietech.corie` 不在里面。**
+
+而且这 5 条在 `ui_components` 的 89 个组件里**没有 `data-component-name`** ——
+只有外层容器 `browser-app-right-side`。所以就算其中某条是目标，也得靠
+`ui_click` 的 `text` 参数按文字点，而文字是中文显示名、随语言变，不稳定。
+
+**结论：书签这条路也断了。** 现在两条已知的路都不通：
+
+1. 地址栏输入 —— `CORIE` 前缀删不掉，显示层与 input 不同步；
+2. 书签点击 —— 目标不在书签里。
+
+**还没试的方向**：
+
+- 书签列表里有没有「添加/编辑」入口能手工加一条？（若能量产，一次加、长期用）
+- `welcome.corie` 或 `CORIE 系统` 页面里有没有指向 `corietech.corie` 的链接？
+- 浏览器的历史记录（`TopBarHistoryNavigateButtons`）里有没有人访问过？
+- **最根本的问题**：`corietech.corie` 这个地址本身是从哪来的？
+  它是 `docs/03-GAME-DOMAIN-KNOWLEDGE.md` 里记的攻略。如果攻略记错了域名，
+  那么整条升级路径的前提就是假的 —— 这值得先回头核对一次。
+
 ## 回车提交还没验证
 
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
