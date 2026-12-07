@@ -1009,7 +1009,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 9] = [
+const OBSERVE_FIELDS: [&str; 10] = [
     "url",
     "progress",
     "helper",
@@ -1019,6 +1019,7 @@ const OBSERVE_FIELDS: [&str; 9] = [
     "ui_components",
     "addressbar",
     "extension",
+    "versions",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1113,6 +1114,56 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // 页面上没有 `chrome` 对象时（比如扩展没注入），返回
         // `{present:false}` 而不是报错：那样调用方看得出「扩展没加载」，
         // 比一个含糊的 error 有用。
+        // 版本号：把页面上所有名字带 version 的 `__cor3*` 键的**值**原样读出来。
+        //
+        // **为什么需要这个字段**（2026-12-08 补步 11 时发现）：
+        // `helper_call __cor3WebVersion` 报 `TypeError: window.__cor3WebVersion is not a function`
+        // —— 说明这些键**存在但不是函数**，是普通值。`helper_call` 只会 `window[fn](...)`，
+        // 对非函数必然抛错。所以「读版本」这条路不能走 helper_call。
+        //
+        // 这个字段走另一条路：直接 `typeof` + 读值，函数就调用一次，非函数就原样取出。
+        // 顺带把 localStorage 里所有键名带 version / patch / system 的项也带上，
+        // 因为版本可能记在那里而不是 window 上。
+        //
+        // 输出形如：
+        //   {"window":{"__cor3SystemVersion":"3.104.9","__cor3PatchVersion":{...}},
+        //    "storage":{"system-version":"..."}}
+        // 读不到的键不出现在结果里 —— 不写 null，免得跟「读到了但是 null」混。
+        "versions" => {
+            r#"(() => {
+  const out = { window: {}, storage: {}, meta: {} };
+  // 1) window 上的 __cor3*Version / *Patch* 这类键
+  for (const k of Object.keys(window)) {
+    if (!/cor3/i.test(k)) continue;
+    if (!/version|patch/i.test(k)) continue;
+    try {
+      const v = window[k];
+      if (typeof v === 'function') {
+        // 是函数就调一次，但只调看起来无参的（version 类基本都无参）
+        try { out.window[k] = v(); } catch (e) { out.window[k] = '[call failed: ' + e.message + ']'; }
+      } else {
+        out.window[k] = v;
+      }
+    } catch (e) {
+      out.window[k] = '[get failed: ' + e.message + ']';
+    }
+  }
+  // 2) localStorage 里键名带 version/patch/system 的
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!/version|patch|system/i.test(k)) continue;
+      out.storage[k] = localStorage.getItem(k);
+    }
+  } catch (e) { out.meta.storageError = e.message; }
+  // 3) Updater 界面上显示的那个版本号（如果窗口开着）
+  try {
+    const t = document.querySelector('[data-component-name="UpdaterApplicationVersionTrigger"]');
+    if (t) out.meta.updaterShown = (t.innerText || t.textContent || '').trim();
+  } catch (e) { out.meta.updaterError = e.message; }
+  return JSON.stringify(out);
+})()"#
+        }
         "extension" => {
             r#"(async () => {
   if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
@@ -1648,6 +1699,54 @@ mod tests {
         // 完全不是 JSON
         assert!(parse_step_output("ok").is_none());
         assert!(parse_step_output("").is_none());
+    }
+
+    /// `versions` 字段必须只读、且能区分「不是函数」与「调用失败」。
+    ///
+    /// 这条钉的是 2026-12-08 踩到的坑：
+    /// `helper_call __cor3WebVersion` 报 `TypeError: window.__cor3WebVersion is not a function`
+    /// —— 说明这些键**存在但不是函数**。`helper_call` 只会 `window[fn](...)`，
+    /// 对非函数必然抛错，所以「读版本」这条路不能走 helper_call。
+    ///
+    /// 三条硬要求：
+    /// 1. 只读：不许写 localStorage / 改 window 上的值；
+    /// 2. 是函数才调用，非函数原样取出（`typeof` 判过）；
+    /// 3. 调用失败要留下 `[call failed: ...]`，不能吞掉 ——
+    ///    吞掉的话「读不到」和「读到了空」分不清。
+    #[test]
+    fn versions_field_is_readonly_and_handles_non_functions() {
+        let e = observe_expr("versions").expect("versions 应当被允许");
+
+        for bad in [
+            "localStorage.setItem",
+            "localStorage.removeItem",
+            "delete window[",
+        ] {
+            assert!(
+                !e.contains(bad),
+                "versions 字段里出现了写操作 {bad}：观察字段必须只读"
+            );
+        }
+        // `out.window[k] = v` 写的是**本地结果对象**，不是页面的 window。
+        // 所以不能简单禁 `window[k] =`（那会误伤）。只禁真正的全局写入：
+        // 直接给 `window.xxx =` 赋值，或 `window[k] =` 而不带 `out.` 前缀。
+        assert!(
+            !e.contains("\n  window[") && !e.contains("window.__cor3"),
+            "不许直接往页面的 window 上写东西"
+        );
+        assert!(
+            e.contains("typeof v === 'function'"),
+            "必须先判类型再调用 —— 不判就会对非函数抛 TypeError，\
+             那正是 helper_call __cor3WebVersion 失败的原因"
+        );
+        assert!(
+            e.contains("call failed"),
+            "调用失败要留下标记，不能吞掉：吞掉的话「读不到」和「读到了空」分不清"
+        );
+        assert!(
+            e.contains("localStorage.key"),
+            "要扫 localStorage —— 版本可能记在那里而不是 window 上"
+        );
     }
 
     #[test]

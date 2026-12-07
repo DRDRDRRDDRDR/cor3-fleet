@@ -210,6 +210,72 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
 但**「回车之后发生什么」没有在真号上验证过**——那是写操作。
 
+## 版本号：三个不同的字段（2026-12-08 决定性实测）
+
+**这一节解开了「市场按什么判断版本」的疑问。**
+
+### 实测方法
+
+新增 `observe_page` 的 `versions` 字段：遍历 `window` 上名字带 `cor3` + `version|patch` 的键，
+函数就调一次、非函数原样取出；再扫 `localStorage` 里键名带 `version|patch|system` 的项；
+最后读 Updater 界面上显示的那个版本号。
+
+### 三个号的结果
+
+| 号 | `__cor3SystemVersion` | `__cor3PatchVersion` | `__cor3WebVersion` | Updater 显示 |
+|---|---|---|---|---|
+| seq1 | **3.02** | 3.104.9 | v1.25.85 | 3.104.9 |
+| seq2 | **3.01** | 3.104.9 | v1.25.85 | 3.104.9 |
+| seq3 | **3.02** | 3.104.9 | v1.25.85 | 3.104.9 |
+
+### 结论
+
+**三个字段是三个不同的东西：**
+
+| 字段 | 含义 | 三个号是否一致 |
+|---|---|---|
+| `__cor3SystemVersion` | **COR3 OS 版本**，市场按它判断 | **否** —— seq2 是 3.01，另两个 3.02 |
+| `__cor3PatchVersion` | 补丁/发行版号，**Updater 显示的就是它** | 是，都是 3.104.9 |
+| `__cor3WebVersion` | 网页版本 | 是，都是 v1.25.85 |
+
+**市场要的是 `__cor3SystemVersion >= 3.02`。seq2 是 3.01，所以接不了单。**
+另外两个字段三个号完全相同，与拦截无关。
+
+### 我上一轮判断错在哪
+
+上一轮看 Updater 显示 `3.104.9`，就写下「版本号不是 3.01/3.02，是 3.104.9」，
+并推断「市场看的多半是另一个字段」。
+
+**前半句错了**：Updater 显示的是 `patchVersion`，不是 `systemVersion`。
+**后半句对了**：市场确实看另一个字段 —— 就是 `__cor3SystemVersion`。
+
+两个字段同时在 `window` 上，我只看了一个（Updater 界面那个）就下了结论。
+
+### 读法（可复制）
+
+```json
+{"do":"observe_page","fields":["versions"]}
+```
+
+返回：
+
+```json
+{"window":{"__cor3WebVersion":"v1.25.85","__cor3SystemVersion":3.01,
+           "__cor3PatchVersion":"3.104.9"},
+ "storage":{"system-flow-progress":"{\"sv2\":{...}}",
+            "iceos-updater-last-read-version":"\"3.104.9\""},
+ "meta":{"updaterShown":"3.104.9"}}
+```
+
+**注意 `__cor3SystemVersion` 是数字 `3.01`，不是字符串。** 比较时别按字符串比。
+
+### 为什么不能用 `helper_call` 读
+
+`helper_call __cor3WebVersion` 报 `TypeError: window.__cor3WebVersion is not a function`
+—— 这三个键**都是值，不是函数**。`helper_call` 只会 `window[fn](...)`，对非函数必然抛错。
+
+必须走 `observe_page` 的 `versions` 字段（它会先 `typeof` 再决定调不调）。
+
 ## Updater 应用的真实界面（2026-12-08 实测）
 
 **这一节推翻了我之前两处错误判断，先看结论再看细节。**
@@ -253,30 +319,19 @@ Updater 自身只有一个 `UpdaterApplicationVersionTrigger`（版本下拉）�
 
 **在没有新的现场证据之前，不要照那句攻略去找密码框。**
 
-### 推翻的第二件事：版本号不是 3.01/3.02，是 3.104.9
+### 「推翻的第二件事」——这条我判断错了，已更正
 
-界面上 `UpdaterApplicationVersionTrigger` 显示 **`3.104.9`**，
-更新说明标题是 `Update 3.104.9`、日期 `03.11.2026`，
-内容是 `Continue Act 3 with "Herald's Trail"`（Quest 305）。
+我当时写的是「版本号是 3.104.9，不是 3.01/3.02」。
 
-**`3.104.9` 与 `3.01` / `3.02` 不是同一个编号体系。**
-前者是游戏客户端版本（COR3 OS 的发行版号），后者是
-`localStorage['system-flow-progress']` 里的阶段标记（`sv2.stage=os`）。
+**错在哪**：Updater 显示的是 `__cor3PatchVersion`，不是 `__cor3SystemVersion`。
+两个字段同时在 `window` 上 —— 我只看了界面上那个就下了结论。
 
-**这两个是不同的东西，我之前把它们混成一件事了。**
+**实测值（见上一节）**：seq2 的 `__cor3SystemVersion` **确实是 3.01**，
+seq1/seq3 是 3.02。所以「seq2 停在 3.01」这个前提是**对的**，
+`03-GAME-DOMAIN-KNOWLEDGE.md` 没写错。
 
-### 与市场拦截的关系待查
-
-`03-GAME-DOMAIN-KNOWLEDGE.md` 说 seq4/seq6 因为 `systemVersion 3.01 < 3.02` 被市场拒。
-但 seq2 现在 Updater 显示 3.104.9 —— 如果那真是 systemVersion，它早该过 3.02 了。
-
-**所以要么：**
-- 市场看的是另一个字段（不是 Updater 显示的这个）；
-- 要么 `systemVersion` 记在别处，需要通过别的方式读。
-
-**下一步该做的**：直接读 `__cor3SystemVersion` 的真实返回值
-（上一轮试过 `helper_call __cor3SystemVersion` 但任务停在 queued，
-因为那时 `ext_trigger` 的返回值还没进 result，已在本轮修好）。
+**教训**：同一个概念可能有多个字段同时存在，界面显示的那个不一定是你想读的那个。
+**先把所有候选字段都列出来对照，再下结论。**
 
 ### 已确认可用的组件选择器
 

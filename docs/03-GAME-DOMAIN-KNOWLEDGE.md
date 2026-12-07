@@ -106,34 +106,42 @@ Step10 买 Porter-Lite r4 约 13225 CR（Step9 的钱正好够）
 
 **seq3/seq4 的 os 阶段**：`system-flow-progress` 停在 `sv2.stage=os`。NETWORK_MAP 是 3.02 产物、EXPEDITIONS 是 3.03、CODEX 是 3.01，所以不是某个功能坏了，是阶段没过。
 
-**systemVersion 3.01 → 3.02 的正确做法：用 Updater 应用，不是浏览器。**
+**systemVersion 3.01 → 3.02 的正确做法：尚未找到。但读法已经清楚了。**
 
-> ⚠ **2026-12-07 用户纠正：「不对，绝对不是这么升级的，你整个大方向错了」**
+> ⚠ **2026-12-08 决定性实测（推翻我此前两次判断）**
 >
-> 我原先在这里写的是「游戏内 Browser 访问 `coretech.corie` 装固件」——
-> **那是另一条任务线**（ACT 2 Stage 1 的 MR-7 Media Reader 固件，拿第 5/6 个 fragment），
-> 和账号的 systemVersion 毫无关系。
+> 三个版本字段是三个不同的东西，实测值：
+>
+> | 号 | `__cor3SystemVersion` | `__cor3PatchVersion` | `__cor3WebVersion` |
+> |---|---|---|---|
+> | seq1 | **3.02** | 3.104.9 | v1.25.85 |
+> | seq2 | **3.01** | 3.104.9 | v1.25.85 |
+> | seq3 | **3.02** | 3.104.9 | v1.25.85 |
+>
+> **市场要的是 `__cor3SystemVersion >= 3.02`。seq2 是 3.01，所以接不了单。**
+> patch 与 web 三个号完全相同，与拦截无关。
+>
+> 读法：`{"do":"observe_page","fields":["versions"]}`
+> （**不能用 `helper_call`** —— 这三个键都是值不是函数，会抛 TypeError）
+>
+> **Updater 界面显示的是 `patchVersion`（3.104.9），不是 systemVersion。**
+> 我此前看界面就下结论，错了两次。
 
-**权威依据**（迷雾 wiki · ACT 1 · Rep 6「Updated Corie」原文）：
+### 已排除的升级路径
 
-> 「Aurana 会再次发送消息。她会给出一个**密码，用来使用底部工具栏中的 Updater**。」
-> 「**使用 Updater 更新后**，任务栏中会出现一些暂时还不能使用的新项目。」
-
-**做法：**
-
-| 步 | 做什么 |
+| 路径 | 为什么排除 |
 |---|---|
-| 1 | 走到 ACT 1 · Post Loop Investigation（`PERSON Augustus Nordman` 那段对话） |
-| 2 | Aurana 发来密码（**每人不同**，在 Messenger 聊天记录里） |
-| 3 | 点底部工具栏 `Updater`（组件名 `TabBarItem-UPDATER`） |
-| 4 | 输入密码，执行更新 |
-| 5 | 任务栏出现新应用（`NETWORK_MAP` = 3.02 产物） |
+| 用 Updater 输密码执行更新 | **Updater 里没有密码框**（整页唯一 Input 是背景浏览器的 AddressBarInput），已实测 |
+| 浏览器访问 `coretech.corie` 装固件 | 那是 **ACT 2 Stage 1 的 MR-7 Media Reader 固件**（拿第 5/6 个 fragment），与 systemVersion 无关 |
+| `helper_call __cor3SystemVersion()` | 它不是函数，是值，调用必抛 TypeError |
 
-**判据：** 要改 systemVersion → **Updater**；要拿 fragment / Reader 固件 → `coretech.corie` + Terminal `update reader`。两条线别混。
+### 还没试的方向
 
-**顺带更正：** Terminal 的 `status` 命令**不显示** system version
-（wiki 原文只说 vitals / clone integrity / renown tier / credit balance）。
-systemVersion 要从页面 JS 变量或界面读。
+- **在 Updater 里点 `UpdaterApplicationVersionTrigger`（版本下拉）**，看列表里有没有可切换的版本
+- 查 `localStorage['iceos-updater-last-read-version']` 是干什么的（实测值是 `"3.104.9"`）
+- 看 Updater 的「更新历史」tab（`ChamferedTab` 有两个）里有没有版本记录
+- **最重要**：seq2 的 systemVersion 是 3.01，但 seq1/seq3 是 3.02 ——
+  **对比三个号的差异**（做完哪些任务才升到 3.02）可能比猜机制更快
 
 **Daily Ops**：终端 `daily`；三种轮换 daily diagnostics / waveform interceptions / forensic audits；信号解码小游戏按整除性区分 Morse 或 Binary 后提交。⚠ 冲突：wiki 写 00:00 GMT 重置，旧文档实测「本地 08:00」——两者其实是同一时刻（UTC 0 点 = 北京 08:00），不是冲突。Discipline 成就要连续 15 天。
 
