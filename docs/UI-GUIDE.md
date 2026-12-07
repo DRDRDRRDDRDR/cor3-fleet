@@ -85,6 +85,44 @@ await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
 
 `Action::PRESS_KEYS` 里因此**不含 Backspace**——放进去只会让人以为能用。
 
+### 残留拼接的实测真相（2026-12-07 补）
+
+上面那句「接受残留拼接」写得太轻描淡写了。实测下来它不是一个可接受的瑕疵，
+而是**这条路走不通**：
+
+用 `addressbar` 观察字段在 seq2 上读到的真实值：
+
+```json
+{"present":true,"visible":true,
+ "shown":"CORIEcorietech.corie",
+ "inputValue":"",
+ "barPresent":true,
+ "url":"https://os.cor3.gg/"}
+```
+
+三条都很关键：
+
+1. **`shown` 是 `CORIEcorietech.corie`。** `CORIE` 是地址栏自带的固定前缀，
+   删不掉，输入的内容接在它后面。回车会去 `CORIEcorietech.corie` —— 一个不存在的地址。
+2. **`inputValue` 是空串，而 `shown` 有内容。** 说明显示层与隐藏 input **不同步**。
+   UI-GUIDE 早先记过「DOM 写 value 显示层纹丝不动」，现在反过来也成立：
+   真实键盘输入只更新了显示层，隐藏 input 仍是空的。
+   那么「回车时浏览器到底取哪个值」是未定义的——两种可能都不对。
+3. `url` 仍是 `os.cor3.gg`，说明整个过程没有产生导航。
+
+**结论：不要用「输入地址栏 + 回车」这条路。**
+在 `CORIE` 前缀可清除之前，这条路每个方向都堵着：
+清不掉前缀、显示层与 input 不同步、回车行为未定义。
+
+**可行的替代方向**（都还没验证，按可行性排）：
+
+- 浏览器里有**书签/快捷方式**列表：截图里看到 `Astroscop 档案馆`、`Private Club PMC`、
+  `CORIE 系统`、`无线记忆` 等条目。如果 `corietech.corie` 在其中，**直接点**就绕开了地址栏。
+  （`ui_components` 在浏览器打开时共 89 个组件，但没找到 Bookmark 类的语义名——
+  这些条目可能是纯 DOM 结构、没有 `data-component-name`，需要另找定位方式。）
+- 先点地址栏已有内容、看是否能全选替换（`ui_press_key` 目前只有 Enter/Tab/Escape/Space）。
+- 用浏览器历史返回（`TopBarHistoryNavigateButtons` 存在）。
+
 ## 回车提交还没验证
 
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，

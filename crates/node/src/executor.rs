@@ -942,7 +942,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 7] = [
+const OBSERVE_FIELDS: [&str; 8] = [
     "url",
     "progress",
     "helper",
@@ -950,6 +950,7 @@ const OBSERVE_FIELDS: [&str; 7] = [
     "functions",
     "storageKeys",
     "ui_components",
+    "addressbar",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -988,6 +989,46 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   }).filter((v, i, a) => a.findIndex(x => x.name === v.name) === i);
   const capped = all.slice(0, 120);
   return JSON.stringify({ total: all.length, truncated: all.length > capped.length, items: capped });
+})()"#
+        }
+        // 浏览器地址栏的**精确内容**。
+        //
+        // 为什么要单独一个字段：`text` 只给 `body.innerText`，而地址栏是个组件，
+        // 它的前缀与输入区混在一行文本里，肉眼从截图上能看出「`CORIEcorietech.corie`」
+        // 却分不清哪一段是固定前缀、哪一段是输进去的。
+        //
+        // 2026-12-07 实测踩到：`ui_type` 往 `AddressBarInput` 打了 `corietech.corie`，
+        // 截图显示成 `CORIEcorietech.corie`。`CORIE` 是地址栏自带的固定前缀，
+        // **删不掉**（退格键在这里无效，UI-GUIDE 记过）。
+        // 于是「输完就回车」会导航到 `CORIEcorietech.corie` —— 一个不存在的地址。
+        //
+        // 这个字段把三样一起吐出来，好让人判断到底该不该按回车：
+        // `shown` 是显示层全文（带前缀），`input` 是那个 -9999px 隐藏 input 的 value
+        // （可能和显示层不同步，UI-GUIDE 记过 DOM 写 value 不生效），
+        // `prefix` 试着把「输入之前就有的那段」单列出来。
+        "addressbar" => {
+            r#"(() => {
+  const q = (n) => {
+    const el = document.querySelector(`[data-component-name="${n}"]`);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { el, visible: r.width > 0 && r.height > 0 };
+  };
+  const bar = q('TopBarAddressBar');
+  const inp = q('AddressBarInput');
+  const shown = inp ? (inp.el.innerText || inp.el.textContent || '').trim() : null;
+  const hidden = inp ? inp.el.querySelector('input') : null;
+  return JSON.stringify({
+    present: !!inp,
+    visible: inp ? inp.visible : false,
+    shown,
+    inputValue: hidden ? hidden.value : null,
+    // 地址栏未聚焦时通常只显示固定前缀（如 `CORIE`）。
+    // 这里不做猜测，只把「显示层 / 隐藏 input」两个真实值都给出，
+    // 由调用方比对 —— 猜错的判据比没有判据更危险。
+    barPresent: !!bar,
+    url: location.href
+  });
 })()"#
         }
         _ => return None,
@@ -1233,6 +1274,54 @@ mod tests {
                 assert!(!e.contains(bad), "{f} 的表达式里出现了 {bad}");
             }
         }
+    }
+
+    /// `addressbar` 必须只读，且不许把「猜出来的前缀」当成事实。
+    ///
+    /// 这个字段是 2026-12-07 实测逼出来的：`ui_type` 往 `AddressBarInput` 打了
+    /// `corietech.corie`，截图显示成 `CORIEcorietech.corie` —— `CORIE` 是地址栏
+    /// 自带的固定前缀，删不掉（退格键在这栏无效）。于是「输完就回车」会导航到
+    /// `CORIEcorietech.corie`，一个不存在的地址。
+    ///
+    /// 测试钉两条：
+    /// 1. 表达式只读（不点、不输入、不改 value、不导航）；
+    /// 2. 它把 `shown` 与 `inputValue` **两个真实值都吐出来**，不自己判「前缀是什么」。
+    ///    猜错的判据比没有判据更危险 —— 一个写死的 `prefix:"CORIE"` 会在地址栏
+    ///    换成别的前缀时给出错误结论，而那种错误看起来像是「已经验过了」。
+    #[test]
+    fn addressbar_field_is_readonly_and_does_not_guess() {
+        let e = observe_expr("addressbar").expect("addressbar 应当被允许");
+
+        // 只读：不能出现任何写操作
+        for bad in [
+            ".click(",
+            "dispatchEvent",
+            "value =",
+            ".value=",
+            "focus()",
+            "location.href =",
+            "location.assign",
+            "reload",
+        ] {
+            assert!(
+                !e.contains(bad),
+                "addressbar 的表达式里出现了写操作 {bad}：观察字段必须只读"
+            );
+        }
+
+        // 两个真实值都要给出来
+        assert!(e.contains("shown"), "要给出显示层的内容");
+        assert!(e.contains("inputValue"), "要给出隐藏 input 的 value");
+        assert!(
+            e.contains("TopBarAddressBar") || e.contains("AddressBarInput"),
+            "要按 data-component-name 定位，不能按坐标或文字"
+        );
+
+        // 不许把前缀写死成结论
+        assert!(
+            !e.contains("\"CORIE\"") && !e.contains("'CORIE'"),
+            "不许把前缀写死 —— 地址栏前缀不是恒定的事实，写死会给出假判据"
+        );
     }
 
     /// `ui_components` 是 `ui_click` 的配套：先列出来，才知道该点什么。

@@ -1,12 +1,17 @@
 {
-  "note": "主线第一步：打开游戏内浏览器并输入升级地址。2026-12-07 在 seq2 真号上只读核对到 TabBarItem-BROWSER 存在且可见（76 个组件里的一个），docs/UI-GUIDE.md 也记录了 TabBarItem-BROWSER 可点开、AddressBarInput 可聚焦、用 CDP 真实键盘能输入 corietech.corie。**但回车之后会发生什么没人见过**——那是写操作，会真的导航。所以这份脚本只到「输入完成」为止，不含 ui_press_key，也不含任何点击安装固件的步骤。输入完就停下并截图，让人看一眼地址栏对不对。要接着走后面几步，先把 pending 里这两条验掉、把回车那一步加进来。",
+  "note": "主线第一步：打开游戏内浏览器，把浏览器里的地址条目读出来，为『点击进入 corietech.corie』找路。**这份脚本刻意不再输入地址栏。** 2026-12-07 用 addressbar 字段在 seq2 实测到：ui_type 往 AddressBarInput 打完 corietech.corie 之后，显示层是 CORIEcorietech.corie（CORIE 是自带前缀、删不掉），而隐藏 input 的 value 是空串——显示层与 input 不同步。于是『输完回车』会导航到 CORIEcorietech.corie 这个不存在的地址；而且回车时浏览器取哪个值本身是未定义的。在 CORIE 前缀可清除之前，输入地址栏这条路走不通。改走浏览器内的书签/快捷方式：截图里能看到 Astroscop 档案馆、Private Club PMC、CORIE 系统、无线记忆 等条目，如果 corietech.corie 在其中，直接点就绕开了地址栏。但那些条目在 ui_components 的 89 个组件里没有对应的 Bookmark 类语义名，可能是纯 DOM 结构，选择器还没找到——所以这份脚本目前只到『把页面结构和地址状态记录下来』为止。",
   "pending": [
-    "ui:回车之后是否真的导航到 corietech.corie",
-    "ui:corietech.corie 页面的固件列表选择器是什么"
+    "ui:浏览器里的书签/快捷方式条目用什么选择器定位",
+    "ui:corietech.corie 是否已在书签里（若在，直接点；若不在，整条路要换）",
+    "ui:回车之后是否真的导航到 corietech.corie"
   ],
   "steps": [
     {
       "do": "observe_status"
+    },
+    {
+      "do": "observe_page",
+      "fields": ["addressbar"]
     },
     {
       "do": "ui_click",
@@ -18,20 +23,11 @@
     },
     {
       "do": "observe_page",
-      "fields": ["ui_components"]
-    },
-    {
-      "do": "ui_type",
-      "selector": "[data-component-name=\"AddressBarInput\"]",
-      "text": "corietech.corie"
-    },
-    {
-      "do": "wait",
-      "ms": 1000
+      "fields": ["ui_components", "text"]
     },
     {
       "do": "observe_shot",
-      "tag": "address-typed"
+      "tag": "browser-opened"
     }
   ]
 }
