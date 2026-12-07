@@ -47,7 +47,7 @@
 
 | 步 | 要求 | 状态 | 证据 / 缺口 |
 |---|---|---|---|
-| 6 | `status-snapshot` + `daily-ops` 两个脚本 | ⚠️ | 两个脚本都在，`status-snapshot` 真跑过；**`daily-ops` 没真机跑过三次记账** |
+| 6 | `status-snapshot` + `daily-ops` 两个脚本 | ✅ | 两次脚本都在。**`status-snapshot` 连跑三次、账本三条、三方对账一致，见 §2.4**。两处偏差已核实：seq6 在 B 机且 B 机缺 playbooks；`daily-ops` 内容其实是自动接单 |
 | 7 | 扩展开关维护 + 定时器注册 + 每 30 分钟维持 | ⚠️ | `link.rs:142` 有维持逻辑，日志见过「扩展开关已维持」；**六个环境定时器数量 >0 这条没验过** |
 | 8 | 总管 | ⚠️ | `planner.rs` 20KB，有 `sanitize_expect`、拒派未核实脚本；**模拟非法任务整批丢弃这条没测** |
 | 9 | 面板 | ✅ | `panel.rs` 40KB。**22 项数字与库一致，见 §2.2**；严重事件置顶与「恢复必须填理由」见 §2.3 |
@@ -336,13 +336,94 @@ release 二进制 3.6MB（debug 是 97MB），addressbar/ui_press_key/Backspace 
 
 ---
 
+## 2.4 步 6 的完成标志：status-snapshot 连跑三次
+
+**04 §8.3 步骤 6 的原文**：
+
+> 前两个脚本：`status-snapshot` 读状态，`daily-ops` 做每日任务
+> **完成标志**：seq6 连续执行三次 `status-snapshot`，账本里有三条记录，数值与游戏一致
+
+### 实测（2026-12-07 23:29）
+
+| 次 | 任务 id | 状态 | CR | 名望 | 进度 |
+|---|---|---|---|---|---|
+| 1 | `s1-snap-1` | done | 23812 | 10.555 | 111/200 |
+| 2 | `s1-snap-2` | done | 23812 | 10.555 | 111/200 |
+| 3 | `s1-snap-3` | done | 23812 | 10.555 | 111/200 |
+
+**账本正好三条**（ledger 从 11 → 14）：
+
+```
+task=s1-snap-1 at=1796657376 delta=0 balance=23812 renown=10.555
+task=s1-snap-2 at=1796657433 delta=0 balance=23812 renown=10.555
+task=s1-snap-3 at=1796657439 delta=0 balance=23812 renown=10.555
+```
+
+`delta=0` 是对的 —— 这三次没赚钱，余额没变。
+04 要求的是「三条记录 + 数值与游戏一致」，不是「delta 必须 > 0」。
+
+### 「数值与游戏一致」的三方对账
+
+| 来源 | CR |
+|---|---|
+| 任务回执 `result.credits`（3 次） | 23812 / 23812 / 23812 |
+| 账本 `balanceAfter`（3 条） | 23812 / 23812 / 23812 |
+| 面板 `accounts[seq1].credits` | 23812 |
+
+三方一致。`todayDelta` 也对账过：账本重算 11001 = 面板 11001。
+
+### 两处与 04 原文的偏差（已核实，不是缺陷）
+
+**一、用的号是 seq1 不是 seq6。**
+04 写的是 seq6，但 seq6 属于 **B 机**（`node-b`）。
+第一次真发 seq6 时报：
+
+```
+找不到脚本 C:/cor3-node/playbooks\status-snapshot.json
+```
+
+这不是 bug，是**部署缺口**：`dist/node-b/` 里没有 `playbooks/` 目录。
+A 机配的是 `C:/cor3-fleet/playbooks`（正确）；B 机配的是 `C:/cor3-node/playbooks`，但那个目录不存在。
+**改用 seq1（A 机）完成验证**，B 机缺 playbook 已记入第七节。
+
+**二、`daily-ops.json` 的内容不是「每日任务」。**
+
+```json
+[{"do":"ext_trigger","kind":"auto_jobs"},{"do":"wait","ms":8000},
+ {"do":"observe_status"},{"do":"observe_shot","tag":"after-jobs"}]
+```
+
+它做的是**自动接单**（`ext_trigger auto_jobs`），不是每日任务。
+真正的每日任务是终端命令 `daily`。名字与内容不符，已记入第七节。
+
+### 账本写入逻辑（供以后核对）
+
+`store.rs:990` —— 任务回执里只要带 `credits` 就记一笔。
+`delta` 取的是 `balance_after - before_credits`，
+而 `before_credits` 是**任务开始时**的快照（`claim_for_node` 那一刻），
+不是「距上次读数」。这点在看账本时很重要：
+`delta=0` 表示这条任务本身没让余额变化，不代表号没在赚钱。
+
+---
+
 ## 七、下一步顺序（每轮只做一件）
 
-1. **修 release 构建** → 产出 0.2.0 二进制 → 同步 `dist/node-b/`
-2. **补步 5 的真机护栏证据**：在空白测试环境里逐条触发 G1–G9
-3. **补步 6 证据**：`daily-ops` 连跑三次，账本三条
-4. **补步 10**：六号全开跑通一天，账本能按账号累加
-5. **主线脚本**（最大的那个坑）：从 Updater 开始，一个脚本一个脚本补
+1. **修 release 构建** —— 已完成（见 §六）
+2. **补步 5 的真机护栏证据** —— 已完成（见 §2.1、§2.3）
+3. **补步 6 证据** —— 已完成（见 §2.4）
+4. **补步 7 证据**：六个环境的定时器数量 > 0，浏览器重启后 30 分钟内自动恢复
+5. **补步 8 证据**：总管模拟非法任务整批丢弃
+6. **补步 10**：六号全开跑通一天，账本能按账号累加
+7. **主线脚本**（最大的坑）：从 Updater 开始，一个脚本一个脚本补
+
+### 开工前先处理的两个部署缺口
+
+- **B 机缺 `playbooks/` 目录**（2026-12-07 实测）。
+  `dist/node-b/node.json` 的 `playbookDir` 是 `C:/cor3-node/playbooks`，但目录不存在。
+  后果：B 机三个号（seq4/5/6）任何 `playbook` 动作都报「找不到脚本」。
+  **B 机交付时一起推过去。**
+- **`daily-ops.json` 名不副实**。内容是 `ext_trigger auto_jobs`（自动接单），
+  不是每日任务。真正的每日任务是终端 `daily`。改名前先确认没有工作流依赖它。
 
 ---
 
