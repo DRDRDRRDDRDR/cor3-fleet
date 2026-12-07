@@ -104,6 +104,41 @@ jobs:
           test -f "$ZIP" || { echo "::error::找不到 $ZIP"; ls -la dist/release/; exit 1; }
           node scripts/verify-release.cjs "$ZIP"
 
+      - name: 从 CHANGELOG 生成发布说明
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        # 发布说明不该是「由 CI 自动构建」这种空话。
+        # CHANGELOG 顶部就是最近一轮的详细记录（改了什么、为什么、怎么验的），
+        # 直接取第一段当正文 —— 人写的东西比模板有信息量。
+        #
+        # 取法：从第一个「- 2026-」行开始，到第二个「- 2026-」行之前。
+        # 取不到就退回一句说明，不让这一步挡住发布。
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          {
+            echo "## cor3-fleet ${TAG}"
+            echo ""
+            echo "由 CI 自动构建并校验。二进制与源码一致性已由 \`scripts/verify-release.cjs\` 验证（含 SHA256SUMS 对账）。"
+            echo ""
+            echo "### 下载"
+            echo ""
+            echo "\`cor3-fleet-${VER}-win-x64.zip\` —— Windows x64，免安装，无运行时依赖。"
+            echo ""
+            echo "### 校验"
+            echo ""
+            echo "PowerShell：\`Get-FileHash .\\cor3-fleet-${VER}-win-x64.zip -Algorithm SHA256\`，"
+            echo "与 \`SHA256SUMS.txt\` 对比（大小写不敏感）。对不上就别运行。"
+            echo ""
+            echo "### 本版改动"
+            echo ""
+            # 取 CHANGELOG 的第一条记录（以 "- 20" 开头的行起，到下一个 "- 20" 前）
+            awk '/^- 20/ { if (found) exit; found=1 } found' CHANGELOG.md || true
+          } > release-notes.md
+          echo "--- 生成的 release notes 前 20 行 ---"
+          head -20 release-notes.md
+
       - name: 发布到 GitHub Release
         shell: bash
         env:
@@ -124,9 +159,7 @@ jobs:
 
           gh release create "$TAG" \
             --title "$TAG" \
-            --notes "由 CI 自动构建并校验。二进制与源码一致性已由 scripts/verify-release.cjs 验证（含 SHA256SUMS 对账）。
-
-回执里的测试数与提交号见本次 workflow 日志。" \
+            --notes-file release-notes.md \
             "$ZIP" \
             dist/release/SHA256SUMS.txt
 
