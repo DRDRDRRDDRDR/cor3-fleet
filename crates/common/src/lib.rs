@@ -542,6 +542,18 @@ impl Default for GuardPolicy {
                 // 第 0 步被「应用不在允许列表：BROWSER」拒掉，连试都试不了。
                 // 白名单漏一个应用，表现不是「不许点」，是「这类脚本根本写不出来」。
                 "BROWSER".into(),
+                // UPDATER 与 NETWORK_MAP 是 2026-12-08 补的，原因与 BROWSER 同类：
+                //
+                // 读 seq2 的服务器列表状态时，桌面被 BROWSER 与 UPDATER 两个窗口挡着，
+                // 点 `TabBarItem-NETWORK_MAP` 完全没反应（点击落在被遮住的区域）。
+                // 要先把那两个窗口关掉 —— 而 `app_close` 走的是**同一份白名单**，
+                // 于是 `{"do":"app_close","app":"UPDATER"}` 直接被入队校验拒掉：
+                // 「应用不在允许列表：BROWSER」。
+                //
+                // 这不是「多给一个应用的权限」，是**没有它就连清理桌面都做不到**。
+                // 白名单漏一个应用，表现不是「不许用」，是「某类流程整条走不通」。
+                "UPDATER".into(),
+                "NETWORK_MAP".into(),
             ],
         }
     }
@@ -1349,6 +1361,54 @@ mod tests {
             ),
             other => panic!("动作变了：{other:?}"),
         }
+    }
+
+    /// 白名单必须覆盖任务栏上真实存在的应用。
+    ///
+    /// **这条守的是一个被漏掉过两次的漏洞。**
+    ///
+    /// 2026-12-07 漏了 `BROWSER`：`UI-GUIDE` 把「游戏内 Browser 访问 corietech.corie」
+    /// 写成主线入口，而白名单里没有它 —— 任何照文档写的脚本都会在第 0 步被
+    /// 「应用不在允许列表：BROWSER」拒掉，连试都试不了。
+    ///
+    /// 2026-12-08 又漏了 `UPDATER` 与 `NETWORK_MAP`：要读服务器列表得先关掉挡路的窗口，
+    /// 而 `app_close` 走的是**同一份白名单**，于是连「把桌面清干净」都做不到。
+    ///
+    /// 这两次的表现都不是「不许用某个应用」，而是**整条流程走不通**，
+    /// 而报错落在第一步、看着像配置写错。所以用测试把「任务栏上的应用」钉住。
+    ///
+    /// 清单来自 2026-12-08 在 seq2 上实测的 `ui_components`：
+    /// `TabBarItem-BROWSER` / `RADIO` / `WEATHER` / `NETWORK_MAP` / `CODEX` /
+    /// `DISK_READER` / `MESSENGER` / `UPDATER` / `NOTEBOOK` / `TERMINAL` / `EXPEDITIONS`。
+    ///
+    /// **不要求全部进白名单** —— 有些应用（RADIO / WEATHER / NOTEBOOK）主线用不到，
+    /// 不开也无所谓。这里只钉住「主线真正需要的那几个」，避免清单膨胀成摆设。
+    #[test]
+    fn allowed_apps_covers_what_the_mainline_needs() {
+        let p = GuardPolicy::default();
+        // 每一项都附上「为什么需要它」——以后要删的时候能看出代价
+        for (app, why) in [
+            ("TERMINAL", "终端命令、update reader、daily"),
+            ("GAME_CENTER", "Daily Ops 入口"),
+            ("MESSENGER", "与 Aurana / Chris 对话推主线"),
+            ("LOADOUT", "装备软件（Cypher+ / Porter-lite）"),
+            ("MARKET", "接单与买软件"),
+            ("BROWSER", "游戏内浏览器，访问 corietech.corie 等站点"),
+            ("UPDATER", "更新器：读版本、关掉挡路窗口"),
+            ("NETWORK_MAP", "服务器列表 —— 市场能不能用就靠它"),
+        ] {
+            assert!(
+                p.app_allowed(app),
+                "{app} 不在白名单里（{why}）。\n\
+                 白名单漏一个应用，表现不是「不许用」，是「某类流程整条走不通」，\
+                 而报错落在第一步、看着像配置写错。"
+            );
+        }
+
+        // 反过来：编造的应用名必须被拒，别把白名单做成了「什么都放行」
+        assert!(!p.app_allowed("客服中心"));
+        assert!(!p.app_allowed("MALWARE"));
+        assert!(!p.app_allowed(""));
     }
 
     /// 脚本里写 `restore` 必须在部署/自检时就报出来，而不是等节点跑到那一步。
