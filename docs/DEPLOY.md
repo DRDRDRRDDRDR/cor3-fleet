@@ -152,6 +152,18 @@ cp configs/node.example.json node.json
 | `extensionDir` | cor3-helper 扩展目录的绝对路径 |
 | `accounts` | 本机负责的账号与环境 ID，例如 `[{"alias":"seq1","envId":"..."}]` |
 
+**这三项可以用环境变量临时覆盖**，不必改文件、也不必为了改一行地址重启：
+
+| 环境变量 | 覆盖字段 |
+|---|---|
+| `COR3_SERVER` | `server` |
+| `COR3_REGISTER_CODE` | `registerCode` |
+| `COR3_BITBROWSER_URL` | `bitbrowserUrl` |
+
+规则：环境变量优先；设成空值等于没设（防 `export COR3_SERVER=` 把地址清空）。
+`nodeId` 与 `accounts` 故意不支持——换了等于换台节点，应该改文件。
+`--check` 会显示覆盖后的值并注明来源。
+
 **先把 key 文件放好再自检**：节点启动时读配置之后、进自检之前就去读 `bitbrowserKeyFile`，
 文件不在会直接 `读不到指纹浏览器密钥 <路径>` 退出，`[fail]` 一行都打不出来——
 看着像配置错，其实只是缺文件。

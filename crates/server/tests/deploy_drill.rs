@@ -73,14 +73,47 @@ fn env_names_in(text: &str) -> BTreeSet<String> {
 }
 
 /// 代码里真被读的变量名：`env_or("X"` 与 `env::var("X")` 两种写法。
+/// 剥掉 `//` 行注释。
+///
+/// 为什么必须剥：这个扫描器会读 `crates/**/*.rs`，**包括它自己所在的这个测试文件**。
+/// 它的注释里举了 `COR3_X` 这种「示例变量名」，不剥掉就会被当成「代码真的在读」，
+/// 于是文档里写个不存在的变量也能过。同一类坑还有测试里的
+/// `env::var("COR3_FAKE_VAR_X")` —— 那是造数据，不是生产代码在读。
+fn strip_line_comments(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            // 只处理「整行或行内出现 //」的简单情形。Rust 的字符串里也可能有 `//`，
+            // 但那些地方（URL 之类）不以 COR3_ 开头，剥多剥少都不影响判断。
+            match l.find("//") {
+                Some(i) => &l[..i],
+                None => l,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn env_names_read_by_code() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for file in walk(&repo_root().join("crates"), "rs") {
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let Ok(raw) = std::fs::read_to_string(&file) else {
             continue;
         };
+        let stripped = strip_line_comments(&raw);
+        let text = stripped.as_str();
+        // 三种写法：
+        // 1. `env_or("COR3_X", ...)`、`env::var("COR3_X")`、`env::var_os("COR3_X")`
+        //    —— 直接读；
+        // 2. 变量名放在常量表里（`const ENV_OVERRIDES: [(&str, &str); 3] = [("COR3_X", ...)]`），
+        //    再由循环统一读。节点的三处覆盖就是这么写的。
+        //
+        // 第 2 种不能只扫 `env::var` —— 否则文档里写了 `COR3_SERVER`，
+        // 守卫会说「没人读」，而实际上循环真的在读。反过来，
+        // 也不能为此放宽成「任何以 COR3_ 开头的字符串都算」——
+        // 那样文档写错一个字母也照样能过，守卫就废了。
+        // 这里认的是「在数组/元组里成对出现的字符串字面量」这个形态。
         for marker in ["env_or(\"", "env::var(\"", "env::var_os(\""] {
-            let mut rest = text.as_str();
+            let mut rest = text;
             while let Some(pos) = rest.find(marker) {
                 let after = &rest[pos + marker.len()..];
                 if let Some(end) = after.find('"') {
@@ -90,6 +123,31 @@ fn env_names_read_by_code() -> BTreeSet<String> {
                     }
                 }
                 rest = after;
+            }
+        }
+        // 常量表形态：变量名写在元组的第一项，例如一个常量数组里的
+        // `（双引号 COR3_ 开头的名字，逗号，双引号 字段名）` 这种成对结构。
+        // 必须**成对**才认。
+        //
+        // 不能放宽成「任何以 COR3_ 开头的字符串」：测试文件里有假变量名，
+        // 文档字符串里还有 `COR3_SCHEDULER=off` 这种赋值写法，
+        // 放宽了会把它们当成人真的在读的变量名，守卫就失去意义了。
+        let mut rest = text;
+        // 拼出来而不是直接写成字面量：这个文件自己也含有那个形状，
+        // 写死会让扫描器扫到自己（`text` 是本文件时），把注释里的示例当成真变量。
+        let needle = format!("({}{}", '"', "COR3_");
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + 2..];
+            let Some(q1) = after.find('"') else { break };
+            let name = &after[..q1];
+            let tail = &after[q1 + 1..];
+            // 后面必须是 `, "` —— 即这是元组的第一项
+            if tail.trim_start().starts_with(", \"") && name.starts_with("COR3_") {
+                out.insert(name.to_string());
+            }
+            rest = &rest[pos + 2 + q1 + 1..];
+            if rest.is_empty() {
+                break;
             }
         }
     }
@@ -275,4 +333,26 @@ fn env_scanner_finds_names_and_ignores_bare_prefix() {
         "只有前缀的 `COR3_` 不该被当成变量名"
     );
     assert!(found.len() == 1, "只应抓到那一个真变量名，实际：{found:?}");
+}
+
+/// 扫描器必须认得「变量名写在常量表里、由循环统一读」这种形态。
+///
+/// 节点的三处环境变量覆盖就是这么写的（`ENV_OVERRIDES: [(&str, &str); 3]`），
+/// 如果扫描器只认 `env::var("...")`，文档里写 `COR3_SERVER` 就会被误判成
+/// 「没人读」——守卫报假警，人就会去改文档而不是改代码，最后把真问题掩盖掉。
+#[test]
+fn env_scanner_sees_names_in_const_tables() {
+    let src = include_str!("../../node/src/main.rs");
+    let found = env_names_read_by_code();
+    // 这三个名字在 node/src/main.rs 里只出现在 ENV_OVERRIDES 常量表中
+    for name in ["COR3_SERVER", "COR3_REGISTER_CODE", "COR3_BITBROWSER_URL"] {
+        assert!(
+            src.contains(name),
+            "{name} 应当出现在 node/src/main.rs（本测试的前提）"
+        );
+        assert!(
+            found.contains(name),
+            "扫描器没认出常量表里的 {name}，文档写了会被误判成没人读"
+        );
+    }
 }

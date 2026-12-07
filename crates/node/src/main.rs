@@ -89,7 +89,19 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "node.json".to_string());
     let raw =
         std::fs::read_to_string(&cfg_path).with_context(|| format!("读不到配置文件 {cfg_path}"))?;
-    let fc: FileConfig = serde_json::from_str(&raw).context("配置文件格式不对")?;
+    let mut fc: FileConfig = serde_json::from_str(&raw).context("配置文件格式不对")?;
+
+    // 允许用环境变量覆盖几个最常变的值。**这条是为运维留的**：
+    // 配置文件是分发到各台机器上的（`dist/node-x/node.json`），
+    // 服务器换了地址、或者同一台机器要临时连另一台服务器，
+    // 不值得为改一行地址去修改那台机器上的文件并重启。
+    //
+    // 只覆盖**确实会变**的几个：服务器地址、注册码、指纹浏览器地址。
+    // 不覆盖 `nodeId`/`accounts`：那些换了就等于换了个节点，应当改配置。
+    //
+    // 优先级：环境变量 > 配置文件。空了当作没设（避免 `export X=` 把配置清掉）。
+    let mut overridden: Vec<(&str, String)> = vec![];
+    apply_env_overrides(&mut fc, &|k| std::env::var(k).ok(), &mut overridden);
 
     // 日志在读到配置之后才接线：目录是配置里的（`logDir`，默认 ./logs），
     // `COR3_LOG_DIR` 可以临时改道或设成 off。配置读不出来时还没日志，
@@ -126,6 +138,12 @@ async fn main() -> Result<()> {
         tracing::warn!("配置里没有任何账号");
     }
 
+    // 覆盖生效时要打出来：运维改完环境变量看不到效果，最常见的原因就是
+    // 拼错变量名或值被引号包住，日志里没有痕迹就只能靠猜。
+    for (field, change) in &overridden {
+        tracing::info!(field = %field, change = %change, "配置被环境变量覆盖");
+    }
+
     let bb_key = std::fs::read_to_string(&fc.bitbrowser_key_file)
         .with_context(|| format!("读不到指纹浏览器密钥 {}", fc.bitbrowser_key_file))?
         .trim()
@@ -140,7 +158,7 @@ async fn main() -> Result<()> {
     ));
 
     if check_mode {
-        return self_check(&fc, &executor, &log_target);
+        return self_check(&fc, &executor, &log_target, &overridden);
     }
 
     let node_cfg = NodeConfig {
@@ -242,7 +260,55 @@ fn tcp_reachable(server: &str) -> bool {
 }
 
 /// 自检：不开浏览器，只验证配置、密钥、目录与服务器连通性。
-fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> Result<()> {
+/// 环境变量覆盖的清单：`(环境变量名, 配置字段名)`。
+///
+/// 只覆盖**确实会变**的三项。`nodeId` 与 `accounts` 不在里面——
+/// 那些换了就等于换了台节点，应该改配置文件，不该用环境变量偷偷改。
+const ENV_OVERRIDES: [(&str, &str); 3] = [
+    ("COR3_SERVER", "server"),
+    ("COR3_REGISTER_CODE", "registerCode"),
+    ("COR3_BITBROWSER_URL", "bitbrowserUrl"),
+];
+
+/// 用环境变量覆盖配置里会变的那几项。
+///
+/// `get` 传进来而不是直接读 `std::env`：测试要能造各种组合（未设置 / 空串 /
+/// 只有空格 / 值相同），真实环境变量没法在同一个进程里安全地反复改。
+///
+/// 规则：
+/// - 变量不存在 → 用配置里的值；
+/// - 变量存在但去空格后为空 → **也**用配置里的值。
+///   这是为了防 `export COR3_SERVER=`（在 shell 里打错的常见形态）把地址清成空的，
+///   那样节点连不上还看不出原因；
+/// - 值相同 → 不算「覆盖」，不打日志（否则每次启动都刷三条无用记录）。
+fn apply_env_overrides(
+    fc: &mut FileConfig,
+    get: &dyn Fn(&str) -> Option<String>,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    for (env_key, field) in ENV_OVERRIDES {
+        let Some(raw) = get(env_key) else { continue };
+        let v = raw.trim().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        let old = match field {
+            "server" => std::mem::replace(&mut fc.server, v.clone()),
+            "registerCode" => std::mem::replace(&mut fc.register_code, v.clone()),
+            _ => std::mem::replace(&mut fc.bitbrowser_url, v.clone()),
+        };
+        if old != v {
+            out.push((field, format!("{old} -> {v}")));
+        }
+    }
+}
+
+fn self_check(
+    fc: &FileConfig,
+    executor: &Executor,
+    log_target: &LogTarget,
+    overridden: &[(&str, String)],
+) -> Result<()> {
     let mut ok = true;
     let line = |name: &str, pass: bool, detail: String| {
         println!(
@@ -256,6 +322,16 @@ fn self_check(fc: &FileConfig, executor: &Executor, log_target: &LogTarget) -> R
     line("配置文件", true, format!("{} 个账号", fc.accounts.len()));
     line("节点编号", !fc.node_id.is_empty(), fc.node_id.clone());
     line("服务器地址", !fc.server.is_empty(), fc.server.clone());
+
+    // 覆盖生效时点明来源：`--check` 是运维用来确认配置的，
+    // 只说「服务器地址 = X」而不说「X 来自环境变量」，改完不知道该信谁。
+    if !overridden.is_empty() {
+        let names: Vec<&str> = overridden.iter().map(|(f, _)| *f).collect();
+        println!(
+            "       （其中 {} 来自环境变量，优先于配置文件）",
+            names.join(" / ")
+        );
+    }
 
     let key_ok = std::fs::read_to_string(&fc.bitbrowser_key_file)
         .map(|s| !s.trim().is_empty())
@@ -368,6 +444,124 @@ mod example_config {
 
     fn example() -> &'static str {
         include_str!("../../../configs/node.example.json")
+    }
+
+    fn sample_config() -> FileConfig {
+        serde_json::from_str(example()).expect("示例配置解析失败")
+    }
+
+    /// 环境变量能覆盖服务器地址——这是运维最常用的那条。
+    ///
+    /// 场景：`dist/node-x/node.json` 是分发到各台机器上的，服务器换了地址，
+    /// 不值得为改一行地址去碰那台机器上的文件。设个 `COR3_SERVER` 再起就行。
+    #[test]
+    fn env_overrides_server_and_reports_it() {
+        let mut fc = sample_config();
+        let before = fc.server.clone();
+        let mut log = vec![];
+
+        apply_env_overrides(
+            &mut fc,
+            &|k| match k {
+                "COR3_SERVER" => Some("http://10.0.0.9:27070".into()),
+                _ => None,
+            },
+            &mut log,
+        );
+
+        assert_eq!(fc.server, "http://10.0.0.9:27070");
+        assert_eq!(log.len(), 1, "只该记一条");
+        assert_eq!(log[0].0, "server");
+        assert!(
+            log[0].1.contains(&before) && log[0].1.contains("10.0.0.9"),
+            "日志要能看出从哪改到哪：{}",
+            log[0].1
+        );
+    }
+
+    /// 空值 / 只有空格 / 未设置，都不该覆盖。
+    ///
+    /// `export COR3_SERVER=`（= 后面什么都没写）是最常见的打错形态。
+    /// 如果把它当成「覆盖成空」，节点会拿着空地址去连，报错还看不出是环境变量惹的。
+    #[test]
+    fn empty_env_does_not_override() {
+        for raw in [None, Some(""), Some("   "), Some("\t\n")] {
+            let mut fc = sample_config();
+            let before = (
+                fc.server.clone(),
+                fc.register_code.clone(),
+                fc.bitbrowser_url.clone(),
+            );
+            let mut log = vec![];
+            apply_env_overrides(&mut fc, &|_| raw.map(str::to_string), &mut log);
+            assert_eq!(
+                (
+                    fc.server.clone(),
+                    fc.register_code.clone(),
+                    fc.bitbrowser_url.clone()
+                ),
+                before,
+                "raw={raw:?} 不该改动配置"
+            );
+            assert!(log.is_empty(), "raw={raw:?} 不该记覆盖");
+        }
+    }
+
+    /// 值相同不算「覆盖」——否则每次启动都刷三条无用日志，真出问题时反而看不见。
+    #[test]
+    fn same_value_is_not_reported_as_override() {
+        let mut fc = sample_config();
+        let same = fc.server.clone();
+        let mut log = vec![];
+        apply_env_overrides(
+            &mut fc,
+            &|k| match k {
+                "COR3_SERVER" => Some(same.clone()),
+                _ => None,
+            },
+            &mut log,
+        );
+        assert_eq!(fc.server, same);
+        assert!(log.is_empty(), "值没变就不该记");
+    }
+
+    /// 首尾空格要去掉：环境变量里带空格（复制粘贴常见）不该原样塞进地址。
+    #[test]
+    fn env_value_is_trimmed() {
+        let mut fc = sample_config();
+        let mut log = vec![];
+        apply_env_overrides(
+            &mut fc,
+            &|k| match k {
+                "COR3_BITBROWSER_URL" => Some("  http://127.0.0.1:9999 \n".into()),
+                _ => None,
+            },
+            &mut log,
+        );
+        assert_eq!(fc.bitbrowser_url, "http://127.0.0.1:9999");
+    }
+
+    /// 不许覆盖 `nodeId` 与 `accounts`。
+    ///
+    /// 那两项换了等于换了台节点（身份与它管的浏览器环境），
+    /// 用环境变量偷偷改会让服务器那边出现"同一个 envId 挂在两个 nodeId 下"，
+    /// 查起来极难。要换就改文件。
+    #[test]
+    fn env_does_not_touch_identity_or_accounts() {
+        let mut fc = sample_config();
+        let node_id = fc.node_id.clone();
+        let accs = fc.accounts.len();
+        let mut log = vec![];
+        apply_env_overrides(&mut fc, &|k| Some(format!("http://changed/{k}")), &mut log);
+        assert_eq!(fc.node_id, node_id, "nodeId 不该被环境影响");
+        assert_eq!(fc.accounts.len(), accs, "accounts 不该被环境影响");
+        // 三个可覆盖项都改了，日志里也只该出现那三个字段名
+        for (field, _) in &log {
+            assert!(
+                ["server", "registerCode", "bitbrowserUrl"].contains(field),
+                "记了不该覆盖的字段：{field}"
+            );
+        }
     }
 
     /// 仓库里的示例配置必须能被当前版本解析。

@@ -114,6 +114,22 @@ cor3-node.exe node.json
 [warn] 脚本 valuable-sell-steps  4 个函数名待现场核实：…
 ```
 
+**几个值可以用环境变量临时覆盖**，不必改那台机器上的配置文件、也不必重启：
+
+| 环境变量 | 覆盖 `node.json` 里的 | 什么时候用 |
+|---|---|---|
+| `COR3_SERVER` | `server` | 服务器换地址了，或同一台机器要临时连另一台 |
+| `COR3_REGISTER_CODE` | `registerCode` | 换注册码 |
+| `COR3_BITBROWSER_URL` | `bitbrowserUrl` | 指纹浏览器换了端口 |
+
+```bash
+set COR3_SERVER=http://10.0.0.9:27070
+cor3-node.exe --check node.json   # 会显示覆盖后的地址，并注明来自环境变量
+```
+
+规则：**环境变量 > 配置文件**；变量设成空值（`set COR3_SERVER=`）等于没设，不会把地址清空。
+`nodeId` 与 `accounts` 故意不支持这样改——那两项换了等于换了台节点，应当改文件。
+
 ## 网关配置
 
 `gateway/config.yaml` 里两处名字要分清：
