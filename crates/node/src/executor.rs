@@ -1114,32 +1114,36 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // 页面上没有 `chrome` 对象时（比如扩展没注入），返回
         // `{present:false}` 而不是报错：那样调用方看得出「扩展没加载」，
         // 比一个含糊的 error 有用。
-        // 版本号：把页面上所有名字带 version 的 `__cor3*` 键的**值**原样读出来。
+        // 版本号与市场可用性：把页面上几个关键 `__cor3*` 键的**值**原样读出来。
         //
         // **为什么需要这个字段**（2026-12-08 补步 11 时发现）：
         // `helper_call __cor3WebVersion` 报 `TypeError: window.__cor3WebVersion is not a function`
         // —— 说明这些键**存在但不是函数**，是普通值。`helper_call` 只会 `window[fn](...)`，
-        // 对非函数必然抛错。所以「读版本」这条路不能走 helper_call。
+        // 对非函数必然抛错，而且抛错会被记成 `unknown`、连几次把账号推进 blocked。
         //
-        // 这个字段走另一条路：直接 `typeof` + 读值，函数就调用一次，非函数就原样取出。
-        // 顺带把 localStorage 里所有键名带 version / patch / system 的项也带上，
-        // 因为版本可能记在那里而不是 window 上。
+        // 这个字段走另一条路：`typeof` 判过再决定调不调，非函数原样取出。
+        //
+        // 除了版本，还读两个**市场可用性**的标志（03 文档记过它们是关键）：
+        // `__cor3ServerTypeMap`（false = 没进服务器列表）、`__cor3HomeMarketCache`。
+        // 这两个也是值不是函数，同样不能用 helper_call 读。
         //
         // 输出形如：
-        //   {"window":{"__cor3SystemVersion":"3.104.9","__cor3PatchVersion":{...}},
-        //    "storage":{"system-version":"..."}}
+        //   {"window":{"__cor3SystemVersion":3.01,"__cor3ServerTypeMap":{...}},
+        //    "storage":{"system-flow-progress":"..."},"meta":{"updaterShown":"3.104.9"}}
         // 读不到的键不出现在结果里 —— 不写 null，免得跟「读到了但是 null」混。
         "versions" => {
             r#"(() => {
   const out = { window: {}, storage: {}, meta: {} };
-  // 1) window 上的 __cor3*Version / *Patch* 这类键
+  // 1) window 上的关键键：版本 + 市场可用性
   for (const k of Object.keys(window)) {
     if (!/cor3/i.test(k)) continue;
-    if (!/version|patch/i.test(k)) continue;
+    // 版本类，或市场可用性标志
+    const isVersion = /version|patch/i.test(k);
+    const isMarket = /ServerTypeMap|HomeMarketCache|LastMarketId/i.test(k);
+    if (!isVersion && !isMarket) continue;
     try {
       const v = window[k];
       if (typeof v === 'function') {
-        // 是函数就调一次，但只调看起来无参的（version 类基本都无参）
         try { out.window[k] = v(); } catch (e) { out.window[k] = '[call failed: ' + e.message + ']'; }
       } else {
         out.window[k] = v;

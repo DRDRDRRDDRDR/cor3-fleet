@@ -140,8 +140,37 @@ Step10 买 Porter-Lite r4 约 13225 CR（Step9 的钱正好够）
 - **在 Updater 里点 `UpdaterApplicationVersionTrigger`（版本下拉）**，看列表里有没有可切换的版本
 - 查 `localStorage['iceos-updater-last-read-version']` 是干什么的（实测值是 `"3.104.9"`）
 - 看 Updater 的「更新历史」tab（`ChamferedTab` 有两个）里有没有版本记录
-- **最重要**：seq2 的 systemVersion 是 3.01，但 seq1/seq3 是 3.02 ——
-  **对比三个号的差异**（做完哪些任务才升到 3.02）可能比猜机制更快
+
+### ⚠ 2026-12-08 更关键的发现：seq2 的 ServerTypeMap 是空的
+
+三号横向对比（读法 `{"do":"observe_page","fields":["versions"]}`）：
+
+| 项 | seq1 | seq2 | seq3 |
+|---|---|---|---|
+| `__cor3SystemVersion` | 3.02 | **3.01** | 3.02 |
+| `__cor3ServerTypeMap` | **6 个服务器** | **键不存在** | **6 个服务器** |
+| `__cor3LastMarketId` | 有 | **无** | 有 |
+| `progress` | 111/200 | **0/200** | 126/200 |
+
+**seq2 上 `__cor3ServerTypeMap` 连这个键都不存在** ——
+不是 `false`，不是空对象，是**从没成功加载过服务器列表**。
+而 §5 早就记过判据：「`__cor3ServerTypeMap`（false 表示没进服务器列表）」。
+
+**所以「接不了单」的直接原因是市场不存在，不是版本号不够。**
+
+`systemVersion 3.01` 与 `progress 0/200` 同时出现在 seq2 上，
+而 seq1/seq3 都是「progress 100+ 且 version 3.02」。
+**无法区分 3.01 是原因还是结果** —— 两种解释都成立：
+
+1. 版本不够 → 进不了服务器列表 → 市场不存在
+2. 没进过服务器列表 → 模块未初始化 → 版本号停在 3.01
+
+**建议先查第 2 条**：seq2 卡在哪个界面、为什么没进服务器列表。
+只调版本号而 ServerTypeMap 仍为空，市场照样不存在。
+
+**读值别用 helper_call**：`__cor3ServerTypeMap` 是值不是函数，
+`helper_call` 必抛 `TypeError`，而**这个错会被计成 `unknown`，
+连几次把账号推进 blocked**。2026-12-08 我这么干把 seq1/seq3 也推进了 blocked。
 
 **Daily Ops**：终端 `daily`；三种轮换 daily diagnostics / waveform interceptions / forensic audits；信号解码小游戏按整除性区分 Morse 或 Binary 后提交。⚠ 冲突：wiki 写 00:00 GMT 重置，旧文档实测「本地 08:00」——两者其实是同一时刻（UTC 0 点 = 北京 08:00），不是冲突。Discipline 成就要连续 15 天。
 

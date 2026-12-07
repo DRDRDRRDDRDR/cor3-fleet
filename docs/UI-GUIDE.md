@@ -210,6 +210,75 @@ core + tech，不是 corie + tech。全仓库原来 26 处全拼错。
 输入完 URL 之后需要回车才会导航。`Action::UiPressKey` 支持 `Enter`，
 但**「回车之后发生什么」没有在真号上验证过**——那是写操作。
 
+## seq2 接不了单的真因：ServerTypeMap 是空的（2026-12-08 决定性实测）
+
+**这一节回答了「seq2 到底缺什么」，结论与 systemVersion 的关系需要重新理解。**
+
+### 三号横向对比
+
+读法：`{"do":"observe_page","fields":["versions"]}`
+（`versions` 字段会读版本号 + 市场可用性标志，都是**值不是函数**，不能用 `helper_call`）
+
+| 项 | seq1 | seq2 | seq3 |
+|---|---|---|---|
+| `__cor3SystemVersion` | 3.02 | **3.01** | 3.02 |
+| `__cor3ServerTypeMap` | **6 个服务器** | **键不存在** | **6 个服务器** |
+| `__cor3LastMarketId` | 有 | **无** | 有 |
+| `progress` | 111/200 | **0/200** | 126/200 |
+| CR | 23,812 | 3,600 | 28,476 |
+
+`ServerTypeMap` 的 6 个条目（seq1 与 seq3 完全相同）：
+
+```
+Home Server            Home
+RM7-E1L3               CEDRT public   defence 5
+RM7-E1L5               CEDRT public   defence 5
+RM7-E1SCP              CEDRT private  defence 12
+RM7-N2ECP              CEDRT private  defence 12
+RM7-E1L2CT             CEDRT private  defence 7
+```
+
+### 结论：seq2 根本没进过服务器列表
+
+`__cor3ServerTypeMap` 在 seq2 上**连这个键都不存在**（不是 `false`、不是空对象）。
+
+`03-GAME-DOMAIN-KNOWLEDGE.md` 早记过这个判据：
+
+> `__cor3ServerTypeMap`（false 表示没进服务器列表）
+
+**seq2 比 false 更彻底 —— 它从没成功加载过服务器列表。**
+
+### 这对「systemVersion 3.01」意味着什么
+
+两种可能，**目前无法区分**：
+
+1. `systemVersion 3.01` 是**原因**：版本不够 → 进不了服务器列表 → 市场不存在
+2. `systemVersion 3.01` 是**结果**：没进过服务器列表 → 相关模块未初始化 → 版本号停在 3.01
+
+**第三种可能更值得怀疑**：`progress 0/200` 与 `systemVersion 3.01` 同时出现，
+而 seq1/seq3 都是「progress 100+ 且 version 3.02」。
+三个号唯一确定的结构性差异是 —— **seq2 从没走出过 os 阶段的第一步**。
+
+### 因此「升级 systemVersion」可能是个伪命题
+
+如果真正该做的是「让 seq2 进入服务器列表」，那 `systemVersion` 会自动跟着变。
+反过来只调版本号而 ServerTypeMap 仍为空，市场照样不存在。
+
+**建议的下一步（按可行性）**：
+
+1. **看 seq2 现在停在哪个界面** —— 截图 + `text`，判断是卡在加载、还是需要点某个入口
+2. **对比 seq1/seq3 进入服务器列表做了什么** —— 它们的 `progress` 已经不是 0，
+   说明走过这条路的早期步骤
+3. **不要再去调 systemVersion** —— 没有任何证据表明它是可独立调节的
+
+### 顺带记一条硬教训
+
+`helper_call __cor3ServerTypeMap` 会报 `TypeError: ... is not a function`，
+而且**这个错误会被计成 `unknown`**，连几次就把账号推进 `blocked`。
+
+我这次读三个号全报这个错，把 seq1/seq3 也推进了 blocked —— 本来它们是好的。
+**读值一律走 `observe_page` 的 `versions` 类字段，不要用 `helper_call`。**
+
 ## 版本号：三个不同的字段（2026-12-08 决定性实测）
 
 **这一节解开了「市场按什么判断版本」的疑问。**
