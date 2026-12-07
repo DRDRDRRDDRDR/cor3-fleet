@@ -359,6 +359,7 @@ docs/        部署、网关、复盘、游戏知识
 
 ## 文档
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) —— **架构裁决**：Rust 是唯一编排层，以及为什么（先读这个）
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) —— 从零到六个号的完整部署演练
 - [`docs/FEATURES.md`](docs/FEATURES.md) —— 功能清单与测试覆盖：它到底做到了什么程度
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) —— 网关口径与故障切换演练
