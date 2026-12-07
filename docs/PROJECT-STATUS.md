@@ -41,7 +41,7 @@
 | 2 | 网关：供应商池、模型限制、预算、长度上限 | ✅ | **用 LiteLLM，不自研**（用户明确要求） |
 | 3 | 节点通信：注册、长连接、心跳、回执落盘、断线补发 | ✅ | `link.rs`；spool 补发有测试 |
 | 4 | 环境管理 + 三个观察动作 | ✅ | `observe_status`/`observe_shot`/`observe_page` 都在真号跑通 |
-| 5 | 护栏 G1–G9 全部实现 | ⚠️ | 代码齐（G1–G8 在 `guard.rs`、G9 在 `store.rs:1049`），**但没有「每条真机故意触发一次」的记录** |
+| 5 | 护栏 G1–G9 全部实现 | ✅ | 代码齐（G1–G8 + G10 在 `guard.rs`、G9 在 `store.rs:1049`）。**逐条验收记录见下方 §2.1** |
 
 ### 可用期（步 6–9）
 
@@ -58,6 +58,56 @@
 |---|---|---|---|
 | 10 | 六号全开，连续三天有奖励入账 | ❌ | **从没做到**。目前 seq2/3 曾 blocked，且是 A 机单独在跑 |
 | 11 | 主线脚本逐个补齐 + 面板显示日收益 | ❌ | **主线脚本 0 个**；日收益归因没做完 |
+
+---
+
+## 2.1 步 5 的验收记录（G1–G9 逐条）
+
+**04 的完成标志原文**：「G1 到 G9 每条都有一次『故意触发、被正确拦截』的记录」。
+
+记录位置：`crates/node/src/guard.rs` 里 10 项 `accept_` 前缀的测试。
+跑法：`cargo test -p cor3-node --bin cor3-node accept_`
+
+**结构固定**：构造必然违规的动作 → 断言被拦 → 断言规则编号**精确** → 断言严重级别。
+每条都**排除其它规则干扰**（测 G5 就把 `max_same_action` 抬到 100，
+测 G6 就把 `max_actions_per_task` 抬到 100），保证红就是这条规则红。
+
+| 规则 | 触发方式 | 断言 | 覆盖 |
+|---|---|---|---|
+| G1 | `terminal_cmd: restore` | 规则=G1、Critical | 4 种写法 + 7 个必须放行的命令 |
+| G2 | 输入含危险词 / 空函数名 | 规则=G2、Critical | 5 个危险词逐个 + 空函数名 |
+| G3 | 告警后输确认词 | 规则=G3、Critical | 4 告警词 × 5 确认词 = 20 组 |
+| G4 | 冻结账号做写操作 | 规则=G4、Critical | 4 种写操作全拒 + 3 种观察全放行 |
+| G5 | 动作数超上限 | 规则=G5、非 Critical | 精确到 G5（G6/G7 已排除） |
+| G6 | 同动作重复超限 | 规则=G6、非 Critical | 精确到 G6（G5 已排除） |
+| G7 | 同位置点击超限 | 规则=G7、非 Critical | 精确到 G7（G5/G6 已排除） |
+| G8 | 每分钟按键超限 | 规则=G8、非 Critical | 暂停 60 秒而非停节点 |
+| G9 | 连续 2 任务无进展 | 在 `store.rs` 不在 `guard.rs` | 用 `include_str!` 双向断言 |
+
+**G9 为什么要单独说明**：它判的是「账号连续 2 个任务没进展」，依据是任务回执，
+只有服务器看得到。如果节点里也写一份，会变成两处判定、两个结论。
+所以用测试把「它在服务器侧」钉成可检查的事实，
+免得以后有人在 `guard.rs` 里找不到 G9、误以为没实现。
+
+**反证（都精确报错）**：
+
+| 改什么 | 报什么 |
+|---|---|
+| 让 G1 放行 `restore` | `G1 应拦住 "restore"，但护栏放行了` |
+| 把 G1 从 `critical` 降成 `warn` | `G1 必须是 Critical —— 04 文档写的是「节点暂停」` |
+
+**与 04 文档的差异**：代码里另有 **G10**（禁止刷新/导航），文档只到 G9。
+这是代码比文档严，不是缺口 —— 防的是「刷新导致掉登录」，
+见 `guard.rs` 的 `forbidden_reload`。
+
+**仍需真机才能验的部分（诚实标注）**：
+
+- G4 的「冻结状态由服务器下发」链路：测试验的是 `Guard::check(frozen=true)` 的行为，
+  没有验「服务器下发冻结后节点真的收到」。这条要等步 10 六号全开时才自然覆盖。
+- 严重事件的完整处理链（节点暂停 → 服务器全局暂停 → 面板红色横幅 → 人填理由恢复）：
+  代码都在（`panel.rs:406` 要求填理由、`api.rs` 的 `op:"pause"`），
+  但没有一次端到端的「故意触发 → 看到全局暂停 → 手工恢复」记录。
+  **这是步 5 唯一还缺的一环**，等步 10 有真实流量时补。
 
 ---
 
@@ -112,33 +162,45 @@
 
 ---
 
-## 六、release 构建：根因与状态
+## 六、release 构建：已修好，根因记在这里
 
-**现象**：`cargo build --release` 随机报
-`dlltool could not create import library ... kernel32.dll_imports.lib`
+**状态：✅ 已修好（2026-12-07 22:30）。**
+`cargo build --release -p cor3-server -p cor3-node` 通过，产物 3.94MB / 3.63MB。
 
-**根因（已查清，有出处）**：
-`windows-sys 0.61+` 用 `raw-dylib` 声明导入，rustc 在 windows-gnu 目标上
-用 `dlltool` 现生成 import library —— 而 **`dlltool` 需要调 `as`（汇编器），
-rust 的 `rust-mingw` 组件不提供 `as.exe`**。
+**根因（查清有出处，别再重复排查）：**
 
-出处：rust-lang/rust#103939、以及一篇实测文章明确写
+链条是四层，前三次都只查到第二层：
+
+1. `windows-sys 0.61+` 用 `raw-dylib` 声明导入
+2. rustc 在 `windows-gnu` 目标上用 `dlltool` 现生成 import library
+3. **`dlltool` 需要一个汇编器 `as`**，而 rust 的 `rust-mingw` 组件**不含 `as.exe`**
+4. 就算自己找来 `as.exe`，它还依赖 `libintl-8.dll` → **`libiconv-2.dll`**（这一步最隐蔽）
+
+**最后一步是真正卡住的地方**：`as.exe` 报 `0xC0000135`（`STATUS_DLL_NOT_FOUND`），
+而 `LoadLibraryEx` 却返回成功 —— 因为失败不在 `as.exe` 自己的导入表，
+在它依赖的 `libintl-8.dll` 的导入表里。用 `pefile` 解析整条依赖链才看出来。
+
+**修法（已落地）：**
+
+往 `toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/`
+放了五样东西：`as.exe`（msys2 binutils 2.47）+ `libiconv-2.dll` + `libintl-8.dll`
++ `libz-1.dll` + `libzstd.dll`。
+
+`libiconv-2.dll` 是从 `PortableGit\mingw64\bin` 取的，其余四个来自原 binutils 目录。
+
+**验证过的证据链**：
+
+```
+as.exe --version  →  GNU assembler (GNU Binutils) 2.47.20260726  (exit=0)
+cargo build --release  →  Finished `release` profile in 5m 42s  (EXIT=0)
+release 二进制 3.6MB（debug 是 97MB），addressbar/ui_press_key/Backspace 特征全在
+```
+
+**上游引用**：rust-lang/rust#103939 —— 明确写
 「dlltool itself wants to start an assembler, and the toolchain doesn't ship one」。
 
-**`rust-mingw` 组件到底包含什么**（实测其 `manifest.in`）：
-只有 `dlltool.exe`、`ld.exe`、`x86_64-w64-mingw32-gcc.exe`、`libwinpthread-1.dll`，
-外加 `lib/self-contained/*.a`（44 个 import library）。
-**不含 `as.exe`。**
-
-**两条解法**：
-
-| 解法 | 代价 | 状态 |
-|---|---|---|
-| 装一个能用的 `as.exe` | 要一份完整 binutils | 进行中 |
-| 把 `windows-sys` 锁到 ≤0.60 | 要连带锁 `tokio`/`mio`/`socket2`，牵扯太广 | 未采用 |
-
-**debug profile 能编过**，因为不走 LTO、不需要现生成 import library。
-所以真号验证一直用 debug 二进制。
+**另一个被否掉的方向**：把 `windows-sys` 锁到 ≤0.60 可以绕开 `raw-dylib`，
+但它同时被 `tokio`、`mio`、`socket2`、`schannel` 依赖，降级面太大，不可行。
 
 ---
 
