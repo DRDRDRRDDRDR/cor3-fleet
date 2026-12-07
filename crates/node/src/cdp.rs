@@ -433,8 +433,21 @@ impl Cdp {
 /// **必须派发完整事件序列**（`pointerdown → mousedown → pointerup → mouseup → click`）：
 /// 游戏界面组件大多监听 pointer/mouse 的按下抬起，只调 `el.click()` 常常没反应。
 /// 2026-12-07 实测：任务栏图标用单纯 click() 时灵时不灵，补全四段后稳定。
+/// 按可见文字点击。
+///
+/// `count > 1` 时在**同一个 JS 执行里**连派发 —— 双击的判定窗口只有几百毫秒，
+/// 拆成两次动作（中间隔着 CDP 往返）只会被浏览器当成两次单击。
+///
+/// 实测（2026-12-08）：桌面文件夹 `Chris_Tong_Intel` 要双击才打开；
+/// 用两条 `ui_click` 时文件夹只是被选中、界面完全没动。
 pub fn click_by_text_js(text: &str) -> String {
+    click_by_text_count_js(text, 1)
+}
+
+/// 同 [`click_by_text_js`]，但可以指定连点次数（1..=3）。
+pub fn click_by_text_count_js(text: &str, count: u32) -> String {
     let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    let times = count.clamp(1, 3);
     format!(
         r#"(() => {{
   const target = {t}.trim();
@@ -451,11 +464,20 @@ pub fn click_by_text_js(text: &str) -> String {
   const mk = (type) => type.startsWith('pointer')
     ? new PointerEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
     : new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
-  for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
-    hit.dispatchEvent(mk(type));
+  const once = (detail) => {{
+    for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
+      const ev = mk(type);
+      try {{ Object.defineProperty(ev, 'detail', {{value: detail}}); }} catch (e) {{}}
+      hit.dispatchEvent(ev);
+    }}
+    hit.click && hit.click();
+  }};
+  const times = {times};
+  for (let i = 1; i <= times; i++) once(i);
+  if (times > 1) {{
+    hit.dispatchEvent(new MouseEvent('dblclick', {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window, detail:2}}));
   }}
-  hit.click && hit.click();
-  return {{ok:true, x, y}};
+  return {{ok:true, x, y, times}};
 }})()"#
     )
 }

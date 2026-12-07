@@ -42,6 +42,20 @@ pub enum Action {
         selector: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// 连点几次，默认 1。
+        ///
+        /// **为什么必须在同一次动作里连点，而不是写两条 `ui_click`：**
+        /// 2026-12-08 实测：桌面上的文件夹 `Chris_Tong_Intel` 需要**双击**才打开。
+        /// 写成两条 `ui_click` 时，两次点击之间隔着一次 CDP 往返（几十到几百毫秒），
+        /// 浏览器**不认这是双击**，只当成两次单击 —— 结果是文件夹被选中、界面没动。
+        /// 截图 `data/evidence/2026-12-08/dbl-seq2-200023.png` 就是这个状态。
+        ///
+        /// 双击的判定窗口是几百毫秒，只有把两次点击放进同一个 JS 执行里
+        /// （间隔由脚本自己控制）才能稳定命中。
+        ///
+        /// 上限 3：再多就不是「双击」而是连点器了，那属于 G7 该管的事。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
     /// 在输入框里输入文字。先聚焦，再逐字符发送按键。
     UiType { selector: String, text: String },
@@ -217,10 +231,17 @@ impl Action {
             Action::AppOpen { app } => format!("app_open:{app}"),
             Action::AppClose { app } => format!("app_close:{app}"),
             Action::TerminalCmd { cmd } => format!("terminal_cmd:{}", cmd.trim().to_lowercase()),
-            Action::UiClick { selector, text } => format!(
-                "ui_click:{}:{}",
+            // 签名里带上 `count`：单击与双击是**不同动作**，
+            // 签成一样会让 G6「同一动作重复」把「双击打开文件夹」误判成重复点击。
+            Action::UiClick {
+                selector,
+                text,
+                count,
+            } => format!(
+                "ui_click:{}:{}:x{}",
                 selector.clone().unwrap_or_default(),
-                text.clone().unwrap_or_default()
+                text.clone().unwrap_or_default(),
+                count.unwrap_or(1)
             ),
             Action::UiType { selector, text } => {
                 format!(

@@ -5,6 +5,58 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-08 05:30 **seq2 的 `Chris_Tong_Intel` 到底缺什么：文件不缺，事没做完。**
+  **结论：seq2 与 seq1 的这个文件夹内容完全一致，都是两个文件。**
+  | 文件 | seq2 | seq1 |
+  |---|---|---|
+  | `Dossier C.S. Tong.png` | ✅ | ✅ |
+  | `Forum_Screenshot.png` | ✅ | ✅ |
+  截图 seq2 `dbl4-seq2-204210.png`；seq1 `intel-seq1-204314.png`。
+  **所以「文件不全」这条排除了。** 差的是后面两步：读没读、以及回话。
+  **两个文件的实际内容（本轮在 seq2 上逐个打开确认）**：
+  1. `Dossier C.S. Tong.png` —— 标题 `SUBJECT PROFILE: C.S. TONG`，
+     正文含 `Christopher Selm Tong` / `Hxni-S engineer` /
+     `Current Assignment: RM7NODE-07`；末尾 `Intel suggestion`。
+     截图 `img2-seq2-204535.png`。
+  2. `Forum_Screenshot.png` —— 论坛截图，帖子 `New design - KRVA BB`，
+     高亮处正是 Aurana 说的那个链接：
+     > `Try copying this link to a browser, we had no time to check it.`
+     > `https://cito16-storage.corie`
+     截图 `img3-seq2-204649.png`。
+  **对上了 Aurana 的三件事**：
+  | 要求 | 具体是什么 | seq2 状态 |
+  |---|---|---|
+  | review their contents | 读那两张图 | 本轮已读 |
+  | find his profile in the DATABASE | Messenger → `CORIE 数据库` → `PERSON Christopher Tong` | **未做** |
+  | check the link in one of the screenshots | `https://cito16-storage.corie` | **未做** |
+  **旁证**：seq1 的浏览器站点列表里已有 `CiTo16 Drone Files` /
+  `https://cito16-storage.corie`，seq2 的没有。
+  也就是说 seq1 **真的打开过那个链接**，seq2 没有 ——
+  这不是「界面差异」，是「这件事没做过」。
+  **顺带做出一个关键能力：`ui_click` 现在支持 `count`（双击）。**
+  **为什么非做不可**：桌面文件夹要**双击**才打开，而两条 `ui_click` 拼不出双击 ——
+  中间隔着一次 CDP 往返（几十到几百毫秒），**浏览器只当成两次单击**，
+  结果是文件夹被选中（蓝色高亮）、界面完全没动。
+  截图 `dbl-seq2-200023.png` 就是这个状态，我一开始还以为是「点不开」。
+  实现要点：**在同一个 JS 执行里连派发**，两次点击间隔由脚本控制；
+  `count > 1` 时额外补一个 `dblclick`（有些组件只监听它）；上限 3（再多就是连点器，归 G7 管）。
+  动作签名里也带上 `count` —— 不带的话 G6「同一动作重复」
+  会把「双击打开文件夹」当成重复点击同一处，第 6 次就拦下来。
+  **新增守卫测试两条**：
+  - `double_click_dispatches_twice_in_one_eval`：
+    必须循环按 times 派发、必须补 dblclick、上限必须 clamp(1,3)；
+  - `click_signature_distinguishes_double_from_single`：
+    单击与双击必须是不同签名。
+  **实测验证**：`count:2` 后双击「废纸篓」弹出废纸篓窗口，
+  双击 `Chris_Tong_Intel` 弹出文件列表 —— 两件事都验证过。
+  **下一步（要写操作，先确认再动）**：
+  `PERSON Christopher Tong` 要发进 Messenger 的 `CORIE 数据库` 对话，
+  `https://cito16-storage.corie` 要用游戏内浏览器打开。
+  **两条都会改剧情状态，不是只读侦察。**
+  测试 283 → **285**，零 warning、fmt 零差异、clippy 干净。
+  **双机状态**：A 机 seq1/seq2 idle；seq2 本轮被 not-found 推了一次 blocked 已恢复。
+  B 机 node-b 仍 0.1.0 旧版。
+
 - 2026-12-08 05:00 **解锁 NETWORK_MAP 差哪一步，逐条对照查清了：seq2 的 Aurana 对话停在 `10.11` 的「Will do」。**
   **两侧对话差异（只读逐条比对）**：
   | | seq2（锁着） | seq1（已解锁） |

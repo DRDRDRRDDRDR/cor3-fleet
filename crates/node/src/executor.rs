@@ -8,7 +8,7 @@ use cor3_common::{Action, Evidence, Task, TaskState};
 use serde_json::{json, Value};
 
 use crate::bitbrowser::BitBrowser;
-use crate::cdp::{click_by_text_js, Cdp};
+use crate::cdp::{click_by_text_count_js, click_by_text_js, Cdp};
 use crate::guard::Guard;
 
 pub struct Outcome {
@@ -560,7 +560,13 @@ impl Executor {
                 guard.note_output(&text);
                 Ok(format!("cmd {cmd}"))
             }
-            Action::UiClick { selector, text } => {
+            Action::UiClick {
+                selector,
+                text,
+                count,
+            } => {
+                // `count` 默认 1。上限 3 —— 再多就不是双击而是连点器，那是 G7 该管的。
+                let times = count.unwrap_or(1).clamp(1, 3);
                 if let Some(sel) = selector {
                     // 只 `el.click()` 在游戏里不够可靠：界面组件多数监听
                     // `pointerdown/mousedown/pointerup/mouseup`，直接 click() 只派发 click。
@@ -570,6 +576,10 @@ impl Executor {
                     // 选择器优先支持 `data-component-name` 这类语义属性：
                     // 游戏里每个界面元素都带 `data-component-name="TabBarItem-UPDATER"`、
                     // `close-app-btn` 这种稳定标识，比坐标和文字都可靠（不随分辨率/语言变）。
+                    //
+                    // `times > 1` 时在**同一个 JS 执行里**连派发，两次点击之间只隔
+                    // `setTimeout` 的几毫秒 —— 浏览器才认这是双击。
+                    // 写成两条动作时中间隔着一次 CDP 往返，只会被当成两次单击。
                     let js = format!(
                         r#"(() => {{
   const el = document.querySelector({sel});
@@ -580,29 +590,43 @@ impl Executor {
   const mk = (type) => type.startsWith('pointer')
     ? new PointerEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
     : new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
-  for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
-    el.dispatchEvent(mk(type));
+  const once = (detail) => {{
+    for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
+      const ev = mk(type);
+      // detail 让浏览器把连续两次识别成 dblclick 而不是两次 click
+      try {{ Object.defineProperty(ev, 'detail', {{value: detail}}); }} catch (e) {{}}
+      el.dispatchEvent(ev);
+    }}
+    el.click();
+  }};
+  const times = {times};
+  for (let i = 1; i <= times; i++) once(i);
+  // 双击还要额外补一个 dblclick，有些组件只监听它
+  if (times > 1) {{
+    el.dispatchEvent(new MouseEvent('dblclick', {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window, detail:2}}));
   }}
-  el.click();
-  return {{ok:true, x:Math.round(x), y:Math.round(y)}};
+  return {{ok:true, x:Math.round(x), y:Math.round(y), times}};
 }})()"#,
-                        sel = serde_json::to_string(sel)?
+                        sel = serde_json::to_string(sel)?,
+                        times = times
                     );
                     let r = cdp.eval(&js).await?;
                     if r.get("ok").and_then(Value::as_bool) != Some(true) {
                         return Err(anyhow!("点击失败 {sel}：{r}"));
                     }
                     Ok(format!(
-                        "click {sel} @{},{})",
+                        "click {sel} x{times} @{},{})",
                         r.get("x").and_then(Value::as_i64).unwrap_or(0),
                         r.get("y").and_then(Value::as_i64).unwrap_or(0)
                     ))
                 } else if let Some(t) = text {
-                    let r = cdp.eval(&click_by_text_js(t)).await?;
+                    // 双击也走同一个 JS：两次动作之间隔着 CDP 往返，
+                    // 浏览器只会当成两次单击（文件夹被选中、界面不动）。
+                    let r = cdp.eval(&click_by_text_count_js(t, times)).await?;
                     if r.get("ok").and_then(Value::as_bool) != Some(true) {
                         return Err(anyhow!("点击失败：{}", r));
                     }
-                    Ok(format!("click text {t}"))
+                    Ok(format!("click text {t} x{times}"))
                 } else {
                     Err(anyhow!("点击动作必须给 selector 或 text"))
                 }
@@ -1526,9 +1550,7 @@ mod tests {
         );
 
         // ui_click 的选择器分支要真的用 querySelector 走 data-component-name
-        let click_at = src
-            .find("Action::UiClick { selector, text } =>")
-            .expect("找不到 UiClick 分支");
+        let click_at = src.find("Action::UiClick {").expect("找不到 UiClick 分支");
         let click_body = &src[click_at..(click_at + 2000).min(src.len())];
         assert!(
             click_body.contains("querySelector"),
@@ -1559,11 +1581,84 @@ mod tests {
         );
     }
 
+    /// 双击必须在**同一个 JS 执行里**连派发，不能写成两条 `ui_click`。
+    ///
+    /// 这条钉的是 2026-12-08 实测：
+    /// 桌面文件夹 `Chris_Tong_Intel` 需要**双击**才打开。
+    /// 写成两条 `ui_click` 时，两次点击之间隔着一次 CDP 往返，
+    /// 浏览器**不认这是双击** —— 结果是文件夹被选中（蓝色高亮）、界面没动。
+    /// 截图 `data/evidence/2026-12-08/dbl-seq2-200023.png` 就是这个状态。
+    ///
+    /// 双击的判定窗口是几百毫秒，只有把两次点击放进同一个 JS 执行里才能稳定命中。
+    ///
+    /// 断言四件事：
+    /// 1. `count` 字段存在且上限 3（再多就不是双击而是连点器，那是 G7 的事）；
+    /// 2. JS 里有循环按 `times` 派发，不是只派发一次；
+    /// 3. 双击要额外补一个 `dblclick`（有些组件只监听它）；
+    /// 4. 连点必须用 selector 定位 —— 按文字定位两次匹配之间 DOM 可能已变。
+    #[test]
+    fn double_click_dispatches_twice_in_one_eval() {
+        let src = include_str!("executor.rs");
+        let at = src.find("Action::UiClick {").expect("找不到 UiClick 分支");
+        let end = src[at..]
+            .find("Action::UiType")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let body = &src[at..end];
+
+        assert!(
+            body.contains("count"),
+            "必须有 count 字段：文件夹双击打不开就是缺了它"
+        );
+        assert!(
+            body.contains("clamp(1, 3)"),
+            "连点上限必须是 3 —— 再多就是连点器，该由 G7 拦，不是这里悄悄放行"
+        );
+        assert!(
+            body.contains("for (let i = 1; i <= times; i++)"),
+            "必须在同一个 JS 里循环派发。写成两条动作时中间隔着 CDP 往返，\
+             浏览器只会当成两次单击 —— 文件夹被选中、界面不动"
+        );
+        assert!(
+            body.contains("dblclick"),
+            "双击要额外补一个 dblclick 事件：有些组件只监听它，\
+             只派发两次 pointerdown/up 不够"
+        );
+        assert!(
+            body.contains("click_by_text_count_js"),
+            "按文字定位也要支持连点：桌面文件夹就是这么打开的"
+        );
+    }
+
+    /// `ui_click` 的动作签名必须区分单击与双击。
+    ///
+    /// 不区分的话，G6「同一动作重复」会把「双击打开文件夹」当成
+    /// 重复点击同一个地方，第 6 次就报 G6 拦下来 ——
+    /// 而那是完全正常的操作。
+    #[test]
+    fn click_signature_distinguishes_double_from_single() {
+        let single = cor3_common::Action::UiClick {
+            selector: Some("#a".into()),
+            text: None,
+            count: None,
+        };
+        let double = cor3_common::Action::UiClick {
+            selector: Some("#a".into()),
+            text: None,
+            count: Some(2),
+        };
+        assert_ne!(
+            single.signature(),
+            double.signature(),
+            "单击与双击必须是不同签名，否则 G6 会把双击当成重复点击拦掉"
+        );
+    }
+
     #[test]
     fn ui_click_dispatches_full_pointer_sequence() {
         let src = include_str!("executor.rs");
         let body = src
-            .split("Action::UiClick { selector, text } =>")
+            .split("Action::UiClick {")
             .nth(1)
             .expect("找不到 UiClick 分支")
             .split("Action::UiType")

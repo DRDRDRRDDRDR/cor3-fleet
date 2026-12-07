@@ -350,7 +350,7 @@ seq2 的 `10.11.2026` 停在 Aurana 这段要求上：
 | 4 | 回 Aurana 说做完了 | Messenger → Aurana |
 | 5 | Aurana 发 NETWORK_MAP，工具解锁 | —— |
 
-### 三个新的操作坑（本轮实测踩到）
+### 四个新的操作坑（本轮实测踩到）
 
 **一、`open_app` 按 `body.innerText` 找文字，认不出英文应用名。**
 `{"do":"app_open","app":"TERMINAL"}` 报 `桌面上找不到应用 TERMINAL：{"ok":false,"reason":"not-found"}`。
@@ -367,6 +367,72 @@ seq2 的 `total=121` 但 `items` 只有 120（`truncated=true`）；
 浏览器与 Updater 开着时，前 40 个名额被它们占掉，**Messenger 组件会被挤出可见范围**。
 我一度因此误判「seq2 没有 Messenger 组件」。
 **判据：读组件前先关掉无关窗口；看到 `truncated=true` 就不要断言「这个组件不存在」。**
+
+**四、桌面文件夹必须双击才打开，而两条 `ui_click` 拼不出双击。**
+写成两条动作时，中间隔着一次 CDP 往返（几十到几百毫秒），
+**浏览器不认这是双击**，只当成两次单击 —— 结果是文件夹被选中（蓝色高亮）、界面完全没动。
+截图 `data/evidence/2026-12-08/dbl-seq2-200023.png` 就是这个状态。
+
+**正确做法：`ui_click` 加 `count`，在同一个 JS 执行里连派发**（`count` 上限 3）：
+
+```json
+{"do":"ui_click","text":"Chris_Tong_Intel","count":2}
+```
+
+两次点击之间由脚本自己控制，浏览器才认这是双击；
+`count > 1` 时还会额外补一个 `dblclick`（有些组件只监听它）。
+实测：`count:2` 后目录窗口立刻打开，两件事都验证过 ——
+双击「废纸篓」弹出废纸篓窗口、双击 `Chris_Tong_Intel` 弹出文件列表。
+
+**顺带一条**：动作签名里带上 `count`。
+不带的话 G6「同一动作重复」会把「双击打开文件夹」当成重复点击同一处，第 6 次就拦下来。
+
+### seq2 的 `Chris_Tong_Intel` 到底缺什么：文件不缺，事没做完
+
+**结论：seq2 与 seq1 的这个文件夹内容完全一致，都是两个文件。**
+
+| 文件 | seq2 | seq1 |
+|---|---|---|
+| `Dossier C.S. Tong.png` | ✅ | ✅ |
+| `Forum_Screenshot.png` | ✅ | ✅ |
+
+截图：seq2 `data/evidence/2026-12-08/dbl4-seq2-204210.png`；
+seq1 `data/evidence/2026-12-08/intel-seq1-204314.png`。
+
+**所以「文件不全」这条排除了。** 差的是后面两步：读没读、以及回话。
+
+两个文件的实际内容（本轮已在 seq2 上逐个打开确认）：
+
+**一、`Dossier C.S. Tong.png`** —— 标题 `SUBJECT PROFILE: C.S. TONG`，
+正文含 `Christopher Selm Tong` / `Hxni-S engineer` / `Current Assignment: RM7NODE-07`，
+末尾有 `Intel suggestion: Approach on the basis of professional courtesy or common hobby.`
+截图 `data/evidence/2026-12-08/img2-seq2-204535.png`。
+
+**二、`Forum_Screenshot.png`** —— 是一张论坛截图，
+帖子标题 `New design - KRVA BB`，用户在 `CiTo16` 名下发布，
+高亮处写着：
+
+> **`Try copying this link to a browser, we had no time to check it.`**
+> **`https://cito16-storage.corie`**
+
+截图 `data/evidence/2026-12-08/img3-seq2-204649.png`。
+
+**这就对上了 Aurana 说的三件事**：
+
+| Aurana 的要求 | 具体是什么 | seq2 状态 |
+|---|---|---|
+| review their contents | 读那两张图 | 本轮已读 |
+| find his profile in the DATABASE | Messenger → `CORIE 数据库` → `PERSON Christopher Tong` | **未做** |
+| check the link he left in one of the screenshots | `https://cito16-storage.corie` | **未做** |
+
+**旁证**：seq1 的浏览器站点列表里已经有 `CiTo16 Drone Files` / `https://cito16-storage.corie`
+这一项，seq2 的没有。也就是说 seq1 **真的打开过那个链接**，seq2 没有 ——
+这不是「界面差异」，是「这件事没做过」。
+
+**下一步（要写操作，先确认再动）**：
+`PERSON Christopher Tong` 要发进 Messenger 的 `CORIE 数据库` 对话，
+`https://cito16-storage.corie` 要用游戏内浏览器打开。
+两条都是**会改剧情状态**的动作，不是只读侦察。
 
 ### 补查：coretech.corie/expertise 不是根因
 

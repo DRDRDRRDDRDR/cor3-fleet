@@ -161,7 +161,7 @@ impl Guard {
         }
 
         // G7 同一位置点击
-        if let Action::UiClick { selector, text } = action {
+        if let Action::UiClick { selector, text, .. } = action {
             let key = selector
                 .clone()
                 .or_else(|| text.clone())
@@ -264,6 +264,7 @@ mod tests {
         let click = Action::UiClick {
             selector: Some("#a".into()),
             text: None,
+            count: None,
         };
         assert_eq!(g.check(&click, true).unwrap_err().rule, "G4");
         // 观察动作在冻结时仍允许
@@ -305,6 +306,7 @@ mod tests {
         let c = Action::UiClick {
             selector: Some("#x".into()),
             text: None,
+            count: None,
         };
         assert!(g2.check(&c, false).is_ok());
         assert_eq!(g2.check(&c, false).unwrap_err().rule, "G7");
@@ -342,7 +344,7 @@ fn forbidden_reload(action: &Action) -> Option<String> {
                 .find(|k| s.contains(*k))
                 .map(|k| format!("扩展函数调用里出现 {k}"))
         }
-        Action::UiClick { selector, text } => {
+        Action::UiClick { selector, text, .. } => {
             let t = format!(
                 "{} {}",
                 text.clone().unwrap_or_default(),
@@ -397,11 +399,13 @@ mod g10_tests {
         let bad = Action::UiClick {
             selector: None,
             text: Some("刷新页面".into()),
+            count: None,
         };
         assert_eq!(g.check(&bad, false).unwrap_err().rule, "G10");
         let ok = Action::UiClick {
             selector: None,
             text: Some("点击以靠近".into()),
+            count: None,
         };
         assert!(g.check(&ok, false).is_ok());
     }
@@ -552,6 +556,7 @@ mod g10_tests {
             Action::UiClick {
                 selector: Some("#a".into()),
                 text: None,
+                count: None,
             },
             Action::UiType {
                 selector: "#a".into(),
@@ -643,6 +648,7 @@ mod g10_tests {
         let c = Action::UiClick {
             selector: Some("#same-btn".into()),
             text: None,
+            count: None,
         };
         assert!(g.check(&c, false).is_ok(), "第 1 次点击应允许");
 
@@ -717,6 +723,7 @@ mod g10_tests {
                 Action::UiClick {
                     selector: Some("#a".into()),
                     text: None,
+                    count: None,
                 },
                 true,
             ),
