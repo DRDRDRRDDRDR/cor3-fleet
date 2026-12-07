@@ -581,6 +581,9 @@ struct ControlReq {
     op: String,
     #[serde(default)]
     task_id: Option<String>,
+    /// `op = "unblock"` 时要解封的账号别名。
+    #[serde(default)]
+    alias: Option<String>,
     #[serde(default)]
     reason: String,
 }
@@ -608,6 +611,34 @@ async fn control(
                     chrono::Utc::now().timestamp(),
                 );
             }
+        }
+        // 人工解封 blocked 账号。这是该状态唯一的出口 ——
+        // `claim_for_node` 会跳过 blocked，而账号回 idle 又只能靠任务跑完，
+        // 不从这里开一条路就是死锁。理由必须留痕：这是一次人工干预，
+        // 事后要能对上「谁在什么时候放的、为什么」。
+        "unblock" => {
+            let Some(alias) = req.alias.as_deref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "unblock 需要 alias"})),
+                )
+                    .into_response();
+            };
+            if !st.store.unblock_account(alias) {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": format!("没有这个账号：{alias}")})),
+                )
+                    .into_response();
+            }
+            st.store.push_event(
+                "admin",
+                "account.unblocked",
+                None,
+                Some(alias),
+                json!({"reason": req.reason}),
+                chrono::Utc::now().timestamp(),
+            );
         }
         other => {
             return (

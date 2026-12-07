@@ -812,6 +812,40 @@ impl Store {
         });
     }
 
+    /// 人工解封一个 `blocked` 账号。
+    ///
+    /// **为什么需要这个：`blocked` 是个死锁状态。**
+    ///
+    /// `claim_for_node` 会跳过 `blocked` 账号（`a.state != "blocked"`），
+    /// 而账号回到 `idle` 的唯一路径是「有一条任务跑完（`Done`）」。
+    /// 两者合起来就是：**解封需要跑任务，跑任务需要先解封**。
+    /// 一旦账号被推进 `blocked`，除了改状态文件或 `upsert_account`（会清空
+    /// `last_status`，等于丢掉所有历史读数），没有任何办法把它拿出来。
+    ///
+    /// 2026-12-07 实测踩到这个：seq1/2/3 因历史截图超时进了 `blocked`，
+    /// 根因已在 v0.2.0 修掉，但三条号无法自行恢复 —— `revoke` 只改任务状态、
+    /// 不改账号状态，试过无效。
+    ///
+    /// 这个函数做两件事，缺一不可：
+    /// 1. 把 `state` 置回 `idle`；
+    /// 2. **把 `no_progress` 清零** —— 不清的话，下一条任务但凡不达标就立刻
+    ///    再次撞上 `max_no_progress` 门槛，等于没解开。
+    ///
+    /// 不动 `mode`、`read_only`、`last_status`：解封不该顺手改别的语义，
+    /// 也不该丢掉历史读数（那正是 `upsert_account` 做不到这件事的原因）。
+    ///
+    /// 返回 `false` 表示账号不存在。
+    pub fn unblock_account(&self, alias: &str) -> bool {
+        self.with(|db| match db.accounts.get_mut(alias) {
+            Some(a) => {
+                a.state = "idle".into();
+                a.no_progress = 0;
+                true
+            }
+            None => false,
+        })
+    }
+
     // ---- 任务 ----
 
     /// 入队。相同 requestKey 返回已有任务，不新建。
@@ -3022,6 +3056,92 @@ mod tests {
         assert!(first.is_some(), "第一个任务应当被领走");
         let second = s.claim_for_node("node-a", 11, 60);
         assert!(second.is_none(), "同一账号不应同时领到第二个任务");
+    }
+
+    /// `blocked` 是个死锁：领任务要求 `state != "blocked"`，
+    /// 而账号回 `idle` 又只能靠任务跑完。这条测试钉住那个死锁真的存在，
+    /// 免得以后有人「顺手」把 `a.state != "blocked"` 那个条件删掉、
+    /// 让护栏形同虚设。
+    #[test]
+    fn blocked_account_cannot_claim_its_own_way_out() {
+        let s = tmp_store("blocked-deadlock");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.set_account_flags("seq1", None, None, Some("blocked".into()));
+        s.enqueue(task("t1", "seq1"), 1);
+
+        assert!(
+            s.claim_for_node("node-a", 10, 60).is_none(),
+            "blocked 账号不该领到任务 —— 这是护栏，不是 bug"
+        );
+    }
+
+    /// 解封必须同时做两件事：状态回 `idle`，`no_progress` 清零。
+    ///
+    /// 只改状态不清计数的话，下一条任务但凡不达标就立刻再撞 `max_no_progress`，
+    /// 等于没解开。2026-12-07 实测 seq1/2/3 就卡在这里。
+    #[test]
+    fn unblock_resets_state_and_no_progress() {
+        let s = tmp_store("unblock");
+        let mut a = account("seq1", "node-a", "automation");
+        a.state = "blocked".into();
+        a.no_progress = 2;
+        a.last_status = Some(StatusReading {
+            credits: 12811,
+            renown: 10.195,
+            raw: "{}".into(),
+            at: 100,
+        });
+        s.upsert_account(a);
+        s.enqueue(task("t1", "seq1"), 1);
+
+        assert!(s.claim_for_node("node-a", 10, 60).is_none(), "解封前领不到");
+
+        assert!(s.unblock_account("seq1"), "账号存在，应当返回 true");
+
+        let row = s.account("seq1").expect("刚解封的账号应当还在");
+        assert_eq!(row.state, "idle", "状态要回到 idle");
+        assert_eq!(row.no_progress, 0, "计数必须清零，否则立刻再次被拦");
+
+        // 解封之后必须真的能领到任务 —— 只断言状态字段不够，
+        // 那证明不了「路通了」。
+        assert!(
+            s.claim_for_node("node-a", 20, 60).is_some(),
+            "解封后应当能领到排队中的任务"
+        );
+    }
+
+    /// 解封不许丢历史读数。
+    ///
+    /// 这正是它不能复用 `upsert_account` 的原因：那个接口会把 `last_status`
+    /// 写成 `None`，而 `last_status` 是 `expect` 里 `than: "before"` 的基准来源，
+    /// 丢了它等于让下一条任务的收益判定失去参照。
+    #[test]
+    fn unblock_keeps_last_status() {
+        let s = tmp_store("unblock-keeps-status");
+        let mut a = account("seq1", "node-a", "automation");
+        a.state = "blocked".into();
+        a.last_status = Some(StatusReading {
+            credits: 12811,
+            renown: 10.195,
+            raw: "{}".into(),
+            at: 100,
+        });
+        s.upsert_account(a);
+
+        s.unblock_account("seq1");
+
+        let row = s.account("seq1").expect("账号应当还在");
+        let st = row.last_status.expect("解封不该丢掉历史读数");
+        assert_eq!(st.credits, 12811);
+        assert_eq!(st.renown, 10.195);
+    }
+
+    /// 不存在的账号返回 false，不 panic、不顺手建一个。
+    #[test]
+    fn unblock_unknown_account_is_a_no_op() {
+        let s = tmp_store("unblock-unknown");
+        assert!(!s.unblock_account("nope"));
+        assert!(s.account("nope").is_none(), "不该凭空造一个账号出来");
     }
 
     #[test]

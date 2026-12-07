@@ -5,6 +5,40 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 19:40 **双机执行链首次真正跑通**，同时修掉 `blocked` 账号的死锁。
+  按方案 B 的第一优先级把 A 机执行链拉起来，过程中**推翻了上一轮的判断**。
+  **推翻的判断**：上一轮报告写「B 机 34251 三次握手成功但 HTTP 零响应、node-b 没跑」。
+  这次服务器一起来，`45.125.44.183` 立刻连上并在 10:42:30 注册 `node-b`（accounts=3），
+  `Get-NetTCPConnection` 看到 `RemoteAddress=45.125.44.183`，两个节点同时在线。
+  **真相是 B 机节点一直在重连，只是服务器没起。** 上一轮把「服务器不在」误判成「B 机没跑」——
+  CuAgent 34251 那个 HTTP 无响应是真的，但它和节点不是同一条通道。
+  **跑通的证据**（实时读数，不是状态文件里的旧值）：
+  - seq1 只读观测：CR **23,073**、名望 **10.525 [105/200]**、url `os.cor3.gg`。
+    状态文件里 seq1 是 **12,811**（20 小时前）—— 差了一万，说明旧值确实不能用。
+  - seq4 只读观测（B 机）：CR **6,100**、名望 10.0，旧值 5,400。
+  **踩到的真问题：`blocked` 是个死锁状态。**
+  `claim_for_node` 会跳过 blocked 账号（`a.state != "blocked"`），
+  而账号回 `idle` 的唯一路径是「有一条任务跑完」——**解封需要跑任务，跑任务需要先解封**。
+  实测三个号卡在里：先说 `revoke` 能解（README 是这么写的），试了**无效**——
+  那个接口只把任务标记成 blocked，不改账号状态。再查 `upsert_account`，
+  它能重置状态但会把 `last_status` 写成 `None`，等于丢掉所有历史读数。
+  **修法**：新增 `Store::unblock_account` 与 `/api/admin/control` 的 `op:"unblock"`。
+  两件事缺一不可：状态回 `idle`，**且 `no_progress` 清零**——
+  不清的话下一条任务但凡不达标就立刻再撞 `max_no_progress`，等于没解开。
+  不动 `mode`/`read_only`/`last_status`：解封不该顺手改别的语义，
+  也不该丢历史读数（那正是 `upsert_account` 做不到这件事的原因）。
+  解封必须留痕：写 `account.unblocked` 事件带 reason，事后能对上「谁在什么时候放的」。
+  测试 241 → **245**，四条新增：
+  - `blocked_account_cannot_claim_its_own_way_out` —— 钉住死锁真的存在，
+    免得以后有人「顺手」删掉那个过滤条件、让护栏形同虚设；
+  - `unblock_resets_state_and_no_progress` —— 断言解封后**真能领到任务**，
+    只断言状态字段证明不了「路通了」；
+  - `unblock_keeps_last_status` —— 钉住它不能复用 `upsert_account`；
+  - `unblock_unknown_account_is_a_no_op` —— 不 panic、不凭空造账号。
+  **反证**：去掉 `no_progress` 清零，`unblock_resets` 立刻红（「计数必须清零，否则立刻再次被拦」）。
+  真机验了 404（不存在的号）与 400（缺 alias）两个错误分支。
+  零 warning、fmt 零差异、clippy 干净。
+
 - 2026-12-07 19:00 **架构裁决落库：Rust 是唯一编排层，并钉住不许改回去**。
   用户问了两件事：推主线该是下层 agent 的活，这架构到底落实了没有；
   两台服务器一起刷，为什么只报第一台。查完，两个问题的答案是同一个。
