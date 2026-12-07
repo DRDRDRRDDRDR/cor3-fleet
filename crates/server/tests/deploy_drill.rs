@@ -385,3 +385,53 @@ fn readme_keeps_the_todo_section() {
         "「还没做」里没提任何待核实的脚本，这一节可能只剩个空壳"
     );
 }
+
+/// 重构前 README 的每一节，现在都必须在某处有归宿。
+///
+/// 2026-12-07 把 README 从 1894 行砍成产品首屏时，**四节被静默丢掉**：
+/// 「还没做」「已实现」「测试」以及部分运行时说明。前两节第二天靠翻 git 历史找回来，
+/// 「已实现 / 测试」直到 12-08 才补进 `docs/FEATURES.md`——中间那几天，
+/// 没人能从仓库里看出「这个系统到底做到了什么程度」。
+///
+/// 这条守卫的写法：列出重构前存在、且**必须继续存在**的小节名，
+/// 逐个到「README + docs 全部 markdown」里找。找不到就失败。
+/// 不写死"必须在哪个文件"——搬家是正常的，消失才是事故。
+#[test]
+fn every_old_readme_section_has_a_home() {
+    // 重构前（816e8b5~1）的二级标题里，这些内容不能消失。
+    // 没列进来的：`结构`（已并入「仓库结构」）、`进度`/`未推送`（在 CHANGELOG / OPERATIONS）、
+    // `网关：换的是上游` (改写成「网关配置」)、`部署演练`/`构建`/`许可`（README 里还在）。
+    let must_exist = [
+        ("已实现", "功能清单——否则没人知道做到了什么"),
+        ("测试", "测试覆盖——否则不知道哪些行为被守着"),
+        ("还没做", "待办——欠账的唯一记录处"),
+        ("面板", "面板怎么用"),
+        ("自动刷是怎么跑的", "调度器实际怎么干活"),
+        ("两条硬规矩", "不可改的红线"),
+        ("协议", "节点与服务器之间的消息约定"),
+        ("护栏", "G1–G10 各自拦什么"),
+    ];
+
+    // 把所有 markdown 拼成一份，标题按「## 名字」找（允许后缀，如「已实现」匹配「## 已实现」）
+    let mut corpus = std::fs::read_to_string(repo_root().join("README.md")).unwrap_or_default();
+    for f in walk(&repo_root().join("docs"), "md") {
+        if let Ok(t) = std::fs::read_to_string(&f) {
+            corpus.push_str(&t);
+        }
+    }
+
+    let mut missing = vec![];
+    for (name, why) in must_exist {
+        // 找 `## name` 或 `### name`（有的会降级成三级标题）
+        let needle2 = format!("## {name}");
+        let needle3 = format!("### {name}");
+        if !corpus.contains(&needle2) && !corpus.contains(&needle3) {
+            missing.push(format!("{name}（{why}）"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "这些小节在 README 与 docs 里都找不到了——重构时被静默丢掉过一次，别再丢：\n  {}",
+        missing.join("\n  ")
+    );
+}
