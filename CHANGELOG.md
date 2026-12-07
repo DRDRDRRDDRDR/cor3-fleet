@@ -5,6 +5,34 @@
 包含每一次踩坑的细节与当时的判断依据。查「某个行为为什么是这样」时先来这里。
 
 
+- 2026-12-07 18:20 **发布搬进 CI：推 tag 自动构建→打包→校验→发 Release**。
+  两次事故（落后三小时、落后六个功能提交）都是靠人事后核对才发现的。
+  这轮把整条流程搬进 `.github/workflows/release.yml`：
+  tag push 触发 → 版本一致性 → `cargo test --all` → release 构建 →
+  `pack-release`（含 SHA256SUMS）→ `verify-release` → `gh release create`。
+  几个刻意的选择：
+  - **只在 windows-latest 上跑**：发布物是 Windows x64 exe，这里编出来的才是用户真正会跑的。
+  - 用内置 `GITHUB_TOKEN`（`contents: write`），不引入额外密钥。
+  - **版本一致性检查**：tag v0.2.0 必须对上 Cargo.toml 的 0.2.0，对不上 `exit 1`。
+    否则会出现「标签是新的、内容还是旧的」。
+  - **verify 必须在 `gh release create` 之前**：只 build 不能证明二进制就是当前源码，
+    那两次事故里编译都是「成功」的。
+  - 资产文件名按 Cargo.toml 版本**精确拼**，不用 glob —— runner 上若留着别的版本，
+    glob 会匹配多个、验错那个还看不出来。
+  - **发布说明从 CHANGELOG 自动提取**第一条记录，不用「由 CI 自动构建」这种空话模板。
+  新增 `crates/server/tests/release_guard.rs` 七项守卫钉住上面这些约束
+  ——YAML 编译器不看 workflow，写错了会静默失效。
+  **反证时踩到一个假绿**：第一版用 `contains("verify-release.cjs")` 判断，
+  但 workflow 注释里也写着这个名字，于是把执行那行删掉测试照样绿。
+  改成找 `"node scripts/verify-release.cjs"` 并确认那行不是 `echo` 包起来的
+  ——**注释骗得过 contains，骗不过精确匹配**。两个反证（跳过校验、版本检查降级为警告）现在都能红。
+  **真实验证**：用 `workflow_dispatch` 触发一次，13 个步骤全 OK
+  （含「校验二进制与源码一致」），Release 被重建，notes 是 CHANGELOG 的真内容。
+  以下载者身份复核：SHA256 与 SHA256SUMS 一致、二进制里 `verify-code`/`manifest.json`/
+  `COR3_SERVER`/`ui_press_key` 都在。
+  测试 229 → **236**，零 warning、fmt 零差异。
+  workflow run：`actions/runs/47786400202`。
+
 - 2026-12-07 16:40 **发布 v0.2.0：Release 又落后 6 个功能提交，连校验脚本本身也漏报**。
   核对发现 v0.1.0 的 zip 是 9:01 打的（对应 `0a0f714`），之后 15 个提交里
   **6 个是功能**：环境变量覆盖、`--check` 验注册码、验扩展目录、探 BB 接口、
