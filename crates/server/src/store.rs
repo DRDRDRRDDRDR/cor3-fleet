@@ -1108,6 +1108,43 @@ impl Store {
             .collect()
     }
 
+    /// 最近 `since` 之后结束、且状态不是 done 的任务：`(账号, 状态, 错误文本)`。
+    ///
+    /// 给执行 agent 用。**只取结束时间晚于 `since` 的**，
+    /// 是为了避免启机瞬间把历史失败全捞出来重新处理一遍 ——
+    /// 那会在开机那一刻把所有 blocked 账号一起放跑，
+    /// 连「有人手动停掉的号」也被放出来。
+    ///
+    /// 错误文本取 `result.error`；没有的话退回整个 result 的 JSON 串，
+    /// 因为不同动作把原因放在不同位置（`error` / `reason` / `message`），
+    /// 逐个字段去猜会漏。分类器只需要看文本，不需要结构化。
+    pub fn recent_failed_tasks(&self, since: i64) -> Vec<(String, String, String)> {
+        self.with(|db| {
+            let mut v: Vec<(String, String, String)> = db
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.finished_at.map(|f| f >= since).unwrap_or(false)
+                        && t.state != "done"
+                        && t.state != "cancelled"
+                })
+                .map(|t| {
+                    let err = t
+                        .result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t.result.to_string());
+                    (t.task.account.clone(), t.state.clone(), err)
+                })
+                .collect();
+            // 同一账号同一状态可能出现很多条，最后来的那条最能说明现状
+            v.sort();
+            v.dedup();
+            v
+        })
+    }
+
     pub fn has_pending_for(&self, alias: &str) -> bool {
         self.with(|db| {
             db.tasks

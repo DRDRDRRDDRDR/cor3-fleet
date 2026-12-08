@@ -796,6 +796,41 @@ mod tests {
         );
     }
 
+    /// 执行 agent 的动作必须出现在面板上。
+    ///
+    /// 2026-12-09 加的：执行 agent 会自动解封「界面元素定位失败」的账号。
+    /// 这是**自动改动账号状态**的动作，如果面板上看不出来，
+    /// 人就不知道「这个号怎么自己从 blocked 变回 idle 了」。
+    ///
+    /// 自动做的事必须留痕，否则系统行为会变得无法解释。
+    #[test]
+    fn page_shows_agent_actions() {
+        // agent 的事件走通用事件表（kind = agent.unblocked 等），
+        // 面板的事件区按 kind 原样显示，不需要额外区块。
+        // 但必须保证事件区真的把 kind 打出来 —— 否则只看到一堆时间戳。
+        let src = include_str!("panel.rs");
+        assert!(
+            src.contains("esc(e.kind)"),
+            "事件表必须显示 kind。执行 agent 的动作（agent.unblocked 等）\
+             全靠这个字段区分，不显示的话面板上就是一堆看不懂的时间戳"
+        );
+        // agent 模块必须真的把事件写进库
+        let agent_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent.rs"),
+        )
+        .expect("读不到 agent.rs");
+        for needle in [
+            "\"agent.unblocked\"",
+            "\"agent.needs_human\"",
+            "\"agent.undecided\"",
+        ] {
+            assert!(
+                agent_src.contains(needle),
+                "agent.rs 缺少事件 {needle}：自动解封/需人工/判不出 三种结果都要留痕"
+            );
+        }
+    }
+
     #[test]
     fn page_shows_expect_verdicts() {
         for needle in [

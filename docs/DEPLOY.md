@@ -118,6 +118,9 @@ export COR3_MODEL=deepseek-v4-1-flash
 export COR3_SCHEDULER=off             # 演练期间必关，见下
 export COR3_PLANNER=on
 export COR3_PLANNER_INTERVAL_SECS=600
+export COR3_AGENT=on                  # 执行 agent：把失败变成下一步动作
+export COR3_AGENT_INTERVAL_SECS=60
+export COR3_AGENT_WINDOW_SECS=900
 ./target/release/cor3-server
 ```
 
@@ -145,6 +148,9 @@ export COR3_PLANNER_INTERVAL_SECS=600
 | `COR3_PLANNER_DAILY_LIMIT` | `48` | 每天最多调几次模型。**这是真正管钱的闸**，网关的 `max_budget` 需要 PostgreSQL 才生效 |
 | `COR3_SCHEDULER` | `on` | `off` 关掉固定工作流的调度器 |
 | `COR3_SCHEDULER_INTERVAL_SECS` | `30` | 调度器扫描间隔。改它不会改各工作流的触发间隔（那在 `scheduler.rs` 的 `default_jobs()`） |
+| `COR3_AGENT` | `on` | `off` 关掉执行 agent。它扫最近失败的任务，把「界面定位失败」的账号自动解封并触发重规划；账号级故障只记事件不解封 |
+| `COR3_AGENT_INTERVAL_SECS` | `60` | 执行 agent 多久扫一轮 |
+| `COR3_AGENT_WINDOW_SECS` | `900` | 只看最近这么宽窗口内结束的任务。窗口太大会在启机瞬间把历史失败全捞出来，连「有人手动停掉的号」也放跑 |
 | `COR3_KEEP_DAYS` | `14` | 任务与账本保留天数（今日账本一条不删） |
 | `COR3_KEEP_TASKS` | `3000` | 已结束任务最多留多少条，超了从最旧的补删 |
 

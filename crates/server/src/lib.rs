@@ -1,5 +1,6 @@
 //! 服务器程序的库部分，便于集成测试直接起一个实例。
 
+pub mod agent;
 pub mod api;
 pub mod llm;
 pub mod panel;

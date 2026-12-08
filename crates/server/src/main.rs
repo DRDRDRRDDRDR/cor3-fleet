@@ -149,6 +149,56 @@ async fn main() -> Result<()> {
         tracing::info!(interval_secs = interval, "调度器已启动");
     }
 
+    // 执行 agent：把「任务失败」变成「下一步动作」。
+    //
+    // 2026-12-09 用户指出「有总管但是没有执行的 agent」。
+    // 在这之前，失败的任务只会把账号推进 blocked 然后停在那里等人手动解封 ——
+    // 于是「AI 在推主线」在实现上不成立：派一次、失败了、再也不会有第二次。
+    if env_or("COR3_AGENT", "on") == "on" {
+        let interval: u64 = env_or("COR3_AGENT_INTERVAL_SECS", "60")
+            .parse()
+            .unwrap_or(60);
+        // 只看最近这么宽窗口内结束的任务。窗口太大会在启机瞬间
+        // 把历史失败全捞出来，连「有人手动停掉的号」也一起放跑。
+        let window: i64 = env_or("COR3_AGENT_WINDOW_SECS", "900")
+            .parse()
+            .unwrap_or(900);
+        let st_agent = st.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(interval));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let now = chrono::Utc::now().timestamp();
+                let rep = cor3_server::agent::tick(&st_agent, now, window);
+                if !rep.is_empty() {
+                    cor3_server::agent::record(&st_agent, &rep, now);
+                    tracing::info!(
+                        unblocked = ?rep.unblocked,
+                        left_blocked = ?rep.left_blocked,
+                        replan = rep.replan,
+                        "执行 agent 处理了失败任务"
+                    );
+                }
+                // 解封过就立刻让总管重规划一次，不用等满一个总管周期。
+                // 否则账上要空等 10 分钟才有人重新派活。
+                if rep.replan {
+                    match cor3_server::planner::run_once(&st_agent).await {
+                        Ok(v) => tracing::info!(result = %v, "执行 agent 触发重规划"),
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "执行 agent 触发的重规划失败")
+                        }
+                    }
+                }
+            }
+        });
+        tracing::info!(
+            interval_secs = interval,
+            window_secs = window,
+            "执行 agent 已启动"
+        );
+    }
+
     // 历史裁剪：独立于调度器，一小时看一眼。
     // 任务表与账本只增不减，不裁的话状态文件迟早长到每次落盘都卡。
     {
