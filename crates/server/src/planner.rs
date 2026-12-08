@@ -249,10 +249,22 @@ fn accept(
     }
     let account = account.expect("reject_reason 已经确认它存在");
     // 动作合法性由 validate_task 统一校验：终端黑名单、应用白名单、动作数、冻结账号
+    //
+    // **request_key 里必须带轮次号。**
+    //
+    // 2026-12-09 实测踩到的真 bug：key 原来是 `{账号}/{日期}/{类型}/{index}`，
+    // 而 `enqueue` 按 request_key 去重（撞上就返回旧任务、不新建）。
+    // 于是同一天总管跑第二次时，seq2/seq3 的 key 和当天第一次完全相同，
+    // **enqueue 静默返回了早上那两条旧任务** —— 面板上显示「采纳 3 条」，
+    // 实际只有 seq1 那条是新建的，另两条根本没进队列。
+    //
+    // 那是**假成功**：看起来 AI 派了活，其实什么都没派。
+    // 现在把当天第几次调用编进 key，同一轮内 index 仍然区分账号顺序。
+    let round = st.store.planner_budget().1;
     let id = format!("t_{today}_{}_{}", d.account, index);
     let task = Task {
         id: id.clone(),
-        request_key: format!("{}/{}/{:?}/{}", d.account, today, d.kind, index),
+        request_key: format!("{}/{}/{:?}/{}/r{}", d.account, today, d.kind, index, round),
         account: d.account.clone(),
         kind: d.kind,
         actions: d.actions.clone(),
@@ -261,8 +273,24 @@ fn accept(
         expect: d.expect.as_ref().and_then(sanitize_expect),
         max_actions: policy.max_actions_per_task,
     };
-    cor3_common::validate_task(&task, policy, account.read_only)?;
-    st.store.enqueue(task, chrono::Utc::now().timestamp());
+    // **拒绝原因必须回到 rejected 里。**
+    //
+    // 原来这里用 `?` 直接返回，调用方把它收进 rejected —— 但收的是
+    // `validate_task` 的原始错误文本，而更早的 `reject_reason` 分支
+    // 会给出「账号 blocked」「已有在跑的任务」这类**能直接看懂**的原因。
+    // 两条路径要给出同样可读的信息，否则面板上只会看到一串英文校验错误。
+    cor3_common::validate_task(&task, policy, account.read_only)
+        .map_err(|e| format!("动作校验未通过：{e}"))?;
+    let row = st.store.enqueue(task, chrono::Utc::now().timestamp());
+    // enqueue 撞上旧任务时会原样返回旧行。撞上就说明这一轮**没有真的派出去** ——
+    // 不能报「采纳」，否则面板显示成功、实际什么都没发生。
+    if row.task.id != id {
+        return Err(format!(
+            "这一轮没有真正入队：request_key 撞上了已有的任务 {}（state={}）。\
+             同一个 key 只入队一次，重复派发会被静默丢弃",
+            row.task.id, row.state
+        ));
+    }
     Ok(id)
 }
 
@@ -627,5 +655,48 @@ mod tests {
         // allowed 只放已核实的
         let r = reject_reason(Some(&a), false, &pending_script, &books());
         assert!(r.is_some(), "pending 脚本不在可派清单里，必须被拒");
+    }
+
+    /// `request_key` 必须带轮次号，否则同一天第二次派发会被静默吞掉。
+    ///
+    /// 2026-12-09 实测的真 bug：key 原来是
+    /// `{账号}/{日期}/{类型}/{index}`，而 `enqueue` 按 `request_key` 去重 ——
+    /// 撞上就**原样返回旧任务、不新建**。
+    ///
+    /// 于是同一天总管跑第二次时，seq2/seq3 的 key 和当天第一次完全相同：
+    /// 面板上「采纳 3 条」，实际只有 seq1 那条是新建的，另两条根本没进队列。
+    /// **假成功比失败更坏** —— 失败会告警，假成功只会让人以为 AI 在干活。
+    ///
+    /// 这条钉两件事：
+    /// 1. `request_key` 的格式里必须出现轮次号（`/r{round}`）；
+    /// 2. `enqueue` 返回的行 id 与本轮生成的 id 不一致时要报错，不能当成功。
+    #[test]
+    fn accept_key_carries_round_and_rejects_silent_duplicate() {
+        let src = include_str!("planner.rs");
+        let at = src.find("fn accept(").expect("找不到 accept");
+        let end = src[at..]
+            .find("fn unverified_playbook")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let body = &src[at..end];
+
+        assert!(
+            body.contains("/r{}"),
+            "request_key 必须带轮次号。不带的话同一天第二次派发会撞上第一次的 key，\
+             被 enqueue 静默返回旧任务 —— 面板显示采纳、实际什么都没派"
+        );
+        assert!(
+            body.contains("planner_budget().1"),
+            "轮次号要取当天第几次调用（planner_budget 的 used），不能自己乱编"
+        );
+        assert!(
+            body.contains("row.task.id != id"),
+            "enqueue 撞上旧任务时必须报错。不检查的话，返回的旧任务会被当成新任务，\
+             这就是「假成功」的来源"
+        );
+        assert!(
+            body.contains("这一轮没有真正入队"),
+            "报错要说清「没有真正入队」，否则看日志只会以为派成功了"
+        );
     }
 }

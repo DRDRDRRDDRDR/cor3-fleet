@@ -242,9 +242,25 @@ async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String
 
         let now = chrono::Utc::now().timestamp();
         match parsed {
-            NodeMsg::Hello { policy_version, .. } => {
-                st.store.touch_node(&node_id, now);
-                tracing::info!(node = %node_id, policy_version, "hello");
+            NodeMsg::Hello {
+                version,
+                policy_version,
+                ..
+            } => {
+                // **Hello 里带着节点版本，必须在这里更新。**
+                //
+                // 2026-12-09 实测踩到的坑：`register_node` 会写版本，但**节点有
+                // token 文件时根本不走注册**（`main.rs`：`token.is_none()` 才注册），
+                // 直接 connect。于是 B 机换了新二进制、日志里明明在跑新版
+                // （能收到 `policy version=2` 这种新字段），面板却一直显示注册那天的
+                // `0.1.0` —— 版本号只写一次，之后永远不刷新。
+                //
+                // 后果是「换没换干净」根本没法从面板判断。而版本号正是判断这件事
+                // 唯一的抓手，它一旦撒谎，后面所有排查都建在假前提上。
+                //
+                // Hello 本来就在每次连上时发，带 version 字段，只是没人读。
+                st.store.touch_node_with_version(&node_id, &version, now);
+                tracing::info!(node = %node_id, version = %version, policy_version, "hello");
                 if policy_version < st.store.policy().version {
                     let m = ServerMsg::Policy {
                         policy: st.store.policy(),

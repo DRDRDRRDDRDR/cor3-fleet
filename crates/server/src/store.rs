@@ -578,6 +578,27 @@ impl Store {
         });
     }
 
+    /// 心跳 + 刷新节点自报的版本。
+    ///
+    /// **为什么单独一个方法**：`register_node` 只在节点首次注册时调用，
+    /// 而节点一旦有了 token 文件就不再注册（直接 connect）。
+    /// 于是换了二进制之后，面板上的版本号会永远停在注册那天 ——
+    /// 2026-12-09 实测：B 机已经在跑新版（能收 `policy version=2`），
+    /// 面板还写 `0.1.0`。
+    ///
+    /// 版本号是判断「换没换干净」唯一的抓手。它一旦撒谎，
+    /// 后面所有排查都建在假前提上，所以必须每次 Hello 都刷新。
+    pub fn touch_node_with_version(&self, node_id: &str, version: &str, now: i64) {
+        self.with(|db| {
+            if let Some(n) = db.nodes.get_mut(node_id) {
+                n.last_seen = now;
+                if !version.is_empty() {
+                    n.version = version.to_string();
+                }
+            }
+        });
+    }
+
     pub fn node_envs(&self, node_id: &str) -> Vec<String> {
         self.with(|db| {
             db.nodes
@@ -2994,6 +3015,42 @@ pub fn save_screenshot(dir: &std::path::Path, task_id: &str, b64: &str) -> Optio
 mod tests {
     use super::*;
     use cor3_common::{Action, TaskKind};
+
+    /// 节点重连时（Hello）必须刷新版本号，不能只更新心跳。
+    ///
+    /// 2026-12-09 实测的坑：`register_node` 会写版本，但**节点有 token 文件时
+    /// 根本不走注册**（`main.rs`：`token.is_none()` 才注册），直接 connect。
+    /// 于是 B 机换了新二进制、日志里明明在跑新版（能收 `policy version=2`），
+    /// 面板却一直显示注册那天的 `0.1.0`。
+    ///
+    /// 版本号是判断「换没换干净」唯一的抓手。它一旦撒谎，
+    /// 后面所有排查都建在假前提上 —— 这次就白查了好几轮。
+    #[test]
+    fn hello_refreshes_node_version() {
+        let s = tmp_store("hello-version");
+        s.register_node("node-b", "hash", "0.1.0", vec![], 100);
+        let ver = |s: &Store| -> String {
+            s.overview()["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["nodeId"] == "node-b")
+                .map(|n| n["version"].as_str().unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(ver(&s), "0.1.0", "注册时版本应当写进去");
+
+        // 换二进制后重连，Hello 带新版本
+        s.touch_node_with_version("node-b", "0.2.0", 200);
+        assert_eq!(ver(&s), "0.2.0", "Hello 必须把版本刷成新值");
+
+        // 空版本不能把已有版本抹掉 —— Hello 万一没带版本，不该变成空串
+        s.touch_node_with_version("node-b", "", 300);
+        assert_eq!(ver(&s), "0.2.0", "空版本要忽略，不能把已知版本清掉");
+
+        // 未知节点不 panic
+        s.touch_node_with_version("node-zzz", "9.9.9", 400);
+    }
 
     fn tmp_store(name: &str) -> Store {
         let p = std::env::temp_dir().join(format!("cor3-test-{name}.json"));
