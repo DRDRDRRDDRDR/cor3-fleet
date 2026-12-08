@@ -572,60 +572,117 @@ impl Executor {
                 selector,
                 text,
                 count,
+                verify,
             } => {
                 // `count` 默认 1。上限 3 —— 再多就不是双击而是连点器，那是 G7 该管的。
                 let times = count.unwrap_or(1).clamp(1, 3);
                 if let Some(sel) = selector {
-                    // 只 `el.click()` 在游戏里不够可靠：界面组件多数监听
-                    // `pointerdown/mousedown/pointerup/mouseup`，直接 click() 只派发 click。
-                    // 2026-12-07 实测：点任务栏 UPDATER 用单纯 click() 有时不弹窗，
-                    // 补全四段事件后 100% 触发。所以这里走完整序列。
+                    // ## 为什么这一步要分三拍
                     //
-                    // 选择器优先支持 `data-component-name` 这类语义属性：
-                    // 游戏里每个界面元素都带 `data-component-name="TabBarItem-UPDATER"`、
-                    // `close-app-btn` 这种稳定标识，比坐标和文字都可靠（不随分辨率/语言变）。
+                    // 2026-12-09 实测的根因：原来的做法是给元素自身
+                    // `dispatchEvent` 派发合成事件。合成事件**绕过浏览器的命中测试**——
+                    // 元素被别的窗口挡住时，事件照样"派发成功"，任务报 ok，
+                    // 游戏里什么都没发生。
                     //
-                    // `times > 1` 时在**同一个 JS 执行里**连派发，两次点击之间只隔
-                    // `setTimeout` 的几毫秒 —— 浏览器才认这是双击。
-                    // 写成两条动作时中间隔着一次 CDP 往返，只会被当成两次单击。
-                    let js = format!(
-                        r#"(() => {{
-  const el = document.querySelector({sel});
-  if (!el) return {{ok:false, reason:'not-found'}};
-  const r = el.getBoundingClientRect();
-  if (r.width < 1 || r.height < 1) return {{ok:false, reason:'invisible', w:r.width, h:r.height}};
-  const x = r.left + r.width / 2, y = r.top + r.height / 2;
-  const mk = (type) => type.startsWith('pointer')
-    ? new PointerEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}})
-    : new MouseEvent(type, {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window}});
-  const once = (detail) => {{
-    for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {{
-      const ev = mk(type);
-      // detail 让浏览器把连续两次识别成 dblclick 而不是两次 click
-      try {{ Object.defineProperty(ev, 'detail', {{value: detail}}); }} catch (e) {{}}
-      el.dispatchEvent(ev);
-    }}
-    el.click();
-  }};
-  const times = {times};
-  for (let i = 1; i <= times; i++) once(i);
-  // 双击还要额外补一个 dblclick，有些组件只监听它
-  if (times > 1) {{
-    el.dispatchEvent(new MouseEvent('dblclick', {{bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window, detail:2}}));
-  }}
-  return {{ok:true, x:Math.round(x), y:Math.round(y), times}};
-}})()"#,
-                        sel = serde_json::to_string(sel)?,
-                        times = times
-                    );
-                    let r = cdp.eval(&js).await?;
-                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
-                        return Err(anyhow!("点击失败 {sel}：{r}"));
+                    // 那次的现场：`Chris_Tong_Intel` 文件夹压在 Messenger 上，
+                    // 脚本点搜索框报 12 步全成功，截图一看根本没点到。
+                    // **假成功比失败更坏**：失败会告警，假成功只让人以为在干活。
+                    //
+                    // 现在的做法：
+                    //   1. 先算中心点，并用 `elementFromPoint` 看清那个点上是谁；
+                    //   2. 被挡住就**直接报错并点名拦截者**，不硬点；
+                    //   3. 没被挡住才用 `Input.dispatchMouseEvent` 真实鼠标事件。
+                    //
+                    // 真实鼠标事件走命中测试，和用户手点一致。
+                    let hit = cdp.eval(&crate::cdp::element_hit_test_js(sel)).await?;
+                    if hit.get("found").and_then(Value::as_bool) != Some(true) {
+                        return Err(anyhow!(
+                            "点击失败 {sel}：页面上找不到这个元素。\
+                             用 {{\"do\":\"observe_page\",\"fields\":[\"ui_components\"]}} 拉真实清单再改脚本"
+                        ));
+                    }
+                    if hit.get("visible").and_then(Value::as_bool) != Some(true) {
+                        return Err(anyhow!("点击失败 {sel}：元素存在但尺寸为 0（不可见）"));
+                    }
+                    if hit.get("inViewport").and_then(Value::as_bool) != Some(true) {
+                        return Err(anyhow!(
+                            "点击失败 {sel}：元素中心点在视口之外，真实鼠标点不到"
+                        ));
+                    }
+                    if hit.get("onTop").and_then(Value::as_bool) != Some(true) {
+                        let blocker = hit
+                            .get("blocker")
+                            .and_then(Value::as_str)
+                            .unwrap_or("未知元素");
+                        return Err(anyhow!(
+                            "点击失败 {sel}：被「{blocker}」挡住。\n\
+                             合成事件能绕过去，但真实鼠标会点在挡住它的东西上 —— \
+                             那样任务会报成功、游戏里却没反应。\n\
+                             先把挡路的窗口关掉（app_close），或用 \
+                             {{\"do\":\"observe_page\",\"fields\":[\"foreground\"]}} 看谁在最上面"
+                        ));
+                    }
+                    let x = hit.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = hit.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    cdp.click_xy_times(x, y, times).await?;
+
+                    // **?????????**
+                    //
+                    // ????????????????????
+                    // ????????????????????????????
+                    // 2026-12-09 ?????????? ??
+                    // ? NETWORK_MAP ? 12 ???????????????
+                    //
+                    // ?? `verify` ???????????????????????
+                    if let Some(need) = verify {
+                        // ???????????????????????
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        // ???????
+                        //   `text:xxx` ?? ???????? xxx??????????
+                        //   ??        ?? ?? CSS ????????????????????
+                        //
+                        // ?????????????????????? ? ???????
+                        // ?????????????????????????
+                        let (js, what) = if let Some(want) = need.strip_prefix("text:") {
+                            (
+                                format!(
+                                    r#"(() => {{
+                          const t = document.body ? document.body.innerText : '';
+                          return {{ok: t.includes({})}};
+                        }})()"#,
+                                    serde_json::to_string(want)?
+                                ),
+                                format!("??????{want}?"),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    r#"(() => {{
+                          const el = document.querySelector({need});
+                          if (!el) return {{ok:false, reason:'???'}};
+                          const r = el.getBoundingClientRect();
+                          if (r.width < 1 || r.height < 1) return {{ok:false, reason:'???????'}};
+                          return {{ok:true}};
+                        }})()"#,
+                                    need = serde_json::to_string(need)?
+                                ),
+                                format!("??? {need}"),
+                            )
+                        };
+                        let v = cdp.eval(&js).await?;
+                        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let why = v.get("reason").and_then(Value::as_str).unwrap_or("??");
+                            return Err(anyhow!(
+                                "?? {sel} ???????? 400ms ?{what}?{why}??\n\
+                                     ?????????????? ?? ??????????????????????\n\
+                                     ?? observe_shot ????????????????"
+                            ));
+                        }
                     }
                     Ok(format!(
-                        "click {sel} x{times} @{},{})",
-                        r.get("x").and_then(Value::as_i64).unwrap_or(0),
-                        r.get("y").and_then(Value::as_i64).unwrap_or(0)
+                        "click {sel} x{times} @{},{}",
+                        x.round() as i64,
+                        y.round() as i64
                     ))
                 } else if let Some(t) = text {
                     // 双击也走同一个 JS：两次动作之间隔着 CDP 往返，
@@ -1156,7 +1213,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 11] = [
+const OBSERVE_FIELDS: [&str; 13] = [
     "url",
     "progress",
     "helper",
@@ -1176,6 +1233,14 @@ const OBSERVE_FIELDS: [&str; 11] = [
     //
     // 这个字段把每个任务栏项的名字、能不能点、锁图标在不在，逐项列出来。
     "taskbar",
+    // `foreground` ? 2026-12-09 ??????????????
+    // ? `ui_click` ??????????????????????
+    //
+    // ??????????????????DOM ????????????
+    // ?????????????????????????
+    "foreground",
+    // ??????????????????????
+    "probe",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1408,6 +1473,54 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   return JSON.stringify({ count: out.length, items: out });
 })()"#
         }
+        // ?????????? JSON ?????????????????
+        "foreground" => crate::cdp::foreground_js(),
+        // `probe` ? 2026-12-09 ?????**??????????????????**?
+        //
+        // ???????????????????????????????
+        // ? `text` ????????? ?? ???????????????????
+        // ?????????`ui_components` ?????????
+        //
+        // ????????????????? `observe_page` ? fields ?????
+        // ?????????????????????????disable ???
+        // ??????????
+        //
+        // ???????????????`observe_page` ? fields ?????
+        // ?? OBSERVE_FIELDS????????:????????
+        // ????????????????????????? ??
+        // ???????????????????????????? eval ????
+        "probe" => {
+            r#"(() => {
+  // ????????????????/????????????
+  const keys = [
+    'PanelStatusRowAccessValue',
+    'PanelStatusRowStatusValue',
+    'PanelStatusRowIpValue',
+    'ActionsRow',
+    'ServerInfoPanel'
+  ];
+  const out = {};
+  for (const k of keys) {
+    const el = document.querySelector(`[data-component-name="${k}"]`);
+    if (!el) { out[k] = null; continue; }
+    const r = el.getBoundingClientRect();
+    const btns = [...el.querySelectorAll('button,[role="button"]')].map(b => {
+      const br = b.getBoundingClientRect();
+      return {
+        text: (b.innerText || '').trim().slice(0, 40),
+        disabled: b.disabled === true || b.getAttribute('aria-disabled') === 'true',
+        visible: br.width > 1 && br.height > 1
+      };
+    });
+    out[k] = {
+      text: (el.innerText || '').trim().slice(0, 200),
+      visible: r.width > 1 && r.height > 1,
+      buttons: btns.length ? btns : undefined
+    };
+  }
+  return JSON.stringify(out);
+})()"#
+        }
         _ => return None,
     })
 }
@@ -1603,12 +1716,24 @@ mod tests {
             "必须说清根因是按 innerText 找显示名 —— 否则看报错只会以为是「应用没开」"
         );
 
-        // ui_click 的选择器分支要真的用 querySelector 走 data-component-name
+        // ui_click 的选择器分支要真的能按 data-component-name 定位。
+        // 2026-12-09：查询动作挪进了 `cdp::element_hit_test_js`（先查元素、
+        // 算坐标、验遮挡，一步做完），所以 `querySelector` 不在分支体内了。
+        // 断言改成「分支用了那个 helper，且 helper 里真的有 querySelector」。
         let click_at = src.find("Action::UiClick {").expect("找不到 UiClick 分支");
-        let click_body = &src[click_at..(click_at + 2000).min(src.len())];
+        let click_body = &src[click_at..(click_at + 3000).min(src.len())];
         assert!(
-            click_body.contains("querySelector"),
-            "ui_click 必须支持 CSS 选择器 —— TabBarItem-XXX 就是靠它定位的"
+            click_body.contains("element_hit_test_js"),
+            "ui_click 必须用 element_hit_test_js 定位并验遮挡 —— \
+             TabBarItem-XXX 就是靠它在 data-component-name 上查的"
+        );
+        let cdp_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cdp.rs"),
+        )
+        .expect("读不到 cdp.rs");
+        assert!(
+            cdp_src.contains("document.querySelector"),
+            "定位动作在 cdp::element_hit_test_js 里，必须真的用 querySelector"
         );
     }
 
@@ -1669,14 +1794,9 @@ mod tests {
             "连点上限必须是 3 —— 再多就是连点器，该由 G7 拦，不是这里悄悄放行"
         );
         assert!(
-            body.contains("for (let i = 1; i <= times; i++)"),
-            "必须在同一个 JS 里循环派发。写成两条动作时中间隔着 CDP 往返，\
-             浏览器只会当成两次单击 —— 文件夹被选中、界面不动"
-        );
-        assert!(
-            body.contains("dblclick"),
-            "双击要额外补一个 dblclick 事件：有些组件只监听它，\
-             只派发两次 pointerdown/up 不够"
+            body.contains("click_xy_times"),
+            "双击必须走 click_xy_times（真实鼠标 + clickCount）。\
+             合成事件绕过命中测试，被挡住时也会报成功"
         );
         assert!(
             body.contains("click_by_text_count_js"),
@@ -1695,11 +1815,13 @@ mod tests {
             selector: Some("#a".into()),
             text: None,
             count: None,
+            verify: None,
         };
         let double = cor3_common::Action::UiClick {
             selector: Some("#a".into()),
             text: None,
             count: Some(2),
+            verify: None,
         };
         assert_ne!(
             single.signature(),
@@ -1749,35 +1871,52 @@ mod tests {
         assert!(check_pos < call_pos, "先判后调。顺序反了等于没判");
     }
 
+    /// `ui_click` 必须先验遮挡，再用真实鼠标事件。
+    ///
+    /// 原来这条断言的是「派发 pointerdown/mousedown/pointerup/mouseup 四段」——
+    /// 那是**合成事件**的做法，绕过浏览器命中测试：
+    /// 元素被别的窗口挡住时，事件照样「派发成功」，任务报 ok，游戏里什么都没发生。
+    ///
+    /// 实测现场：`Chris_Tong_Intel` 文件夹压在 Messenger 上，
+    /// 脚本点搜索框报 12 步全成功，截图一看根本没点到。
+    ///
+    /// 现在要求：
+    /// 1. 点击前用 `elementFromPoint` 确认那个坐标上就是目标元素；
+    /// 2. 被挡住要报错并**点名拦截者**，不能硬点；
+    /// 3. 点击本身走 `click_xy_times`（真实鼠标，有命中测试）。
     #[test]
-    fn ui_click_dispatches_full_pointer_sequence() {
+    fn ui_click_verifies_hit_test_before_clicking() {
         let src = include_str!("executor.rs");
-        let body = src
-            .split("Action::UiClick {")
-            .nth(1)
-            .expect("找不到 UiClick 分支")
-            .split("Action::UiType")
-            .next()
-            .unwrap_or("");
+        let at = src.find("Action::UiClick {").expect("找不到 UiClick 分支");
+        let end = src[at..]
+            .find("Action::UiType")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let body = &src[at..end];
 
-        for evt in ["pointerdown", "mousedown", "pointerup", "mouseup"] {
-            assert!(
-                body.contains(evt),
-                "点击必须派发 {evt}：只调 el.click() 在游戏里时灵时不灵"
-            );
-        }
         assert!(
-            body.contains("PointerEvent"),
-            "pointer 事件要用 PointerEvent，不能用 MouseEvent 冒充"
+            body.contains("element_hit_test_js"),
+            "必须先做命中测试：合成事件能绕过遮挡，真实鼠标不能"
         );
         assert!(
-            body.contains("getBoundingClientRect"),
-            "要先确认元素可见（宽高 > 0），否则点了也是白点"
+            body.contains("onTop"),
+            "要看 elementFromPoint 那个点上的元素是不是目标自己"
         );
         assert!(
-            body.contains("not-found") && body.contains("invisible"),
-            "找不到 / 不可见要给出不同的失败原因，否则查问题时分不清"
+            body.contains("blocker"),
+            "被挡住时要能报出拦截者是谁 —— 只说「点击失败」没法排查"
         );
+        assert!(
+            body.contains("被「"),
+            "报错要说清「被哪个元素挡住」，而不是含糊的失败"
+        );
+        assert!(
+            body.contains("click_xy_times"),
+            "点击必须走真实鼠标事件（click_xy_times）"
+        );
+        let check = body.find("element_hit_test_js").unwrap();
+        let click = body.find("click_xy_times").unwrap();
+        assert!(check < click, "先验遮挡再点。顺序反了等于没验");
     }
 
     /// 按文字点击的 JS 也必须走完整事件序列（两条路径不能一个强一个弱）。

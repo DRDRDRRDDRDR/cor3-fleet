@@ -291,6 +291,32 @@ impl Cdp {
         Ok(())
     }
 
+    /// 连点（双击）用真实鼠标事件。
+    ///
+    /// `clickCount` 是关键：浏览器靠它把两次 press/release 识别成双击，
+    /// 从而派发 `dblclick`。自己拼两次 `click_xy` 只会得到两次单击。
+    pub async fn click_xy_times(&mut self, x: f64, y: f64, times: u32) -> Result<()> {
+        let times = times.clamp(1, 3);
+        self.rpc(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y,"button":"none","clickCount":0}),
+        )
+        .await?;
+        for i in 1..=times {
+            self.rpc(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":i}),
+            )
+            .await?;
+            self.rpc(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":i}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// 逐字符发送按键。屏幕外的输入框只能用这种方式。
     pub async fn type_text(&mut self, text: &str) -> Result<usize> {
         let mut n = 0;
@@ -496,6 +522,75 @@ pub fn helper_exists_js(func: &str) -> String {
         "typeof window[{}] === 'function'",
         serde_json::to_string(func).unwrap_or_else(|_| "\"\"".into())
     )
+}
+
+/// 给出元素中心点，并**判断那个点上真正是什么元素**。
+///
+/// ## 为什么必须验这个
+///
+/// 2026-12-09 实测的根因：`ui_click` 原来是给元素自身 `dispatchEvent` 派发
+/// 合成的 pointer/mouse 事件。合成事件**绕过浏览器的命中测试** ——
+/// 元素被另一个窗口挡住时，事件照样「派发成功」，任务报 ok，
+/// 而游戏里什么都没发生。
+///
+/// 那次就是这样：`Chris_Tong_Intel` 文件夹窗口压在 Messenger 上，
+/// 脚本点搜索框报了 12 步全成功，截图一看搜索框根本没被点到。
+/// **假成功比失败更坏** —— 失败会告警，假成功只让人以为在干活。
+///
+/// 真实鼠标事件（`Input.dispatchMouseEvent`）走命中测试，会点到上层元素上。
+/// 所以在点之前先用 `elementFromPoint` 看清楚：那个坐标上到底是谁。
+pub fn element_hit_test_js(selector: &str) -> String {
+    format!(
+        r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return {{found: false}};
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) {{
+    return {{found: true, visible: false, w: r.width, h: r.height}};
+  }}
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) {{
+    return {{found: true, visible: true, inViewport: false, x: Math.round(x), y: Math.round(y)}};
+  }}
+  const top = document.elementFromPoint(x, y);
+  const owned = !!top && (top === el || el.contains(top));
+  const describe = (n) => {{
+    if (!n) return null;
+    const name = n.getAttribute && n.getAttribute('data-component-name');
+    return name || (n.tagName ? n.tagName.toLowerCase() : 'unknown');
+  }};
+  return {{
+    found: true, visible: true, inViewport: true,
+    x: Math.round(x), y: Math.round(y),
+    onTop: owned,
+    self: describe(el),
+    blocker: owned ? null : describe(top)
+  }};
+}})()"#,
+        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
+    )
+}
+
+/// 列出当前所有可见的应用窗口（按 DOM 顺序，越靠后越靠前）。
+///
+/// 用来回答「现在最上面是什么」。实测教训是窗口叠加会让点击落空，
+/// 而任务照样报成功 —— 所以脚本得能先看一眼谁在最前面，
+/// 该关的关掉再点。
+pub fn foreground_js() -> &'static str {
+    r#"(() => {
+  const wins = [...document.querySelectorAll('[data-component-name^="Application-"]')];
+  const out = [];
+  for (const w of wins) {
+    const r = w.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    out.push({
+      name: w.getAttribute('data-component-name'),
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height)
+    });
+  }
+  return JSON.stringify({ count: out.length, windows: out, top: out.length ? out[out.length - 1].name : null });
+})()"#
 }
 
 #[cfg(test)]

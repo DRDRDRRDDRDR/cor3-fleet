@@ -56,6 +56,37 @@ pub enum Action {
         /// 上限 3：再多就不是「双击」而是连点器了，那属于 G7 该管的事。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u32>,
+        /// 点完之后要看到的东西；不给就不检查。
+        ///
+        /// **为什么需要它**（2026-12-09 加）：
+        /// 之前「点成功了」的判据只有「事件派发出去、没抛错」。
+        /// 而界面上的点击经常**派发成功、界面没动** ——
+        /// 窗口被挡、按钮没绑事件、点了没权限，都会这样。
+        ///
+        /// 实测连续三次栽在同一件事上：
+        /// 点 `TabBarItem-NETWORK_MAP` 报 12 步全成功，截图一看搜索框没被点到。
+        /// **假成功比失败更坏**：失败会告警，假成功只让人以为在干活。
+        ///
+        /// 写法有两种，看前缀区分：
+        ///
+        /// **CSS 选择器**（默认）：点完等 400ms，检查这个元素**是否出现且可见**。
+        /// ```json
+        /// {"do":"ui_click","selector":"[data-component-name=\"TabBarItem-MESSENGER\"]",
+        ///  "verify":"[data-component-name=\"Application-MESSENGER\"]"}
+        /// ```
+        /// 意思：点任务栏的信使图标，之后应该能看到信使窗口。
+        ///
+        /// **文本断言**：以 `text:` 开头，检查页面正文里出现这段话。
+        /// ```json
+        /// {"do":"ui_click","text":"连接","verify":"text:已连接"}
+        /// ```
+        /// 适合「点了之后某个状态文字变了」这种 —— 那种变化往往不是新元素出现
+        /// （比如网络地图里「访问权限：否」变成「是」）。
+        ///
+        /// 不给 `verify` 就退回旧行为（只看事件是否派发成功）——
+        /// 但主线脚本一律应该给。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<String>,
     },
     /// 在输入框里输入文字。先聚焦，再逐字符发送按键。
     UiType { selector: String, text: String },
@@ -237,11 +268,13 @@ impl Action {
                 selector,
                 text,
                 count,
+                verify,
             } => format!(
-                "ui_click:{}:{}:x{}",
+                "ui_click:{}:{}:x{}:v{}",
                 selector.clone().unwrap_or_default(),
                 text.clone().unwrap_or_default(),
-                count.unwrap_or(1)
+                count.unwrap_or(1),
+                verify.clone().unwrap_or_default()
             ),
             Action::UiType { selector, text } => {
                 format!(

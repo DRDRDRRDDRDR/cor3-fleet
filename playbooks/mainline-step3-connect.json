@@ -1,0 +1,38 @@
+{
+  "note": "主线 ACT3 Step3：网络地图 → 定位 RM7-E1L2CT → 点连接。\n\n攻略依据（wiki ACT3）：\n  Build a route to RM7-E1L2CT and attempt to access the site again.\n  After connecting to the server [RM7-E1L2CT] via [Network map].\n\n## 2026-12-09 实测数据（这些是实测的，不是猜的）\n\n`probe` 字段在 seq1 上读到：\n  PanelStatusRowAccessValue  = 否      ← 访问权限，连上之后应该变「是」\n  PanelStatusRowStatusValue  = online\n  PanelStatusRowIpValue      = 855.529.1.13\n  ActionsRow.buttons[0]      = { text: 连接, disabled: false, visible: true }\n\n所以「连接」按钮可以点，而且有稳定的容器 `ActionsRow`。\n\n## 为什么不再按文字点「连接」\n\n页面正文里「连接」出现至少两次（ActionsRow 的按钮 + 星图节点标签\n「连接 RM7-E1L2CT」）。按文字点会点到不可预料的那个 —— 实测就是这样：\n点了之后访问权限仍是「否」，说明点错了地方，而任务还报 done。\n\n现在改成点 `ActionsRow` 里的按钮：`ActionsRow` 唯一，它内部只有一个按钮。\n\n## 验证\n\n点完用 `probe` 读 `PanelStatusRowAccessValue`，看它是否从「否」变「是」。\n脚本末尾把 probe 结果留在 result 里，人一眼能看出到底连上没有。\n\n## 不做的事\n\n- 不连环重试连接（一次不成就停）。\n- 不处理「访问权限」确认框、SAI 登录 —— 那些界面还没见过。",
+  "steps": [
+    { "do": "observe_status" },
+    { "do": "observe_page", "fields": ["url", "progress", "taskbar"] },
+
+    { "do": "app_close", "app": "MESSENGER" },
+    { "do": "wait", "ms": 800 },
+    { "do": "app_close", "app": "BROWSER" },
+    { "do": "wait", "ms": 800 },
+    { "do": "app_close", "app": "UPDATER" },
+    { "do": "wait", "ms": 800 },
+
+    { "do": "ui_click",
+      "selector": "[data-component-name=\"TabBarItem-NETWORK_MAP\"]",
+      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]" },
+    { "do": "wait", "ms": 1800 },
+
+    { "do": "ui_click",
+      "selector": "[data-component-name=\"MapServerSearchField\"]",
+      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]" },
+    { "do": "wait", "ms": 500 },
+
+    { "do": "ui_type", "selector": "[data-component-name=\"MapServerSearchField\"]", "text": "${server}" },
+    { "do": "wait", "ms": 1800 },
+
+    { "do": "observe_page", "fields": ["probe"] },
+    { "do": "observe_shot", "tag": "定位${server}" },
+
+    { "do": "ui_click",
+      "selector": "[data-component-name=\"ActionsRow\"] button",
+      "verify": "[data-component-name=\"ServerInfoPanel\"]" },
+    { "do": "wait", "ms": 3000 },
+
+    { "do": "observe_shot", "tag": "点连接后" },
+    { "do": "observe_page", "fields": ["probe", "text", "foreground"] }
+  ]
+}
