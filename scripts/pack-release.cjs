@@ -35,12 +35,27 @@ const binPaths = BINS.map(b => path.join(ROOT, 'target', 'release', b));
 for (const p of binPaths) {
   if (!fs.existsSync(p)) die(`找不到 ${p}，先跑 cargo build --release`);
 }
-const oldestBin = Math.min(...binPaths.map(p => fs.statSync(p).mtimeMs));
+// oldestBin ???????? crate ???????? guards?
 
-// 扫所有 .rs 与 Cargo.toml 的修改时间
-function newestSource(dir) {
+// 判断「源码比二进制新」要**按 crate 分开看**，不能一把抓所有 .rs。
+//
+// 2026-12-09 踩到：只改了 `crates/server/**`，`cor3-node.exe` 自然没变，
+// 但这里扫的是全仓 .rs，于是判定「源码比二进制新」直接拒绝打包 ——
+// 明明只需要重编 server。
+//
+// 反过来更危险：一把抓时，改了 `crates/node/**` 也会被 server 的新时间掩盖，
+// 因为取的是 Math.max。两个包各自守卫，才既不会漏也不会误拦。
+function newestUnder(dirs) {
   let newest = 0;
   const walk = (d) => {
+    if (!fs.existsSync(d)) return;
+    // 单个文件（比如根 Cargo.toml）直接取时间
+    if (fs.statSync(d).isFile()) {
+      if (d.endsWith('.rs') || path.basename(d) === 'Cargo.toml') {
+        newest = Math.max(newest, fs.statSync(d).mtimeMs);
+      }
+      return;
+    }
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name);
       if (e.isDirectory()) {
@@ -51,17 +66,37 @@ function newestSource(dir) {
       }
     }
   };
-  walk(dir);
+  for (const d of dirs) walk(d);
   return newest;
 }
 
-const newestSrc = newestSource(ROOT);
-if (newestSrc > oldestBin) {
-  const fmt = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
-  die(
-    `源码比二进制新：源码最新 ${fmt(newestSrc)}，二进制最旧 ${fmt(oldestBin)}\n` +
-    `     包里会是旧代码。先跑：cargo build --release -p cor3-server -p cor3-node`
-  );
+// 共享 crate 改了两边都要重编；Cargo.toml 同理。
+const SHARED = [path.join(ROOT, 'crates', 'common'), path.join(ROOT, 'Cargo.toml')];
+// 每个二进制看「自己 + 共享」两处，不看别人的。
+const guards = [
+  {
+    bin: 'cor3-server.exe',
+    srcDirs: [path.join(ROOT, 'crates', 'server'), ...SHARED],
+    build: 'cargo build --release -p cor3-server',
+  },
+  {
+    bin: 'cor3-node.exe',
+    srcDirs: [path.join(ROOT, 'crates', 'node'), ...SHARED],
+    build: 'cargo build --release -p cor3-node',
+  },
+];
+
+const fmt = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+for (const g of guards) {
+  const binPath = path.join(ROOT, 'target', 'release', g.bin);
+  const binTime = fs.statSync(binPath).mtimeMs;
+  const srcTime = newestUnder(g.srcDirs);
+  if (srcTime > binTime) {
+    die(
+      `${g.bin} 比它的源码旧：源码最新 ${fmt(srcTime)}，二进制 ${fmt(binTime)}\n` +
+        `     包里会是旧代码。先跑：${g.build}`
+    );
+  }
 }
 
 // ---- 2) 组装 ----
