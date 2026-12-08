@@ -96,7 +96,7 @@ start-all.cmd stop       :: 全部停掉
   非交互启动时报 `Input redirection is not supported` 并跳过自检。
 - 从**拥有作业对象的宿主**（agent 运行时、构建任务、CI）里调用时，
   脚本自检会打印 `[OK]`，但父进程结束后整棵进程树被回收。
-  无人值守请用 `Start-Process` 或 `install-service.ps1`：
+  无人值守请用 `Start-Process` 或 `scripts\install-service.ps1`：
 
   ```powershell
   Start-Process -FilePath 'C:\cor3-fleet\target\release\cor3-server.exe' -WindowStyle Hidden

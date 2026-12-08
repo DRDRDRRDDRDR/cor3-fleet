@@ -359,8 +359,10 @@ docs/        部署、网关、复盘、游戏知识
 
 ## 文档
 
+- [`docs/RUN-NOW.md`](docs/RUN-NOW.md) —— **现在就跑**：面板地址、令牌、二进制路径、启动停止、日志位置（先读这个）
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) —— **架构裁决**：Rust 是唯一编排层，以及为什么（先读这个）
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) —— 从零到六个号的完整部署演练
+- [`docs/PROJECT-STATUS.md`](docs/PROJECT-STATUS.md) —— 施工进度：十二步逐条对照、还缺什么
 - [`docs/FEATURES.md`](docs/FEATURES.md) —— 功能清单与测试覆盖：它到底做到了什么程度
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) —— 网关口径与故障切换演练
 - [`docs/RUNTIME.md`](docs/RUNTIME.md) —— 运行时行为：自动刷怎么跑、面板、协议、两条硬规矩
@@ -370,6 +372,15 @@ docs/        部署、网关、复盘、游戏知识
 - [`playbooks/README.md`](playbooks/README.md) —— 怎么加脚本、怎么核实待核实的函数
 - [`CHANGELOG.md`](CHANGELOG.md) —— 每一轮的改动与踩坑记录
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) —— 推送与网络运维时的故障记录
+
+## 立即启动
+
+```bat
+C:\cor3-fleet\start-all.cmd
+```
+
+然后打开 <http://127.0.0.1:27070/>，填面板打印出来的管理员令牌。
+停止用 `start-all.cmd stop`。细节见 [`docs/RUN-NOW.md`](docs/RUN-NOW.md)。
 
 ## 构建
 
