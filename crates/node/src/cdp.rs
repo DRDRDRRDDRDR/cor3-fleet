@@ -366,6 +366,25 @@ impl Cdp {
         self.press_key_raw("Backspace", "Backspace", 8, None).await
     }
 
+    /// 按一个字母键（大写字母，会带上它的小写字符）。
+    ///
+    /// 2026-12-09 加：网络地图的星图节点下方写着 `[E] 连接` ——
+    /// 游戏自己提示按 E 键连接。而当时 `PRESS_KEYS` 里没有字母，
+    /// 这个「游戏都告诉你怎么按」的操作在脚本里表达不出来，
+    /// 只能去点浮在星图上的文字标签（星图会缩放平移，坐标不稳）。
+    ///
+    /// `ch` 必须是单个 ASCII 字母。虚拟键码跟 Windows 一致：A=65…Z=90。
+    pub async fn press_letter(&mut self, ch: char) -> Result<()> {
+        let up = ch.to_ascii_uppercase();
+        if !up.is_ascii_uppercase() {
+            return Err(anyhow!("press_letter 只接受 ASCII 字母，收到 {ch:?}"));
+        }
+        let vk = up as u32;
+        let lower = up.to_ascii_lowercase().to_string();
+        self.press_key_raw(&up.to_string(), &format!("Key{up}"), vk, Some(&lower))
+            .await
+    }
+
     /// 派发一次完整按键（keyDown + keyUp）。
     ///
     /// `text` 只有会产生字符的键才给（Enter 给 `\r`、空格给空格）；

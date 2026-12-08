@@ -921,7 +921,26 @@ impl Store {
                 })
                 .cloned()
                 .collect();
-            candidates.sort_by_key(|t| t.created_at);
+            // **领取顺序：主线优先，其次按创建时间。**
+            //
+            // 2026-12-09 实测的冲突：原来是纯先进先出。
+            // `monitor` 每 10 分钟建一条、`keep-alive` 每 15 分钟一条，
+            // 六个账号共用一个节点串行执行 —— 一条人工下发的主线任务
+            // 排在它们后面，等了 12 轮（约 1 分钟一轮）还没轮到。
+            //
+            // 而主线是**推进剧情唯一的途径**，监控和保活只是维持。
+            // 让「维持」堵住「推进」，进度就永远不动。
+            //
+            // 先按 kind 排序再按时间：主线最前，然后是市场/日常，观察类垫底。
+            candidates.sort_by_key(|t| {
+                let prio = match t.task.kind {
+                    cor3_common::TaskKind::Mainline => 0,
+                    cor3_common::TaskKind::Daily => 1,
+                    cor3_common::TaskKind::Market => 2,
+                    cor3_common::TaskKind::Observe => 3,
+                };
+                (prio, t.created_at)
+            });
 
             for c in candidates {
                 if c.task.too_long(max_actions) {
@@ -3137,6 +3156,50 @@ mod tests {
             last_task_at: None,
             no_progress: 0,
         }
+    }
+
+    /// **领取顺序必须主线优先。**
+    ///
+    /// 2026-12-09 实测的冲突：`claim_for_node` 原来是纯先进先出
+    /// （`sort_by_key(|t| t.created_at)`）。而 `monitor` 每 10 分钟建一条、
+    /// `keep-alive` 每 15 分钟一条，六个账号共用一个节点串行执行 ——
+    /// 一条人工下发的主线任务排在它们后面，等了 12 轮（约 1 分钟一轮）还没轮到。
+    ///
+    /// 而主线是**推进剧情唯一的途径**，监控和保活只是维持。
+    /// 让「维持」堵住「推进」，进度就永远不动。
+    ///
+    /// 这条测试造两条任务：先建的观察类、后建的主线类 ——
+    /// 主线后建但要先被领走。
+    #[test]
+    fn mainline_is_claimed_before_older_observe_tasks() {
+        let s = tmp_store("claim-priority");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        // 先建的观察任务（更早的 created_at）
+        let mut obs = task("old-monitor", "seq1");
+        obs.kind = TaskKind::Observe;
+        s.enqueue(obs, 1);
+
+        // 后建的主线任务
+        let mut ml = task("new-mainline", "seq1");
+        ml.kind = TaskKind::Mainline;
+        s.enqueue(ml, 2);
+
+        let first = s
+            .claim_for_node("node-a", 10, 60)
+            .expect("应当领到一条任务");
+        assert_eq!(
+            first.id, "new-mainline",
+            "主线必须比更早创建的观察任务先被领走 —— \
+             否则监控/保活会一直堵住主线，进度永远不动"
+        );
+
+        // 主线跑完之后，观察任务才轮到
+        s.finish_task("new-mainline", TaskState::Done, json!({}), vec![], 11);
+        let second = s
+            .claim_for_node("node-a", 12, 60)
+            .expect("主线结束后应当领到观察任务");
+        assert_eq!(second.id, "old-monitor");
     }
 
     #[test]

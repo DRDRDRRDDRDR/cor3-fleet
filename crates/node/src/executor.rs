@@ -719,6 +719,12 @@ impl Executor {
                     // 清空输入框要它。2026-12-07 之前白名单里没有这个键，
                     // 脚本清不掉地址栏已有内容，只会越堆越长。
                     "Backspace" => cdp.press_backspace().await?,
+                    // 单字母键：游戏界面自己提示过的键位（比如星图节点下方的 `[E] 连接`）。
+                    // 白名单在 `Action::PRESS_KEYS` 里，这里只负责派发。
+                    k if k.len() == 1 => {
+                        let ch = k.chars().next().expect("len==1 必有字符");
+                        cdp.press_letter(ch).await?
+                    }
                     other => return Err(anyhow!("不认识的按键 {other}")),
                 }
                 Ok(format!("press {key}"))
