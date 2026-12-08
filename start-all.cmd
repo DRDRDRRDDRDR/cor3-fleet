@@ -70,7 +70,14 @@ if "%COR3_GATEWAY_TOKEN%"=="" (
 
 rem ---- planner + scheduler: OFF by default. Change to on to enable. ----
 set "COR3_PLANNER=on"
-set "COR3_SCHEDULER=off"
+set "COR3_SCHEDULER=on"
+rem Side workflows stay OFF: user asked to stop wasting time on side quests.
+rem Turn on only when the mainline is explicitly blocked on money or gear.
+set "COR3_SCHEDULER_INCLUDE_SIDE="
+rem Executive agent: turns task failures into next actions (auto-unblock UI-level failures).
+set "COR3_AGENT=on"
+set "COR3_AGENT_INTERVAL_SECS=60"
+set "COR3_AGENT_WINDOW_SECS=900"
 
 if /i "%~1"=="stop" goto :stop
 

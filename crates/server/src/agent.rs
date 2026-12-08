@@ -143,6 +143,60 @@ pub fn classify_failure(text: &str) -> FailureKind {
     FailureKind::Unknown
 }
 
+/// 从失败文本里提取「该上网查什么」。
+///
+/// 2026-12-09 用户要求：**「记得让执行器有问题就上网查攻略」**。
+///
+/// 执行 agent 自己不能上网（它是服务器里的一个循环，没有网络工具、
+/// 也没有判断攻略对错的能力）。能做的是**把「该查什么」精确地写出来**，
+/// 让下一轮总管（有模型、能看到 notes）或者人，拿着这句话去查。
+///
+/// 关键是**给出能直接搜的查询串**，不是「点击失败了，请检查」这种废话。
+/// 比如 `TabBarItem-NETWORK_MAP not-found` 会变成
+/// `cor3.gg Network Map 解锁 前置条件`，那才是能搜到东西的词。
+pub fn research_hint(error: &str) -> Option<String> {
+    let low = error.to_lowercase();
+
+    // 界面元素找不到：多数是「这个功能还没解锁」或「选择器名字变了」
+    if low.contains("not-found") || low.contains("invisible") {
+        if error.contains("NETWORK_MAP") || low.contains("network_map") {
+            return Some(
+                "cor3.gg Network Map 解锁条件 前置任务（已知：需要与 Aurana 对话解锁）".into(),
+            );
+        }
+        if error.contains("EXPEDITIONS") || low.contains("expedition") {
+            return Some("cor3.gg Expeditions 解锁条件 前置任务（wiki 说 3.03 版本才有）".into());
+        }
+        if error.contains("UPDATER") || low.contains("updater") {
+            return Some("cor3.gg CORIE OS 更新器 输入密码 升级 systemVersion 步骤".into());
+        }
+        if error.contains("TabBarItem-") {
+            // 从选择器里抠出应用名，拼成查询串
+            if let Some(name) = error.split("TabBarItem-").nth(1) {
+                let app: String = name
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !app.is_empty() {
+                    return Some(format!("cor3.gg {app} 任务栏图标 锁定 解锁条件"));
+                }
+            }
+            return Some("cor3.gg 任务栏应用被锁 解锁条件".into());
+        }
+        if error.contains("Messenger") || error.contains("DialogCard") {
+            return Some("cor3.gg Messenger 侧栏对话 点不动 怎么选中".into());
+        }
+        return Some("cor3.gg UI 元素找不到 选择器 data-component-name 怎么定位".into());
+    }
+
+    // 函数不存在：扩展版本或函数名变了
+    if low.contains("页面上没有函数") || low.contains("is not a function") {
+        return Some("cor3-helper 扩展 可用函数清单 __cor3 版本差异".into());
+    }
+
+    None
+}
+
 /// 跑一轮。
 ///
 /// 只处理**最近 `window_secs` 秒内**结束的任务，避免一开机就把历史失败全捞出来
@@ -174,6 +228,10 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
 
         match classify_failure(&error) {
             FailureKind::UiNotFound => {
+                // 用户要求「有问题就上网查攻略」。
+                // agent 自己不能上网，但必须把「该查什么」写清楚 ——
+                // 含糊的「点击失败」没人查得动。
+                let hint = research_hint(&error);
                 if st.store.unblock_account(&alias) {
                     st.store.push_event(
                         "agent",
@@ -183,6 +241,7 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
                         json!({
                             "why": "界面元素定位失败，不是账号问题；自动解封后由总管重新规划",
                             "error": error,
+                            "research": hint,
                         }),
                         now,
                     );
@@ -305,5 +364,38 @@ mod tests {
         }
         // 空报告要能被识别成「什么都没做」
         assert!(TickReport::default().is_empty());
+    }
+
+    /// 界面失败必须给出**能直接拿去搜**的查询串。
+    ///
+    /// 用户要求「有问题就上网查攻略」。agent 自己不能上网，
+    /// 但它必须把模糊错误翻译成精确查询 ——
+    /// 「点击失败」没人查得动，`cor3.gg Network Map 解锁条件` 才查得动。
+    #[test]
+    fn ui_failures_yield_a_searchable_hint() {
+        let cases = [
+            (
+                r#"点击失败 TabBarItem-NETWORK_MAP：{"ok":false,"reason":"not-found"}"#,
+                "Network Map",
+            ),
+            (
+                r#"点击失败 [data-component-name="TabBarItem-UPDATER"]：{"ok":false,"reason":"not-found"}"#,
+                "更新器",
+            ),
+            (r#"{"ok":false,"reason":"invisible"}"#, "cor3.gg"),
+            ("页面上没有函数 __cor3Foo", "cor3-helper"),
+        ];
+        for (err, want) in cases {
+            let hint = research_hint(err).unwrap_or_else(|| panic!("必须给出查询串：{err}"));
+            assert!(
+                hint.contains(want),
+                "查询串里要能看出查什么（含 {want}）：{hint}"
+            );
+        }
+        // 非界面类失败不该硬编一个查询串出来
+        assert!(
+            research_hint("冻结").is_none(),
+            "账号级故障不该给「查攻略」的提示 —— 该查的是账号，不是攻略"
+        );
     }
 }

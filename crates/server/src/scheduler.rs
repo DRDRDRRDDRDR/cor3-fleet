@@ -38,11 +38,82 @@ pub struct Job {
 }
 
 /// 默认计划。改这里就能调节奏，不用改代码别处。
+///
+/// ## 2026-12-09 按用户要求大幅缩减
+///
+/// 用户原话：**「不要在任何支线任务上浪费时间」**、**「进度的推进按照网上剧情
+/// 作为判断依据而不是 cr 点」**。
+///
+/// 原来这里有六条，其中四条是纯刷收益的支线：
+/// `valuable-seller`（卖贵重物品）、`collect-all`（收远征佣兵）、
+/// `refresh-markets`（刷市场）、`auto-jobs`（扩展接单解任务）。
+///
+/// 它们的问题不是没用，而是**会把账号占住**：一条 `auto-jobs` 跑 9 秒，
+/// 期间同一账号接不了主线任务（`claim_for_node` 同一账号最多一个 running）。
+/// 六个号每 30 分钟被这些工作流轮一遍，主线永远抢不到空档。
+///
+/// 现在只留两条：
+/// - `keep-alive`：防挂机被踢。这是基础设施，不做主线也必须有。
+/// - `monitor`：纯只读读数 + 截图。给总管和人工提供「剧情到哪了」的证据。
+///
+/// **主线派活交给总管**（`planner`），因为主线需要看剧情状态做判断，
+/// 不是「每 N 秒发一次固定动作」能表达的。
+///
+/// 如果哪天真的要刷钱（比如主线明确卡在缺装备），
+/// 用 `COR3_SCHEDULER_INCLUDE_SIDE` 把支线加回来，见下方 `side_jobs()`。
 pub fn default_jobs() -> Vec<Job> {
+    let mut jobs = vec![
+        // 每 15 分钟保活，防挂机被踢下线。
+        //
+        // 不带 expect：保活的成功标准是「没被踢」，不是余额涨。
+        // 它连 `observe_status` 都没有（161 条回执零 `credits`），写预期只能写出一条
+        // 永远判不出来的东西；而「被踢下线」本来就表现为任务 `unknown`，空转告警会管。
+        Job {
+            name: "keep-alive",
+            every_secs: 900,
+            kind: TaskKind::Daily,
+            actions: vec![Action::ExtTrigger {
+                kind: "keep_alive".into(),
+            }],
+            min_gap_secs: 240,
+            expect: None,
+        },
+        // 每 10 分钟读一次余额与名望，留一张截图。纯只读。
+        //
+        // 不带 expect：它自己就是读数的那一步，判「余额有没有涨」等于拿这次读数和
+        // 上次读数比，只能得出「这十分钟没人动账」——那不是预期，是同义反复。
+        Job {
+            name: "monitor",
+            every_secs: 600,
+            kind: TaskKind::Observe,
+            actions: vec![
+                Action::ObserveStatus,
+                Action::ObserveShot {
+                    tag: Some("periodic".into()),
+                },
+            ],
+            min_gap_secs: 240,
+            expect: None,
+        },
+    ];
+    // 顺序即优先级：先试间隔长的重任务，最后才轮到高频的监控。
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.every_secs));
+    jobs
+}
+
+/// 纯刷收益的支线工作流。**默认不启用。**
+///
+/// 2026-12-09 按用户要求从默认计划里摘出来：
+/// 「不要在任何支线任务上浪费时间」。
+///
+/// 留着它们是因为「主线明确卡在缺钱」时确实需要 ——
+/// 但那种时候应该由人决定开，不是每 30 分钟自动跑。
+/// 用 `COR3_SCHEDULER_INCLUDE_SIDE=on` 启用。
+///
+/// 启用前请想清楚：这些工作流会占住账号，
+/// 一条 `auto-jobs` 跑 9 秒，期间同一账号接不了主线任务。
+pub fn side_jobs() -> Vec<Job> {
     vec![
-        // 顺序即优先级：先试间隔长的重任务，最后才轮到高频的监控。
-        // 反过来的话，monitor 每 10 分钟就占住账号一次，
-        // 2 小时和 6 小时一次的任务永远抢不到空档。
         // 每 6 小时卖一次值钱物品。
         Job {
             name: "valuable-seller",
@@ -87,21 +158,14 @@ pub fn default_jobs() -> Vec<Job> {
             expect: None,
         },
         // 每 2 小时刷新四个市场的数据，供扩展选任务用。
-        //
-        // 不带 expect：刷新市场本身不产出余额，拿 `credits > before` 判它等于
-        // 给一条本来就不赚钱的工作流判死刑。它的产出是「扩展接下来能不能挑到单」，
-        // 那个数现在读不到（只看得到余额、名望、`[n/m]`）。
         Job {
             name: "refresh-markets",
             every_secs: 7200,
             kind: TaskKind::Market,
-            actions: vec![
-                Action::ExtTrigger {
-                    kind: "refresh_markets".into(),
-                },
-                Action::Wait { ms: 20000 },
-            ],
-            min_gap_secs: 3600,
+            actions: vec![Action::ExtTrigger {
+                kind: "refresh_markets".into(),
+            }],
+            min_gap_secs: 1800,
             expect: None,
         },
         // 每 30 分钟让扩展跑一轮：读市场、接单、解任务。收益主体。
@@ -113,45 +177,13 @@ pub fn default_jobs() -> Vec<Job> {
                 Action::ExtTrigger {
                     kind: "auto_jobs".into(),
                 },
-                Action::Wait { ms: 8000 },
+                // 扩展跑完由节点补一次读数：回执必须带 credits，
+                // 否则账本记不上，「到底赚了多少」永远答不上来。
+                // 生产快照 81/81 条回执都带 credits，靠的就是这一步。
                 Action::ObserveStatus,
             ],
-            min_gap_secs: 900,
-            // 收益主体，余额该涨。这条动作里本来就有 `observe_status`，
-            // 生产快照 81/81 条回执都带 `credits`——是这台机器上唯一「判得动」的高频工作流。
+            min_gap_secs: 600,
             expect: Some(json!({"anyOf": [{"metric": "credits", "op": ">", "than": "before"}]})),
-        },
-        // 每 15 分钟保活，防挂机被踢下线。
-        //
-        // 不带 expect：保活的成功标准是「没被踢」，不是余额涨。
-        // 它连 `observe_status` 都没有（161 条回执零 `credits`），写预期只能写出一条
-        // 永远判不出来的东西；而「被踢下线」本来就表现为任务 `unknown`，空转告警会管。
-        Job {
-            name: "keep-alive",
-            every_secs: 900,
-            kind: TaskKind::Daily,
-            actions: vec![Action::ExtTrigger {
-                kind: "keep_alive".into(),
-            }],
-            min_gap_secs: 300,
-            expect: None,
-        },
-        // 每 10 分钟读一次余额与名望，留一张截图。纯只读。
-        //
-        // 不带 expect：它自己就是读数的那一步，判「余额有没有涨」等于拿这次读数和
-        // 上次读数比，只能得出「这十分钟没人动账」——那不是预期，是同义反复。
-        Job {
-            name: "monitor",
-            every_secs: 600,
-            kind: TaskKind::Observe,
-            actions: vec![
-                Action::ObserveStatus,
-                Action::ObserveShot {
-                    tag: Some("periodic".into()),
-                },
-            ],
-            min_gap_secs: 240,
-            expect: None,
         },
     ]
 }
@@ -173,7 +205,16 @@ pub fn workflows_without_expect(jobs: &[Job]) -> std::collections::BTreeSet<Stri
 /// 只在账号 `mode=automation`、未冻结、未 blocked 时下发。
 /// 同一账号同一时刻只保留一个未完成任务，避免把浏览器排队堵死。
 pub fn tick(st: &Arc<AppState>, now: i64) -> usize {
-    tick_with(st, now, &default_jobs())
+    let mut jobs = default_jobs();
+    // 支线默认不开：用户明确要求「不要在任何支线任务上浪费时间」。
+    // 只有当人确认「主线卡在缺钱/缺装备」时才用这个开关加回来。
+    if std::env::var("COR3_SCHEDULER_INCLUDE_SIDE").as_deref() == Ok("on") {
+        jobs.extend(side_jobs());
+        // 重新按间隔降序排：支线里 valuable-seller 是 6 小时，
+        // 不重排的话它会被排到最后，永远抢不过高频的 monitor。
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.every_secs));
+    }
+    tick_with(st, now, &jobs)
 }
 
 /// 队列里的任务最多待多久。超过就作废，不再补跑。
@@ -345,6 +386,9 @@ mod tests {
     use super::*;
     use crate::llm::LlmClient;
     use crate::store::{AccountRow, StatusReading, Store};
+    // 生产代码已经不用 `json!` 了（默认计划砍到只剩 keep-alive 与 monitor，
+    // 两条都 `expect: None`），但测试里还要造数据。
+    use serde_json::json;
 
     fn app(name: &str) -> Arc<AppState> {
         let p = std::env::temp_dir().join(format!("cor3-sched-{name}.json"));
@@ -416,21 +460,39 @@ mod tests {
     /// 生产快照（533 条任务）就是这么骗人的：采纳 0/533，因为它们压根没有 expect。
     #[test]
     fn expect_only_where_status_is_read() {
-        let mut with_expect = 0;
-        for j in default_jobs() {
+        // 默认计划和支线都要查：两条清单里凡带 expect 的，必须读得到数。
+        for j in default_jobs().into_iter().chain(side_jobs()) {
             if j.expect.is_none() {
                 continue;
             }
-            with_expect += 1;
             assert!(
                 j.actions.iter().any(|a| matches!(a, Action::ObserveStatus)),
                 "{} 带了 expect 却读不到信用点，判定永远是 null",
                 j.name
             );
         }
+        // 2026-12-09：默认计划砍到只剩 keep-alive 与 monitor，
+        // 两条都按设计不带预期（前者成功标准是「没被踢」，后者自己就是读数那一步）。
+        // 所以不再要求 with_expect > 0；但仍然要求「凡带预期的必须读得到数」，
+        // 那条是上面那个循环。
+        //
+        // 支线（卖货/收远征/刷市场/接单）已挪到 side_jobs()，默认不启用。
+        // 它们里面唯一配了 expect 的是 valuable-seller，下面这条守它别退化。
+        let side = side_jobs();
+        let seller = side
+            .iter()
+            .find(|j| j.name == "valuable-seller")
+            .expect("valuable-seller 必须在 side_jobs 里");
         assert!(
-            with_expect > 0,
-            "一条预期都没有，概览里的「expect 采纳」就会永远停在 0"
+            seller.expect.is_some(),
+            "valuable-seller 是唯一判得动的支线，它的 expect 不该被摘掉"
+        );
+        assert!(
+            seller
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ObserveStatus)),
+            "带了 expect 就必须读得到信用点，否则判定永远是 null"
         );
     }
 
@@ -451,7 +513,7 @@ mod tests {
         // 现在直接写 `j.name == "..."`：`String` 与 `&str` 有 PartialEq，最省事，
         // 也避开了 `&*j.name`（clippy 报 explicit_auto_deref）与 `as_str()`
         // （这个 toolchain 上撞 unstable 的 str_as_str）两个坑。
-        for j in default_jobs() {
+        for j in default_jobs().into_iter().chain(side_jobs()) {
             let needs_read = j.name == "valuable-seller"
                 || j.name == "collect-all"
                 || j.name == "auto-jobs"
@@ -468,10 +530,10 @@ mod tests {
         }
         // 反向确认：collect-all 现在有读数了，但仍然不该配 expect——
         // 还不知道收远征给不给余额，配了只会造出一批 met: null
-        let collect = default_jobs()
+        let collect = side_jobs()
             .into_iter()
             .find(|j| j.name == "collect-all")
-            .expect("collect-all 必须在默认计划里");
+            .expect("collect-all 在 side_jobs 里（2026-12-09 从默认计划摘出）");
         assert!(
             collect.expect.is_none(),
             "collect-all 还没在真号上确认过给不给余额，先别配 expect"
@@ -543,11 +605,14 @@ mod tests {
         st.store.upsert_account(a);
 
         let now = chrono::Utc::now().timestamp();
-        assert_eq!(
-            tick_with(&st, now, &default_jobs()),
-            1,
-            "一个号同时只留一条任务"
-        );
+        // 默认计划只剩 keep-alive 与 monitor，没有会改余额的工作流了。
+        // 这个测试要验的是「调度器建的任务带 expect 且被判定」，
+        // 所以显式用 side_jobs 里的 valuable-seller 造数据。
+        let one = side_jobs()
+            .into_iter()
+            .filter(|j| j.name == "valuable-seller")
+            .collect::<Vec<_>>();
+        assert_eq!(tick_with(&st, now, &one), 1, "一个号同时只留一条任务");
         let t = st.store.tasks().remove(0);
         assert_eq!(t.task.id, format!("seq1-valuable-seller-{}", now / 21600));
         assert!(t.task.expect.is_some(), "调度器建的任务也要带预期");
@@ -587,7 +652,11 @@ mod tests {
         st.store.upsert_account(a);
 
         let now = chrono::Utc::now().timestamp();
-        assert_eq!(tick_with(&st, now, &default_jobs()), 1);
+        let one = side_jobs()
+            .into_iter()
+            .filter(|j| j.name == "valuable-seller")
+            .collect::<Vec<_>>();
+        assert_eq!(tick_with(&st, now, &one), 1);
         let id = st.store.tasks().remove(0).task.id;
         st.store.finish_task(
             &id,
@@ -947,20 +1016,32 @@ mod tests {
     }
 
     /// 排除名单必须从计划本身推导：给了预期的那两条不许被排除，
-    /// 不给预期的那四条必须都在。手抄一份漏一条，那条工作流会天天报「忘了写预期」。
+    /// 不给预期的那几条必须都在。手抄一份漏一条，那条工作流会天天报「忘了写预期」。
+    ///
+    /// 2026-12-09：默认计划砍到只剩 keep-alive 与 monitor，
+    /// 原来那四条支线挪到 `side_jobs()`。所以这里同时检查两个清单。
     #[test]
     fn workflows_without_expect_follows_the_plan() {
         let silent = workflows_without_expect(&default_jobs());
-        for name in ["monitor", "keep-alive", "refresh-markets", "collect-all"] {
+        for name in ["monitor", "keep-alive"] {
             assert!(
                 silent.contains(name),
                 "{name} 按设计不带预期，得排除：{silent:?}"
             );
         }
-        for name in ["auto-jobs", "valuable-seller"] {
+        // 支线里不带预期的
+        let side_silent = workflows_without_expect(&side_jobs());
+        for name in ["refresh-markets", "collect-all"] {
             assert!(
-                !silent.contains(name),
-                "{name} 带了预期，不该被排除——否则它退化时这条告警不会响"
+                side_silent.contains(name),
+                "{name} 按设计不带预期，得排除：{side_silent:?}"
+            );
+        }
+        // 支线里带预期的两条不许被排除
+        for name in ["valuable-seller", "auto-jobs"] {
+            assert!(
+                !side_silent.contains(name),
+                "{name} 有预期，不该进排除名单：{side_silent:?}"
             );
         }
     }

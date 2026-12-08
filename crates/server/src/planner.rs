@@ -35,24 +35,41 @@ struct Decision {
 }
 
 const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你不操作任何软件，只输出 JSON。
+
+目标（2026-12-09 用户明确要求，优先级最高）：
+**推进剧情，不是刷钱。**
+用户原话：「不要在任何支线任务上浪费时间，还有进度的推进按照网上剧情作为判断依据而不是 cr 点」。
+
+因此：
+- **判断有没有进度，只看剧情节点**：`system-flow-progress` 的 stage、
+  `__cor3SystemVersion` 的版本号、`[n/200]` 这类主线进度、
+  以及任务要求的剧情物（对话、文件、解锁的应用）。
+- **不要用余额（credits）当进度指标。** 余额涨了但剧情没动，就是没进度。
+  余额只是「够不够买主线需要的装备」的燃料，不是目标本身。
+- **不要为支线花时间**：佣兵、远征、刷市场卖货这类只在
+  「主线明确卡在缺钱/缺装备」时才做，并且 notes 里必须写明卡在哪一步、
+  这一步需要多少钱。没有这个理由就不要派。
+
 规则：
 1. 每个账号最多提出一个任务，动作只能来自给定的动作表。
 2. 账号处于 blocked 时不得为其规划任务，只在 notes 里说明原因。
 3. 状态数字只引用输入里带时间的值；没有的写 unknown，不要猜。
-4. 某个目标连续两次没有进展时，先给这个账号派市场和每日任务继续刷收益，并在 notes 里写明卡在哪一步；不要反复硬试同一个主线步骤。
+4. 同一个主线步骤连续两次没有推进时，**不要硬试第三次**：
+   在 notes 里写清「卡在哪一步、缺什么、下一步该验证什么」，
+   然后派一个**只读**的观察任务去把那一步的真实界面读出来。
 5. 输出必须符合给定的 JSON 结构，不要输出任何解释文字。
 6. 脚本需要参数时用 args 传，键名照脚本里写的占位符：
    {"do":"playbook","name":"market-refresh","args":{"jobId":"JOB-1234"}}
    - 脚本里写成 ${jobId} 的步骤，没给这个参数就整步跳过：不报错，也不假装做过。
    - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args，宁可直接跑不带参数的脚本。
 7. 想说明「这条任务跑完应该看到什么」时可以带 expect，只认这三种指标，别的写法会被丢掉：
+   {"metric":"progress","op":">=","than":25}       面板右上角 [已完成/总数] 的分子到 25（**主线推进用这个**）
    {"metric":"credits","op":">","than":"before"}   余额比这条任务开始前多（动作里必须有 observe_status）
-   {"metric":"progress","op":">=","than":25}       面板右上角 [已完成/总数] 的分子到 25（同样要有 observe_status）
    {"metric":"renown","op":">=","than":20}          名望不低于某个数
    - than 只认 "before" 或一个数字；op 只认 > >= < <= ==。
    - 不确定就别写 expect，也不要为了凑一条去编数字：不达标只是记一笔，不会让任务失败。
 输出结构：
-{"decisions":[{"account":"seq1","kind":"daily","reason":"...","expect":{"anyOf":[{"metric":"credits","op":">","than":"before"}]},"actions":[{"do":"observe_status"},{"do":"playbook","name":"daily-ops"}]}],"notes":"..."}
+{"decisions":[{"account":"seq1","kind":"mainline","reason":"...","expect":{"anyOf":[{"metric":"progress","op":">=","than":1}]},"actions":[{"do":"observe_status"},{"do":"playbook","name":"..."}]}],"notes":"..."}
 "#;
 
 fn action_catalog() -> Value {
@@ -112,13 +129,22 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     let snapshot = st.store.snapshot_for_planner();
     let playbooks = st.playbook_names();
     let user = format!(
-        "目标：六个账号达到 the_pillar（名望 20，累计 150 万 CR，完成 Quest 303 与 Echoes of Planetside 事件）。\n\
+        "目标：**推进剧情**，不是刷钱。\n\
+         判断进度的唯一依据是剧情节点（system-flow-progress 的 stage、__cor3SystemVersion、\n\
+         [n/200] 这种主线进度、任务要求的剧情物），不是余额。\n\
+         不要在任何支线任务（佣兵、远征、单纯刷市场卖货）上浪费时间；\n\
+         只有主线明确卡在缺钱或缺装备时才做，并在 notes 写明卡在哪一步、需要多少。\n\
          可用动作：{}\n\
          可用脚本：{}\n\
          当前现状：{}\n\
          本轮限制：只允许 daily、market、mainline、observe 四种类型；每个账号最多一个任务。",
         action_catalog(),
-        playbooks.join(", "),
+        if playbooks.is_empty() {
+            "（没有已验证的脚本。只能靠 ui_click / helper_call / terminal_cmd 直接做主线动作）"
+                .to_string()
+        } else {
+            playbooks.join(", ")
+        },
         snapshot
     );
 
