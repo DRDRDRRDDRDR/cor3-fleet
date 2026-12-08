@@ -88,6 +88,19 @@ impl TickReport {
 pub enum FailureKind {
     /// 界面元素定位不到。脚本/选择器的问题，账号本身是好的 → 可以自动解封。
     UiNotFound,
+    /// 环境级故障：页面没进游戏、CDP 连不上、浏览器没开。
+    ///
+    /// **这类也该自动解封**（2026-12-09 加）：
+    /// 实测 seq4/5/6 被卡在 blocked 一整天，查下来是环境停在 `cor3.gg`
+    /// 落地页（游戏是 SPA，地址栏不换），任务找不到游戏页面就失败，
+    /// 连失败两次撞上 G9 门槛 → blocked → 调度器跳过后再也不派活。
+    ///
+    /// 而它们**其实完全能操作**：解封之后一次诊断就正常跑完，
+    /// seq5 进度 155、seq6 进度 132。账号一点问题都没有。
+    ///
+    /// 所以「环境暂时不对」和「账号坏了」必须分开：
+    /// 前者重试就能好，后者重试一万次也没用。
+    EnvBroken,
     /// 账号级故障：冻结、登录失效、鉴权失败。重试没用 → 不解封。
     AccountLevel,
     /// 判不出来。**保守处理：不解封**，记事件等人看。
@@ -104,7 +117,7 @@ pub enum FailureKind {
 pub fn classify_failure(text: &str) -> FailureKind {
     let t = text.to_lowercase();
 
-    // 账号级：这些词出现就不许自动解封
+    // 1) 账号级：这些词出现就不许自动解封
     for bad in [
         "冻结",
         "frozen",
@@ -125,7 +138,31 @@ pub fn classify_failure(text: &str) -> FailureKind {
         }
     }
 
-    // 界面级：元素定位不到，脚本改一改就能过
+    // 2) 环境级：页面/CDP/浏览器的问题。
+    //    放在界面级之前判：`找不到游戏页面` 里既有「找不到」（像界面问题），
+    //    但根因是环境，处理方式不同（要重新选页面，不是改选择器）。
+    for env in [
+        "找不到游戏页面",
+        "找不到可用的游戏页面",
+        "没有可用页面",
+        "没有任何可用页面",
+        "env ",
+        "环境",
+        "cdp",
+        "no page",
+        "chrome",
+        "浏览器",
+        "websocket",
+        "connection refused",
+        "连接被拒绝",
+        "target closed",
+    ] {
+        if t.contains(env) {
+            return FailureKind::EnvBroken;
+        }
+    }
+
+    // 3) 界面级：元素定位不到，脚本改一改就能过
     for ui in [
         "not-found",
         "invisible",
@@ -227,11 +264,24 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
         }
 
         match classify_failure(&error) {
-            FailureKind::UiNotFound => {
+            // 界面级和环境级都自动解封：这两种都不是账号坏了。
+            //
+            // 环境级是 2026-12-09 补的：seq4/5/6 被卡在 blocked 一整天，
+            // 查下来是环境停在 `cor3.gg`（游戏是 SPA，地址栏不换），
+            // 找不到游戏页面就失败，连两次撞上 G9 → blocked → 再也不派活。
+            // 解封之后一次诊断就正常跑完（seq5 进度 155、seq6 进度 132）。
+            // 账号一点问题都没有 —— 让它一直 blocked 是纯粹的浪费。
+            FailureKind::UiNotFound | FailureKind::EnvBroken => {
+                let kind = classify_failure(&error);
                 // 用户要求「有问题就上网查攻略」。
                 // agent 自己不能上网，但必须把「该查什么」写清楚 ——
                 // 含糊的「点击失败」没人查得动。
                 let hint = research_hint(&error);
+                let why = if kind == FailureKind::EnvBroken {
+                    "环境级故障（页面没进游戏 / CDP 不通 / 浏览器没开），不是账号问题；自动解封并让节点重新选页面"
+                } else {
+                    "界面元素定位失败，不是账号问题；自动解封后由总管重新规划"
+                };
                 if st.store.unblock_account(&alias) {
                     st.store.push_event(
                         "agent",
@@ -239,7 +289,8 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
                         None,
                         Some(&alias),
                         json!({
-                            "why": "界面元素定位失败，不是账号问题；自动解封后由总管重新规划",
+                            "why": why,
+                            "kind": if kind == FailureKind::EnvBroken { "env" } else { "ui" },
                             "error": error,
                             "research": hint,
                         }),
@@ -349,6 +400,41 @@ mod tests {
             classify_failure("找不到登录态，请重新登录"),
             FailureKind::AccountLevel,
             "同时命中两类时，必须按账号级处理 —— 否则会陷入不断解封又不断失败的死循环"
+        );
+    }
+
+    /// 环境级故障也算「能自动恢复」，和界面级一样自动解封。
+    ///
+    /// 2026-12-09 实测：seq4/5/6 被卡在 blocked 一整天，
+    /// 查下来是环境停在 `cor3.gg` 落地页（游戏是 SPA，地址栏不换），
+    /// 任务找不到游戏页面就失败，连两次撞上 G9 门槛 → blocked →
+    /// 调度器跳过 blocked 账号，于是再也不派活。
+    ///
+    /// 而它们**完全能操作**：解封后一次诊断就正常跑完，
+    /// seq5 进度 155、seq6 进度 132。账号一点问题都没有。
+    ///
+    /// 所以「环境暂时不对」和「账号坏了」必须分开：
+    /// 前者重试就能好，后者重试一万次也没用。
+    #[test]
+    fn env_failures_are_recoverable() {
+        for e in [
+            "找不到可用的游戏页面",
+            "环境 2b46949c 里没有可用页面（只有控制台标签或都连不上）",
+            "CDP 连接断开",
+            "target closed",
+            "connection refused",
+        ] {
+            assert_eq!(
+                classify_failure(e),
+                FailureKind::EnvBroken,
+                "环境级故障应当可自动恢复：{e}"
+            );
+        }
+        // 但同时命中「登录」时仍按账号级处理（顺序不能错）
+        assert_eq!(
+            classify_failure("环境里找不到登录态"),
+            FailureKind::AccountLevel,
+            "同时命中账号级和环境级时，必须按账号级 —— 否则会不断解封又不断失败"
         );
     }
 
