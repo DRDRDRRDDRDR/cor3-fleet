@@ -304,6 +304,7 @@ impl Executor {
                     &mut evidence,
                     &mut status,
                     &mut books,
+                    &mut observed,
                 )
                 .await;
 
@@ -400,6 +401,13 @@ impl Executor {
         evidence: &mut Vec<Evidence>,
         status: &mut Option<StatusReading>,
         books: &mut Vec<PlaybookStat>,
+        // ?????????????? result?
+        //
+        // 2026-12-09 ???? `playbook` ???????????????
+        // ??????? 4 ??????????????????????? ??
+        // ?????????????? progress / versions / taskbar ????????
+        // ??????????????????
+        observed: &mut serde_json::Map<String, Value>,
     ) -> Result<String> {
         match action {
             Action::ObserveStatus => {
@@ -867,12 +875,32 @@ impl Executor {
                         continue;
                     };
                     guard.check(&step, false)?;
-                    let boxed = Box::pin(
-                        self.execute(&step, env_id, cdp, guard, dir, evidence, status, books),
-                    );
-                    boxed
+                    let boxed = Box::pin(self.execute(
+                        &step, env_id, cdp, guard, dir, evidence, status, books, observed,
+                    ));
+                    let note = boxed
                         .await
                         .with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
+                    // 只读步骤的读数要落到 result 里，不能只活在 evidence 的文本里。
+                    //
+                    // 这和外面 `for (idx, action)` 那段是同一个道理：
+                    // observe_* 的价值就是「读到的东西能被外部拿到」。
+                    // 脚本里的 observe 如果只在 evidence 留一行字，
+                    // 「跑一个只读诊断脚本」这件事就等于白跑 —— 数据出不来。
+                    let is_readonly_probe = matches!(step, Action::ObservePage { .. })
+                        || matches!(
+                            step,
+                            Action::ExtTrigger { kind } if kind == "ext_state"
+                        );
+                    if is_readonly_probe {
+                        if let Some(v) = parse_step_output(&note) {
+                            if let Some(obj) = v.as_object() {
+                                for (k, val) in obj {
+                                    observed.insert(k.clone(), val.clone());
+                                }
+                            }
+                        }
+                    }
                     books[slot].ran += 1;
                 }
                 let (ran, skipped) = (books[slot].ran, books[slot].skipped);
@@ -2180,8 +2208,6 @@ mod tests {
         let at = src
             .find("Action::AppClose { app } =>")
             .expect("找不到 AppClose 分支");
-        // 截到下一个动作分支（`TerminalCmd`），不按固定字符数 ——
-        // 固定长度会随注释增删而失效，截不到就变成假红。
         let end = src[at..]
             .find("Action::TerminalCmd { cmd } =>")
             .map(|i| at + i)
@@ -2195,16 +2221,55 @@ mod tests {
              原来那版完全忽略 app，传什么都只按 Escape"
         );
         assert!(tail.contains("close-app-btn"), "必须点真正的关闭按钮");
-        // 回读确认的判据：`probe` 里必须真的去查 `Application-<APP>` 还在不在，
-        // 并且**查到还在就要报错**。
-        //
-        // 不能靠 `tail.contains("窗口还在")` —— 那句字符串在这里的断言消息里也出现，
-        // 删掉实现后测试照样绿（这个项目第 6 次踩「扫描器扫到自己」）。
         assert!(
             tail.contains("Application-{}") && tail.contains("as_bool() == Some(true)"),
             "必须回读确认窗口真的没了：`probe` 查 `Application-<APP>` 是否还在，\
              查到还在就报错。不回读的话，点了没反应也会报 done —— \
              那正是原来的毛病：任务成功、日志干净、截图却什么都没变"
+        );
+    }
+
+    /// 脚本里的只读步骤，读数必须回到 result，不能只活在 evidence 的文本里。
+    ///
+    /// 2026-12-09 修的真 bug：`playbook` 分支把子步骤的返回值整个丢掉，
+    /// 只回一句「执行 4 步」。
+    ///
+    /// 后果：写一份只读诊断脚本（读 progress / versions / taskbar），
+    /// 跑完 result 里只有 `steps` 和 `url` —— 数据一个字都没出来。
+    /// 那等于这个脚本白跑，而写主线脚本最需要的恰恰是这些读数。
+    #[test]
+    fn playbook_probe_output_reaches_result() {
+        let src = include_str!("executor.rs");
+
+        // execute 的签名必须带 observed
+        let sig_at = src.find("async fn execute(").expect("找不到 execute");
+        let sig_end = src[sig_at..]
+            .find(") -> Result<String>")
+            .map(|i| sig_at + i)
+            .unwrap_or(sig_at + 2000);
+        let sig = &src[sig_at..sig_end];
+        assert!(
+            sig.contains("observed: &mut serde_json::Map<String, Value>"),
+            "execute 必须接收 observed：不接收的话脚本里的 observe 结果无处可写"
+        );
+
+        // playbook 分支里必须有一段把 observe 结果并进 observed
+        let pb_at = src
+            .find("Action::Playbook { name, args } =>")
+            .expect("找不到 playbook 分支");
+        let pb_end = src[pb_at..]
+            .find("Action::Wait { ms } =>")
+            .map(|i| pb_at + i)
+            .unwrap_or(src.len());
+        let pb = &src[pb_at..pb_end];
+        assert!(
+            pb.contains("parse_step_output(&note)") && pb.contains("observed.insert"),
+            "playbook 分支里必须把只读子步骤的解析结果并进 observed。\
+             只有最外层那份不够 —— 脚本跑的每一步都是子步骤"
+        );
+        assert!(
+            pb.contains("Action::ObservePage { .. }"),
+            "要认出哪些子步骤是只读探针（ObservePage / ext_state）"
         );
     }
 

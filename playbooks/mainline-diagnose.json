@@ -1,0 +1,9 @@
+{
+  "note": "主线诊断：只读，不改任何状态。把「这个号的主线卡在哪一步」一次读全，供总管和人工判断下一步做什么。\n\n2026-12-09 加，因为一个真问题：此前总管派主线时只会瞎点（点 TabBarItem-CODEX、NETWORK_MAP），失败就 unknown，看不到为什么。而 helper_call 全部返回 null（这些 __cor3AutoJob* 是「触发动作」型，结果走 WebSocket 不回 return），ext_trigger 只有刷收益的六种。\n\n所以要推主线，第一步不是点，是**看清楚现在在哪**。这份脚本干的就是这件事：\n\n- progress：system-flow-progress 的 stage（os 阶段说明还在第一章）\n- versions：systemVersion（市场要 3.02，seq2 是 3.01 就接不了单）\n- taskbar：任务栏逐项锁定状态（哪个应用还没解锁）\n- ui_components：界面上有哪些元素（判断该点哪个，而不是猜）\n- text：页面文本（含任务提示、Messenger 最新消息）\n- 截图：留证据\n\n**这份不改任何状态，可以在六个号上随便跑。**\n\n读出来之后，判断依据是剧情而非余额：\n- stage != os 完成 → 还在第一章\n- systemVersion < 3.02 → 用不了 NETWORK_MAP\n- taskbar 里 NETWORK_MAP 锁着 → 需要先跟 Aurana 对话解锁\n- text 里 Aurana 最后一句是什么 → 决定下一步该回什么话",
+  "steps": [
+    { "do": "observe_page", "fields": ["url", "progress", "versions", "taskbar"] },
+    { "do": "observe_page", "fields": ["ui_components"] },
+    { "do": "observe_page", "fields": ["text"] },
+    { "do": "observe_shot", "tag": "mainline-诊断" }
+  ]
+}

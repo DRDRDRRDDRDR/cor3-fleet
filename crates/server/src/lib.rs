@@ -228,17 +228,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 仓库里那 6 个「在派」的脚本都要被列出来，且一个 `.yaml` 都没有
+    /// 仓库里「在派」的脚本都要被列出来，且一个 `.yaml` 都没有
     /// （有就说明脚本库混进了节点跑不了的）。
+    ///
+    /// **不写死数量。** 原来这里是 `assert_eq!(names.len(), 6)`，
+    /// 每加一份脚本就要回来改一次数字 —— 而这条测试的目的是
+    /// 「列出来的名字都有对应的 .json」，不是「脚本库永远只有 6 个」。
+    /// 2026-12-09 加 `mainline-diagnose` 时它立刻假红，就是这么来的。
     #[test]
     fn repo_playbook_names_are_all_json() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
         let names = playbook_names_in(&dir);
-        assert_eq!(names.len(), 6, "脚本名不对：{names:?}");
+        assert!(
+            !names.is_empty(),
+            "一个可派脚本都没有：要么目录空了，要么扫描路径错了"
+        );
         for n in &names {
             assert!(
                 dir.join(format!("{n}.json")).is_file(),
                 "{n} 没有对应的 .json"
+            );
+            assert!(
+                !dir.join(format!("{n}.yaml")).is_file(),
+                "{n} 只有 .yaml 版本：节点只读 .json，那份跑不了"
             );
         }
     }

@@ -344,11 +344,28 @@ async fn handle_socket(mut socket: WebSocket, st: Arc<AppState>, node_id: String
                                     v["path"] = json!(path);
                                 }
                             }
+                            // 只有**截图**的 inline 必须清掉：
+                            // 一个账号几十张截图的 base64 就能把状态文件撑到几 MB，
+                            // 而它每次改状态都要被序列化一遍。
+                            v["inline"] = Value::Null;
+                        } else if let Some(text) = &e.inline {
+                            // 步骤备注（`step` 这类）是纯文本，必须留下。
+                            //
+                            // 2026-12-09 修：原来这里对所有 evidence 一律
+                            // `inline = Null`，理由是防截图 base64 撑爆状态文件。
+                            // 但那条理由只适用于截图 —— 结果把每一步的 note 也一起抹了。
+                            //
+                            // 后果很实在：`helper_call` 返回什么完全看不到，
+                            // 写主线脚本时不知道该给什么参数；排查失败时只能看到
+                            // 「某一步出错」，看不到那一步拿到什么。
+                            //
+                            // 留文本不等于不设上限：这里截到 500 字符，
+                            // 既够看清返回值的结构，也不至于把状态文件撑大。
+                            let clipped: String = text.chars().take(500).collect();
+                            v["inline"] = json!(clipped);
+                        } else {
+                            v["inline"] = Value::Null;
                         }
-                        // 不管是截图还是步骤备注，inline 都不进状态库：
-                        // 一个账号几十张截图的 base64 就能把状态文件撑到几 MB，
-                        // 而它每次改状态都要被序列化一遍。
-                        v["inline"] = Value::Null;
                         v
                     })
                     .collect();
