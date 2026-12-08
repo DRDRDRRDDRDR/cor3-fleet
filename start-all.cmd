@@ -70,11 +70,24 @@ echo  panel  : http://127.0.0.1:27070/
 echo  token  : %COR3_ADMIN_TOKEN%
 echo ===========================================================
 
-start "cor3-server" /min "%SERVER_EXE%"
+rem Start each process in its own console window.
+rem
+rem Why plain `start` and not something cleverer:
+rem a double-clicked .cmd runs in an interactive console, and `start` gives each
+rem child its own window that survives this script exiting. That is the intended
+rem usage and it works.
+rem
+rem It does NOT work when this script is invoked from a shell that owns a job
+rem object (an agent runtime, a build task, CI): the whole tree is killed when
+rem the caller finishes, even though the self-check below already printed [OK].
+rem If you need to run it unattended, run it detached from the job:
+rem     powershell -c "Start-Process -FilePath '%~dp0target\release\cor3-server.exe'"
+rem or register it as a service with install-service.ps1.
+start "cor3-server" /D "%ROOT%" "%SERVER_EXE%"
 echo  server started, waiting 8s...
 ping -n 9 127.0.0.1 >nul
 
-start "cor3-node-a" /min "%NODE_EXE%" "%NODE_CFG%"
+start "cor3-node-a" /D "%ROOT%" "%NODE_EXE%" "%NODE_CFG%"
 echo  node started, waiting 12s...
 ping -n 13 127.0.0.1 >nul
 

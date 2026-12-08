@@ -77,6 +77,33 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4000/v1/models
 
 ## 2. 起服务器程序
 
+### 2.0 最快方式：`start-all.cmd`（Windows，A 机已实测）
+
+```bat
+cd C:\cor3-fleet
+start-all.cmd            :: 起 server + node-a，并自检 27070
+start-all.cmd stop       :: 全部停掉
+```
+
+脚本把下面那一堆环境变量固化进去了，起完直接打开 <http://127.0.0.1:27070/>。
+**面板要填管理员令牌**，脚本启动时会把它打印出来（同 `COR3_ADMIN_TOKEN`）。
+
+两个必须知道的限制：
+
+- **`.cmd` 必须纯 ASCII。** cmd.exe 按 OEM 代码页（本机 GBK）读 `.cmd`，
+  写 UTF-8 中文注释会让解析器崩掉，报一堆 `'xxx' is not recognized`。
+- **等待用 `ping -n` 不用 `timeout`。** `timeout` 需要交互式控制台，
+  非交互启动时报 `Input redirection is not supported` 并跳过自检。
+- 从**拥有作业对象的宿主**（agent 运行时、构建任务、CI）里调用时，
+  脚本自检会打印 `[OK]`，但父进程结束后整棵进程树被回收。
+  无人值守请用 `Start-Process` 或 `install-service.ps1`：
+
+  ```powershell
+  Start-Process -FilePath 'C:\cor3-fleet\target\release\cor3-server.exe' -WindowStyle Hidden
+  ```
+
+### 2.1 手工起（跨平台）
+
 ```bash
 export COR3_LISTEN=0.0.0.0:8421
 export COR3_STATE=./data/cor3-state.json
