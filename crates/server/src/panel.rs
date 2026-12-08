@@ -83,6 +83,12 @@ word-break:break-all}
 <div id="notice"></div>
 <main>
   <section><h2>概览</h2><div class="sum" id="sum"></div></section>
+  <section>
+    <h2>AI 推主线</h2>
+    <div id="aib" class="mono" style="color:#8b949e;margin-bottom:6px"></div>
+    <table id="ai"></table>
+    <div id="ainotes" class="mono" style="margin-top:8px;color:#c9d1d9;white-space:pre-wrap"></div>
+  </section>
   <section><h2>节点</h2><table id="nodes"></table></section>
   <section><h2>账号</h2><table id="accounts"></table></section>
   <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
@@ -286,12 +292,41 @@ async function load(){
     .map(([k,v,c,t]) => '<div'+(t?' title="'+esc(t)+'"':'')+'>'+k+
       '<b'+(c?' class="'+c+'"':'')+'>'+v+'</b></div>').join('');
 
+  // ---- AI 推主线 ----
+  // 总管每次跑完都往事件表里写一条 `planner.run`，含 accepted(带 reason)、
+  // rejected、notes。这些数据一直有，但面板从来没显示过——
+  // 于是「AI 到底想推什么、为什么推、卡在哪」全靠人翻事件表。
+  //
+  // 这一块只读事件表里最后一条 `planner.run`，不额外存状态：
+  // 事件表本来就是真相，另存一份必然和它不同步。
+  const prows = (data.events || []).filter(e => e.kind === 'planner.run');
+  const plast = prows.length ? prows[prows.length - 1] : null;
+  const pd = (plast && plast.details) || {};
+  const pacc = pd.accepted || [], prej = pd.rejected || [];
+  const pnotes = pd.notes || '';
+  $('aib').textContent = plast
+    ? '最近一次：' + ago(plast.at) + ' · 采纳 ' + pacc.length + ' 条 · 拒绝 ' + prej.length +
+      ' 条' + (pd.elapsedMs !== undefined ? ' · 耗时 ' + pd.elapsedMs + ' ms' : '')
+    : '还没有过一次总管运行（COR3_PLANNER 可能是 off）';
+  const prows2 = [];
+  for (const a of pacc) {
+    prows2.push('<tr><td class="mono ok">采纳</td><td class="mono">' + esc(a.account || '—') +
+      '</td><td class="mono">' + esc(a.taskId || '—') + '</td><td>' + esc(a.reason || '（模型没写理由）') +
+      '</td></tr>');
+  }
+  for (const r of prej) {
+    prows2.push('<tr><td class="mono bad">拒绝</td><td class="mono">' + esc(r.account || '—') +
+      '</td><td class="mono">—</td><td>' + esc(r.error || '—') + '</td></tr>');
+  }
+  $('ai').innerHTML = '<tr><th>结果</th><th>账号</th><th>任务</th><th>AI 的理由 / 被拒原因</th></tr>' +
+    (prows2.length ? prows2.join('') : '<tr><td colspan="4" class="empty">这一轮没有决策</td></tr>');
+  $('ainotes').textContent = pnotes ? 'AI 备注：' + pnotes : '';
+
   $('nodes').innerHTML = '<tr><th>节点</th><th>版本</th><th>环境数</th><th>心跳</th></tr>' +
     (nodes.length ? nodes.map(n => '<tr><td class="mono">'+esc(n.nodeId)+'</td><td>'+esc(n.version)+'</td>'+
       '<td>'+(n.envIds||[]).length+'</td>'+
       '<td class="'+(n.online?'ok':'bad')+'">'+(n.online?'在线':'离线')+' · '+ago(n.lastSeen)+'</td></tr>').join('')
       : '<tr><td colspan="4" class="empty">还没有节点注册</td></tr>');
-
   $('accounts').innerHTML = '<tr><th>账号</th><th>节点</th><th>模式</th><th>状态</th><th>余额</th><th>今日</th><th>名望</th><th>最近任务</th><th>操作</th></tr>' +
     (accs.length ? accs.map(a => {
       const d = a.todayDelta || 0;
@@ -717,6 +752,47 @@ mod tests {
             PAGE.contains("accs.reduce((s,a) => s + (a.todayDelta || 0), 0)"),
             "「今日合计」必须是各账号 todayDelta 之和 —— \
              写成别的（比如取最大、或读全局字段）就不是「合计」了"
+        );
+    }
+
+    /// 面板要有「AI 推主线」区块，且必须显示**理由**而不是只有任务名。
+    ///
+    /// 2026-12-08 用户指出：「这个面板里完全没有 ai 推主线相关内容」。
+    ///
+    /// 事实是：总管每次跑完都往事件表写一条 `planner.run`，
+    /// 里面带 `accepted[].reason`（模型为什么这么派）、`rejected[].error`、
+    /// 以及 `notes`（模型对整个局面的判断）。**数据一直在，面板从来没读过。**
+    ///
+    /// 于是「AI 想推哪条主线、为什么、卡在哪」只能靠人翻事件表 ——
+    /// 那等于这个系统没有 AI 这一层。
+    ///
+    /// 断言五件事：
+    /// 1. 读的是 `planner.run` 事件，不是另存一份状态（另存必然不同步）；
+    /// 2. 采纳行必须带 `reason`；
+    /// 3. 拒绝行必须带 `error`；
+    /// 4. 必须显示 `notes`；
+    /// 5. 一条都没有时要明说「总管可能没开」，不能静默空白。
+    #[test]
+    fn page_shows_ai_mainline_decisions() {
+        for needle in [
+            "<h2>AI 推主线</h2>",
+            "id=\"ai\"",
+            "id=\"ainotes\"",
+            "planner.run",
+            "pd.accepted",
+            "pd.rejected",
+            "pd.notes",
+            "a.reason",
+            "r.error",
+            "AI 备注",
+            "COR3_PLANNER 可能是 off",
+        ] {
+            assert!(PAGE.contains(needle), "面板缺少 {needle}");
+        }
+        // 不许把理由省掉只画任务名 —— 那是「有数据但看不出为什么」
+        assert!(
+            !PAGE.contains("esc(a.taskId) + '</td></tr>'"),
+            "采纳行不能只有任务 ID：AI 推主线的价值在 reason，不在任务号"
         );
     }
 

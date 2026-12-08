@@ -40,14 +40,37 @@ set "COR3_EVIDENCE_DIR=%ROOT%data\evidence"
 set "COR3_PLAYBOOKS=%ROOT%playbooks"
 set "COR3_LOG_DIR=%ROOT%logs"
 
-rem ---- gateway (LiteLLM, outside this repo) ----
-set "COR3_GATEWAY_URL=http://127.0.0.1:4000/v1"
-set "COR3_GATEWAY_TOKEN=sk-cor3-local-test"
+rem ---- AI upstream: opencode's own aggregate router (NOT the LiteLLM gateway) ----
+rem
+rem 18736 is the local OpenAI-compatible endpoint that opencode-cli exposes for its
+rem provider hub. Model names there carry a `vendor/` prefix, e.g.
+rem `aggregate/deepseek-v4-1-flash`. That is what the planner should talk to.
+rem
+rem Why not 4000 (LiteLLM): that was an extra hop we maintained ourselves. The
+rem hub is already running because opencode is running, it already holds the
+rem account credentials, and it already does its own failover across accounts.
+rem Removing the hop removes one thing that can be down.
+rem
+rem The key lives in gateway\.env (UPSTREAM_KEY) -- not in this file, because a
+rem .cmd gets copied around and committed. Read it at start, fail loudly if absent.
+set "COR3_GATEWAY_URL=http://127.0.0.1:18736/v1"
+set "COR3_MODEL=aggregate/deepseek-v4-1-flash"
+set "COR3_GATEWAY_TOKEN="
+if exist "%ROOT%gateway\.env" (
+  for /f "usebackq tokens=1,* delims==" %%a in ("%ROOT%gateway\.env") do (
+    if /i "%%a"=="COR3_UPSTREAM_KEY" set "COR3_GATEWAY_TOKEN=%%b"
+  )
+)
+if "%COR3_GATEWAY_TOKEN%"=="" (
+  echo [X] COR3_UPSTREAM_KEY missing in gateway\.env
+  echo     The planner cannot call the aggregate router without it.
+  echo     It is the same key that gateway\.env already uses for the hub.
+  exit /b 1
+)
 
 rem ---- planner + scheduler: OFF by default. Change to on to enable. ----
-set "COR3_PLANNER=off"
+set "COR3_PLANNER=on"
 set "COR3_SCHEDULER=off"
-set "COR3_MODEL=deepseek-v4-1-flash"
 
 if /i "%~1"=="stop" goto :stop
 
