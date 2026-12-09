@@ -722,6 +722,38 @@ impl Executor {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
+            Action::PostMessage { kind, data } => {
+                // 往页面发一条 `window.postMessage`，让扩展的 content.js 接住。
+                //
+                // 这类消息走的是和 `helper_call` 完全不同的通道：
+                // `helper_call` 调 `window[fn]`（MAIN world），
+                // 而 `COR3_AUTOJOB_ENABLE_*` 由 content.js（isolated world）
+                // 监听后去注入 solver 脚本。
+                //
+                // 现场的诱因：seq5 卡在「ICE WALL 破解」全屏小游戏里，
+                // `app_close` 关不掉（不是窗口）、`Escape` 不响应。
+                // 而扩展本来就带了 `ice-wall-solver.js`，只是没人告诉它开。
+                //
+                // `kind` 已在 `Action::check_post_message` 里按封闭清单校验过，
+                // 这里不再重复判断 —— 两处各写一份，改一处忘一处就会漏。
+                let js = match data {
+                    Some(d) => format!(
+                        "(() => {{ window.postMessage({{type:{t}, data:{d}}}, '*'); return true; }})()",
+                        t = serde_json::to_string(kind)?,
+                        d = serde_json::to_string(d)?
+                    ),
+                    None => format!(
+                        "(() => {{ window.postMessage({{type:{t}}}, '*'); return true; }})()",
+                        t = serde_json::to_string(kind)?
+                    ),
+                };
+                cdp.eval(&js).await?;
+                // 给扩展一点时间注入脚本。这不是「等成功」——
+                // solver 的效果要下一步 observe 才看得出来，
+                // 所以这里只确保消息发出去了，不假装知道它生效了。
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                Ok(format!("post {kind}"))
+            }
             Action::TerminalCmd { cmd } => {
                 self.open_app(cdp, "TERMINAL").await.ok();
                 self.terminal(cdp, guard, cmd).await?;

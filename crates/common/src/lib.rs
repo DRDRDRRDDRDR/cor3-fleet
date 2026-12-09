@@ -52,8 +52,7 @@ pub enum Action {
     ///
     /// 关窗口是纯界面操作，不动任何游戏数据。
     AppCloseAll,
-    /// 从整页界面退回桌面。
-    ///
+    /// 从整页界面退回桌面。    ///
     /// ## 为什么需要它（2026-12-10 实测）
     ///
     /// Loadout 不是弹窗，是**整页路由**：打开之后 `document` 里
@@ -71,6 +70,39 @@ pub enum Action {
     /// 有效的是点页面自己的「返回」按钮。这个动作就是做那件事，
     /// 并且**回读确认桌面元素回来了**才算成功 —— 否则又是假成功。
     Back,
+    /// 往页面发一条 `window.postMessage`。
+    ///
+    /// ## 为什么需要它（2026-12-10 实测）
+    ///
+    /// 扩展把一半能力挂在**另一套消息通道**上，不走 `window` 上的函数：
+    ///
+    /// ```js
+    /// window.postMessage({ type: "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER" }, "*");
+    /// window.postMessage({ type: "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER" }, "*");
+    /// window.postMessage({ type: "COR3_ENABLE_AUTO_JOB" }, "*");
+    /// ```
+    ///
+    /// 这些消息由 `content.js`（isolated world）监听，收到后去注入对应的
+    /// solver 脚本。`helper_call` 够不着它们 —— 它只能调 `window[fn]`。
+    ///
+    /// 现场的诱因：seq5 卡在「ICE WALL 破解」全屏小游戏里，
+    /// 显示「等待安全通道_」，`app_close` 关不掉（它不是窗口），
+    /// `Escape` 也不响应。而扩展本来就自带 `ice-wall-solver.js`，
+    /// 只是没人告诉它「现在该解这个」。
+    ///
+    /// ## 安全边界
+    ///
+    /// `type` 是**封闭清单**（见 `POST_MESSAGE_TYPES`），不是自由文本。
+    /// 放开任意 type 等于给脚本一个能触发扩展任何内部逻辑的口子，
+    /// 那比直接写 JS 还危险 —— 至少 JS 还能被审查。
+    PostMessage {
+        /// 消息类型，必须在 `POST_MESSAGE_TYPES` 里。
+        #[serde(rename = "type")]
+        kind: String,
+        /// 附加数据，原样放进 `data` 字段。多数开关不需要。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+    },
     /// 在终端输入一条命令。是否允许由护栏 G1 判断。
     TerminalCmd { cmd: String },
     /// 点击一个界面元素。
@@ -204,6 +236,7 @@ impl Action {
             Action::AppClose { .. } => "app_close",
             Action::AppCloseAll => "app_close_all",
             Action::Back => "back",
+            Action::PostMessage { .. } => "post_message",
             Action::TerminalCmd { .. } => "terminal_cmd",
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
@@ -275,8 +308,27 @@ impl Action {
         "R",
     ];
 
-    /// `helper_call` 的必需参数个数（按位置）。
+    /// `post_message` 允许的消息类型（封闭清单）。
     ///
+    /// **只列扩展真的会监听的那些**，一条不多。
+    /// 每个都注明了它触发什么，以及为什么需要它。
+    ///
+    /// 放开任意 type 等于给脚本一个能触发扩展任何内部逻辑的口子 ——
+    /// 那比直接写 JS 还危险，因为 JS 至少能被审查。
+    pub const POST_MESSAGE_TYPES: [&'static str; 4] = [
+        // 让扩展注入并启动 ICE WALL 破解器。
+        // seq5 卡在「等待安全通道_」全屏小游戏时用。
+        "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER",
+        // 解密文件小游戏（KRVA_BB.eb52x 那种）。
+        "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER",
+        // 简单解密（部分任务是这个变体）。
+        "COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER",
+        // 小游戏卡死后让扩展重载页面重试。
+        // 只在「solver 已启动但游戏没反应」时用。
+        "COR3_AUTOJOB_ICE_WALL_RELOAD",
+    ];
+
+    /// `helper_call` 的必需参数个数（按位置）。    ///
     /// **为什么要有这张表**：这些函数的签名是 `(marketId, jobId)` 这种**按位置**传参的，
     /// 少传一个不会抛错——拼出来的 WS 消息只是缺一段，服务端收到一条畸形帧就静默丢弃，
     /// 页面函数照样返回 `true`，于是任务记成 done、账本上什么都没发生。
@@ -359,6 +411,7 @@ impl Action {
             Action::AppClose { app } => format!("app_close:{app}"),
             Action::AppCloseAll => "app_close_all".into(),
             Action::Back => "back".into(),
+            Action::PostMessage { kind, .. } => format!("post_message:{kind}"),
             Action::TerminalCmd { cmd } => format!("terminal_cmd:{}", cmd.trim().to_lowercase()),
             // 签名里带上 `count`：单击与双击是**不同动作**，
             // 签成一样会让 G6「同一动作重复」把「双击打开文件夹」误判成重复点击。
@@ -886,6 +939,15 @@ pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String>
             return Err(format!(
                 "不允许按这个键：{key}（只认 {}）",
                 Action::PRESS_KEYS.join(" / ")
+            ));
+        }
+        Action::PostMessage { kind, .. }
+            if !Action::POST_MESSAGE_TYPES.contains(&kind.as_str()) =>
+        {
+            return Err(format!(
+                "不允许发这条消息：{kind}（只认 {}）。\n\
+                 这是封闭清单：放开任意 type 等于给脚本一个能触发扩展任何内部逻辑的口子。",
+                Action::POST_MESSAGE_TYPES.join(" / ")
             ));
         }
         _ => {}
