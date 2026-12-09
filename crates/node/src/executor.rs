@@ -254,7 +254,9 @@ impl Executor {
         if let Err(e) = self.ensure_env(env_id).await {
             return Outcome {
                 state: TaskState::Failed,
-                result: json!({"error": e.to_string()}),
+                // ?????????? agent ?????????? vs ?????
+                // ?????????????????? Unknown??????????
+                result: json!({"error": format!("{e:#}")}),
                 evidence,
                 guard_hit: None,
             };
@@ -264,7 +266,7 @@ impl Executor {
             Err(e) => {
                 return Outcome {
                     state: TaskState::Failed,
-                    result: json!({"error": e.to_string()}),
+                    result: json!({"error": format!("{e:#}")}),
                     evidence,
                     guard_hit: None,
                 }
@@ -342,11 +344,17 @@ impl Executor {
                 }
                 Err(e) => {
                     // 出错后无法判断是否已经产生写入 → unknown，不重试
+                    //
+                    // **`{:#}` 不能省。** `to_string()` 只给最外层，
+                    // 而这里的最外层往往是「脚本 X 第 N 步失败」这种包装，
+                    // 真正的原因（not-found / 被谁挡住）全在 context 链里。
+                    // 2026-12-09 实测：执行 agent 因为拿不到底层原因，
+                    // 把所有这类失败判成 Unknown，不敢自动解封，账号卡在 blocked。
                     return Outcome {
                         state: TaskState::Unknown,
                         result: with_books(
                             json!({
-                                "error": e.to_string(),
+                                "error": format!("{e:#}"),
                                 "step": idx,
                                 "action": action.name(),
                                 "url": url,
@@ -559,6 +567,81 @@ impl Executor {
                     return Err(anyhow!("{app} 的关闭按钮点了，但窗口还在"));
                 }
                 Ok(format!("close {app}"))
+            }
+            Action::AppCloseAll => {
+                // 关掉所有可见的应用窗口。
+                //
+                // 2026-12-09 实测：`ui_click` 改真实鼠标之后第一次跑主线就报
+                // 「点击失败 TabBarItem-NETWORK_MAP：被「div」挡住」。
+                // 查 foreground 发现挡路的是一个**文件夹窗口**
+                // （`Application-019aea65-b0c2-...`），它的名字是 GUID、
+                // 每次都不一样，`app_close` 按应用名根本数不出来。
+                //
+                // 所以这里不按名字点，而是把 DOM 里所有可见的
+                // `Application-*` 挨个找出来，点它自己的 `close-app-btn`。
+                //
+                // 关窗口是纯界面操作，不动任何游戏数据。
+                let js = r#"(() => {
+  const wins = [...document.querySelectorAll('[data-component-name^="Application-"]')];
+  const seen = [];
+  let closed = 0;
+  for (const w of wins) {
+    const r = w.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    // 关闭按钮优先在窗口内部找，找不到再退到全局
+    let btn = w.querySelector('[data-component-name="close-app-btn"]')
+           || w.querySelector('.close-app-btn');
+    if (!btn) btn = document.querySelector('[data-component-name="close-app-btn"]');
+    if (!btn) continue;
+    const br = btn.getBoundingClientRect();
+    if (br.width < 1 || br.height < 1) continue;
+    const x = br.left + br.width / 2, y = br.top + br.height / 2;
+    const mk = (t) => t.startsWith('pointer')
+      ? new PointerEvent(t, {bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window})
+      : new MouseEvent(t, {bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window});
+    for (const t of ['pointerdown','mousedown','pointerup','mouseup']) btn.dispatchEvent(mk(t));
+    btn.click();
+    seen.push(w.getAttribute('data-component-name'));
+    closed++;
+  }
+  return JSON.stringify({closed, names: seen});
+})()"#;
+                let v = cdp.eval(js).await?;
+                let closed = v.get("closed").and_then(Value::as_u64).unwrap_or(0);
+                // 给界面时间真的移除 DOM
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                // **回读确认**：还有可见窗口就报错，和 app_close 一个标准。
+                // 不回读的话，点了没反应也会报成功 —— 那正是原来的毛病。
+                let probe = r#"(() => {
+  const wins = [...document.querySelectorAll('[data-component-name^="Application-"]')];
+  const left = [];
+  for (const w of wins) {
+    const r = w.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    left.push(w.getAttribute('data-component-name'));
+  }
+  return JSON.stringify({left});
+})()"#;
+                let p = cdp.eval(probe).await?;
+                let left = p
+                    .get("left")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !left.is_empty() {
+                    let names: Vec<String> = left
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    return Err(anyhow!(
+                        "还有 {} 个窗口关不掉：{}",
+                        names.len(),
+                        names.join(", ")
+                    ));
+                }
+                Ok(format!("close all ({closed} 个)"))
             }
             Action::TerminalCmd { cmd } => {
                 self.open_app(cdp, "TERMINAL").await.ok();
@@ -1515,7 +1598,11 @@ fn observe_expr(field: &str) -> Option<&'static str> {
     'PanelStatusRowStatusValue',
     'PanelStatusRowIpValue',
     'ActionsRow',
-    'ServerInfoPanel'
+    'ServerInfoPanel',
+    // 2026-12-09 ????????? div ??????????? tagName?
+    // ???????????????????????????????????
+    'MapServerSearchField',
+    'MapServerSearchInput'
   ];
   const out = {};
   for (const k of keys) {
@@ -1530,9 +1617,34 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         visible: br.width > 1 && br.height > 1
       };
     });
+    // ?????????????????????
+    // ???????????????? tag/class/?? ??
+    // ???????????? "div" ?????
+    let hit = null;
+    try {
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cx >= 0 && cy >= 0 && cx <= innerWidth && cy <= innerHeight) {
+        const top = document.elementFromPoint(cx, cy);
+        const owned = !!top && (top === el || el.contains(top));
+        const desc = (n) => n ? {
+          tag: n.tagName ? n.tagName.toLowerCase() : '?',
+          // class ??? 60 ???????????????
+          cls: (typeof n.className === 'string' ? n.className : '').slice(0, 60),
+          name: n.getAttribute ? n.getAttribute('data-component-name') : null,
+          rect: (() => { const b = n.getBoundingClientRect();
+            return [Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; })(),
+          text: (n.innerText || '').trim().slice(0, 40)
+        } : null;
+        hit = { onTop: owned, at: [Math.round(cx), Math.round(cy)],
+                top: owned ? null : desc(top) };
+      }
+    } catch (e) { hit = { error: e.message }; }
+
     out[k] = {
       text: (el.innerText || '').trim().slice(0, 200),
       visible: r.width > 1 && r.height > 1,
+      rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+      hit,
       buttons: btns.length ? btns : undefined
     };
   }

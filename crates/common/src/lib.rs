@@ -34,6 +34,24 @@ pub enum Action {
     AppOpen { app: String },
     /// 关闭游戏内的应用。
     AppClose { app: String },
+    /// 关掉**当前所有**打开的应用窗口。
+    ///
+    /// ## 为什么需要它（2026-12-09 实测）
+    ///
+    /// `ui_click` 改成真实鼠标 + 遮挡检测之后，第一次跑主线就报：
+    /// 「点击失败 TabBarItem-NETWORK_MAP：被「div」挡住」。
+    ///
+    /// 查 `foreground` 看到挡路的是一个**文件夹窗口**
+    /// （`Application-019aea65-b0c2-...`，452x407 @ 406,103）。
+    /// 它不是「应用」，`app_close` 按应用名找不到它 ——
+    /// 而它偏偏压在任务栏图标上面，把主线脚本卡在第一步。
+    ///
+    /// 手动一个个数名字关太脆：文件夹窗口的名字是 GUID，每次都不一样。
+    /// 所以给一个「全关」动作：把所有可见的 `Application-*` 窗口
+    /// 挨个点 `close-app-btn`，最后回读确认一个不剩。
+    ///
+    /// 关窗口是纯界面操作，不动任何游戏数据。
+    AppCloseAll,
     /// 在终端输入一条命令。是否允许由护栏 G1 判断。
     TerminalCmd { cmd: String },
     /// 点击一个界面元素。
@@ -132,6 +150,7 @@ impl Action {
             Action::ObservePage { .. } => "observe_page",
             Action::AppOpen { .. } => "app_open",
             Action::AppClose { .. } => "app_close",
+            Action::AppCloseAll => "app_close_all",
             Action::TerminalCmd { .. } => "terminal_cmd",
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
@@ -285,6 +304,7 @@ impl Action {
             Action::ObservePage { fields } => format!("observe_page:{}", fields.join(",")),
             Action::AppOpen { app } => format!("app_open:{app}"),
             Action::AppClose { app } => format!("app_close:{app}"),
+            Action::AppCloseAll => "app_close_all".into(),
             Action::TerminalCmd { cmd } => format!("terminal_cmd:{}", cmd.trim().to_lowercase()),
             // 签名里带上 `count`：单击与双击是**不同动作**，
             // 签成一样会让 G6「同一动作重复」把「双击打开文件夹」误判成重复点击。

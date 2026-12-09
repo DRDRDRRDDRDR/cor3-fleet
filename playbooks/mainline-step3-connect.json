@@ -1,41 +1,91 @@
 {
   "note": "主线 ACT3 Step3：网络地图 → 定位 RM7-E1L2CT → 连接。\n\n## 攻略依据（已上网核对，不靠记忆）\n\n官方 wiki（fragmentaryorderwiki.com）：\n  REPNODE M7 (3.1 Setup): Connect to server RM7-E1L2CT\n\n俄语攻略（mrsouer.com）写得更细：\n  点击地图上的**这个节点**，然后选 Connect\n\n## 2026-12-09 实测：左下角那个绿色按钮不是入口\n\n`probe` 读到 `ActionsRow.buttons[0] = { text: 连接, disabled: false }`，\n点了之后访问权限仍是「否」。20 步全跑完、按钮确实被点到（截图是绿色悬停态），\n但游戏没响应。\n\n看放大截图才发现：星图里 RM7-E1L2CT 节点**下方**有一个 [E] 连接 的标签 ——\n那才是攻略说的「点击节点」。左下角那个是所有服务器通用的面板按钮。\n\n## 这一版怎么做\n\n[E] 表示按 E 键可以连。所以：搜索定位 → 按 E → 读访问权限确认。\n\n**为什么用按键而不是点那个标签**：星图会缩放平移，\n浮在上面的文字标签坐标不稳；而按键是游戏自己给的键位提示，\n位置无关。\n\n## 验证\n\n`probe` 读 `PanelStatusRowAccessValue`：连上后应当从「否」变「是」。\n脚本最后把 probe 留在 result 里，人一眼能看出连没连上。\n\n参数：`server` 要连的服务器名，默认 RM7-E1L2CT。",
   "steps": [
-    { "do": "observe_status" },
-
-    { "do": "app_close", "app": "MESSENGER" },
-    { "do": "wait", "ms": 800 },
-    { "do": "app_close", "app": "BROWSER" },
-    { "do": "wait", "ms": 800 },
-    { "do": "app_close", "app": "UPDATER" },
-    { "do": "wait", "ms": 800 },
-
-    { "do": "ui_click",
+    {
+      "do": "observe_status"
+    },
+    {
+      "do": "app_close_all"
+    },
+    {
+      "do": "wait",
+      "ms": 1000
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "foreground"
+      ]
+    },
+    {
+      "do": "ui_click",
       "selector": "[data-component-name=\"TabBarItem-NETWORK_MAP\"]",
-      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]" },
-    { "do": "wait", "ms": 1800 },
-
-    { "do": "ui_click",
+      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 1800
+    },
+    {
+      "do": "wait",
+      "ms": 500
+    },
+    {
+      "do": "ui_type",
       "selector": "[data-component-name=\"MapServerSearchField\"]",
-      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]" },
-    { "do": "wait", "ms": 500 },
-
-    { "do": "ui_type", "selector": "[data-component-name=\"MapServerSearchField\"]", "text": "${server}" },
-    { "do": "wait", "ms": 2000 },
-
-    { "do": "observe_page", "fields": ["probe"] },
-    { "do": "observe_shot", "tag": "定位${server}" },
-
-    { "do": "ui_press_key", "key": "E" },
-    { "do": "wait", "ms": 2500 },
-
-    { "do": "observe_page", "fields": ["probe"] },
-    { "do": "observe_shot", "tag": "按E连接后" },
-
-    { "do": "ui_press_key", "key": "A" },
-    { "do": "wait", "ms": 3000 },
-
-    { "do": "observe_shot", "tag": "按A登录后" },
-    { "do": "observe_page", "fields": ["probe", "text", "foreground"] }
+      "text": "${server}"
+    },
+    {
+      "do": "wait",
+      "ms": 2000
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe"
+      ]
+    },
+    {
+      "do": "observe_shot",
+      "tag": "定位${server}"
+    },
+    {
+      "do": "ui_press_key",
+      "key": "E"
+    },
+    {
+      "do": "wait",
+      "ms": 2500
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe"
+      ]
+    },
+    {
+      "do": "observe_shot",
+      "tag": "按E连接后"
+    },
+    {
+      "do": "ui_press_key",
+      "key": "A"
+    },
+    {
+      "do": "wait",
+      "ms": 3000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "按A登录后"
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe",
+        "text",
+        "foreground"
+      ]
+    }
   ]
 }
