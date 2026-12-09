@@ -321,20 +321,9 @@ impl Executor {
                     // 其它 `ext_trigger`（auto_jobs 等）是**写操作**，
                     // 它们的 note 只进 evidence —— 那些是「我做了什么」，
                     // 不是「现在是什么状态」，不该混进 result 被当成读数。
-                    let is_readonly_probe = matches!(action, Action::ObservePage { .. })
-                        || matches!(
-                            action,
-                            Action::ExtTrigger { kind } if kind == "ext_state"
-                        );
-                    if is_readonly_probe {
-                        if let Some(v) = parse_step_output(&note) {
-                            if let Some(obj) = v.as_object() {
-                                for (k, val) in obj {
-                                    observed.insert(k.clone(), val.clone());
-                                }
-                            }
-                        }
-                    }
+                    // 哪些动作的输出算「读数」，由 `collect_reading` 统一判，
+                    // 两处调用点（顶层 action 与脚本内 step）共用同一份规则。
+                    collect_reading(action, &note, &mut observed);
                     evidence.push(Evidence {
                         kind: "step".into(),
                         path: None,
@@ -1159,23 +1148,34 @@ impl Executor {
                 //
                 // 做法：**先装监听器，再调用**。顺序反了会漏掉立即回执。
                 if let Some(kind) = wait_for.as_deref() {
-                    // 监听器把回执塞进一个全局变量，调用之后再轮询取。
-                    // 为什么不用 Promise：CDP 的 evaluate 已经 await 了整个表达式，
-                    // 用一个 `new Promise` 会在超时控制上与 CDP 的 timeout 打架，
-                    // 而且拿不到「超时时页面还在不在」这种信息。
+                    // 监听器把回执写进 **`window.__cor3FleetWait.got`**，
+                    // 不能写进局部变量 `rec`。
+                    //
+                    // 这是 2026-12-10 用 CDP 直连诊断时抓到的真 bug：
+                    // 原来写的是
+                    //   const rec = { type, got: null };
+                    //   window.__cor3FleetWait = { type, h };   // ← 只存了 listener
+                    // 于是轮询读 `window.__cor3FleetWait.got` 永远是 undefined，
+                    // 而监听器确实收到了消息、只是写在了别人看不到的 `rec` 上。
+                    //
+                    // 同一轮诊断证明扩展侧完全正常：手工调 get.map，
+                    // 8 秒内收到 ["COR3_WS_LOG","COR3_WS_NETWORK_MAP","COR3_WS_MAP_DATA"]，
+                    // ServerTypeMap 也有 6 个服务器。
+                    // 所以「等不到回执」不是扩展不响应，是这里存错了地方。
                     let arm = format!(
                         r#"(() => {{
   if (window.__cor3FleetWait) {{
     try {{ window.removeEventListener('message', window.__cor3FleetWait.h); }} catch (e) {{}}
     window.__cor3FleetWait = null;
   }}
-  const rec = {{ type: {t}, got: null }};
+  const box = {{ type: {t}, got: null }};
   const h = (evt) => {{
     if (!evt || !evt.data || evt.data.type !== {t}) return;
-    rec.got = evt.data;
+    box.got = evt.data;
   }};
   window.addEventListener('message', h);
-  window.__cor3FleetWait = {{ type: {t}, h }};
+  window.__cor3FleetWait = box;
+  window.__cor3FleetWait.h = h;
   return true;
 }})()"#,
                         t = serde_json::to_string(kind)?
@@ -1308,20 +1308,21 @@ impl Executor {
                     // observe_* 的价值就是「读到的东西能被外部拿到」。
                     // 脚本里的 observe 如果只在 evidence 留一行字，
                     // 「跑一个只读诊断脚本」这件事就等于白跑 —— 数据出不来。
-                    let is_readonly_probe = matches!(step, Action::ObservePage { .. })
-                        || matches!(
-                            step,
-                            Action::ExtTrigger { kind } if kind == "ext_state"
-                        );
-                    if is_readonly_probe {
-                        if let Some(v) = parse_step_output(&note) {
-                            if let Some(obj) = v.as_object() {
-                                for (k, val) in obj {
-                                    observed.insert(k.clone(), val.clone());
-                                }
-                            }
-                        }
-                    }
+                    //
+                    // 2026-12-10 补 `helper_call`：扩展那批 `__cor3AutoJob*`
+                    // 是 WebSocket 协议，加上 `waitFor` 之后回执是一整个 JSON 对象
+                    // （比如登录状态里的 `activeAccesses`、get.map 里的 `servers`）。
+                    // 这些**就是主线的判断依据**，不收进 result 等于什么都没拿回。
+                    //
+                    // 判据用「输出是不是 JSON 对象」而不是「动作是不是只读」：
+                    // helper_call 里也有写操作（如 EquipSoftware），
+                    // 它们的回执同样是判断成功与否的依据，一样需要能被外部看到。
+                    //
+                    // 规则抽在 `collect_reading` 里，和顶层循环共用一份 ——
+                    // 2026-12-10 踩过：只在脚本里改、忘了顶层那处，
+                    // 于是「直接用 actions 数组下发的任务」拿不到回执，
+                    // 而「跑脚本」能拿到，同一个能力两种行为。
+                    collect_reading(&step, &note, observed);
                     books[slot].ran += 1;
                 }
                 let (ran, skipped) = (books[slot].ran, books[slot].skipped);
@@ -1958,6 +1959,40 @@ fn observe_expr(field: &str) -> Option<&'static str> {
 /// 不管形态，**解析不出就返回 None**，不塞半个对象进 result ——
 /// 混进一个 `{"ext_state": "..."}` 会让下游以为读到了字段，
 /// 而真相是那一步什么都没读出来。
+/// 判断一个动作的输出算不算「读数」，算的话写进 `observed`。
+///
+/// ## 为什么抽成函数
+///
+/// 同一个判断在两处要用：顶层 `for (idx, action)` 循环和脚本里的 `for (i, step)`。
+/// 2026-12-10 实测的坑：只在脚本那处加了 `HelperCall`，忘了顶层 ——
+/// 于是「直接用 actions 数组下发的任务」拿不到 WS 回执，
+/// 而「跑脚本」能拿到。同一个能力，两种行为，查起来极其费劲。
+///
+/// ## 判据
+///
+/// 不是「动作是不是只读」，而是「输出是不是一个 JSON 对象」：
+///
+/// - `observe_page` / `ext_state`：只读，输出就是读数
+/// - `helper_call`：读写都有，但它的回执（登录状态、服务器清单、文件清单）
+///   同样是判断下一步的依据。写操作的回执就是「写成功了没有」的证据。
+///
+/// 反过来，`observe_shot` 的输出是一句描述、`ui_click` 是 `click xxx @1,2`，
+/// 都不是 JSON 对象，`parse_step_output` 会把它们拒掉，自然进不了 result。
+fn collect_reading(action: &Action, note: &str, observed: &mut serde_json::Map<String, Value>) {
+    let worth = matches!(
+        action,
+        Action::ObservePage { .. } | Action::HelperCall { .. }
+    ) || matches!(action, Action::ExtTrigger { kind } if kind == "ext_state");
+    if !worth {
+        return;
+    }
+    if let Some(obj) = parse_step_output(note).and_then(|v| v.as_object().cloned()) {
+        for (k, val) in obj {
+            observed.insert(k, val);
+        }
+    }
+}
+
 fn parse_step_output(note: &str) -> Option<Value> {
     let trimmed = note.trim();
     // 第一形态：整串就是 JSON。但**必须是对象**才算数 ——
@@ -2945,7 +2980,11 @@ mod tests {
             "execute 必须接收 observed：不接收的话脚本里的 observe 结果无处可写"
         );
 
-        // playbook 分支里必须有一段把 observe 结果并进 observed
+        // playbook 分支里必须把子步骤的读数并进 observed。
+        //
+        // 具体写法是调 `collect_reading`（2026-12-10 抽出来的共用函数），
+        // 所以断言落在「这里调了它」而不是「这里内联了 parse_step_output」——
+        // 后者会把「规则只有一份」这个更重要的性质反过来当成缺陷。
         let pb_at = src
             .find("Action::Playbook { name, args } =>")
             .expect("找不到 playbook 分支");
@@ -2955,13 +2994,9 @@ mod tests {
             .unwrap_or(src.len());
         let pb = &src[pb_at..pb_end];
         assert!(
-            pb.contains("parse_step_output(&note)") && pb.contains("observed.insert"),
-            "playbook 分支里必须把只读子步骤的解析结果并进 observed。\
+            pb.contains("collect_reading("),
+            "playbook 分支里必须调 collect_reading 把子步骤的读数并进 observed。\
              只有最外层那份不够 —— 脚本跑的每一步都是子步骤"
-        );
-        assert!(
-            pb.contains("Action::ObservePage { .. }"),
-            "要认出哪些子步骤是只读探针（ObservePage / ext_state）"
         );
     }
 

@@ -191,7 +191,117 @@ fn timeout_is_a_failure_not_a_silent_success() {
     );
 }
 
-/// 反证：切片函数真的切到了分支主体。
+/// 回执必须写进**能被下次 eval 读到的地方**。
+///
+/// ## 这条守的是哪个 bug
+///
+/// 第一版 `waitFor` 实现是这样写的：
+///
+/// ```js
+/// const rec = { type: "...", got: null };
+/// const h = (evt) => { rec.got = evt.data; };     // 写进局部变量
+/// window.__cor3FleetWait = { type: "...", h };    // 只存了 listener
+/// ```
+///
+/// 轮询用的是另一个 eval，读 `window.__cor3FleetWait.got` —— 永远是 `undefined`。
+/// 监听器确实收到了消息，只是写在了别人看不到的闭包里。
+///
+/// 症状极具迷惑性：扩展侧完全正常（手工 CDP 诊断能看到
+/// `["COR3_WS_LOG","COR3_WS_NETWORK_MAP","COR3_WS_MAP_DATA"]` 全收到），
+/// 但脚本每次都跑满超时然后报「没等到回执」——
+/// 看着像「游戏没连上」，实际是存错了地方。
+///
+/// 判据：监听器里给 `got` 赋值的那一句，接收者必须能从
+/// `window.__cor3FleetWait` 上找到。
+#[test]
+fn received_message_is_stored_where_the_poller_reads_it() {
+    let src = read("executor.rs");
+    let body = helper_call_body(&src);
+    assert!(!body.is_empty(), "没切到 HelperCall 分支");
+
+    // 找到 arm 表达式
+    let Some(arm_at) = body.find("const box =") else {
+        panic!(
+            "arm 表达式里找不到 box 声明。\n\
+             如果改回了 `const rec = ...` 的写法，检查一下是不是又写进局部变量了。\n\
+             实际分支：\n{body}"
+        );
+    };
+    let arm: String = body[arm_at..].chars().take(700).collect();
+
+    // 监听器里的赋值目标
+    assert!(
+        arm.contains("box.got = evt.data"),
+        "监听器必须把回执写进 box.got。\n实际：\n{arm}"
+    );
+
+    // box 必须挂到 window 上，否则轮询读不到
+    assert!(
+        arm.contains("window.__cor3FleetWait = box"),
+        "box 必须挂到 window.__cor3FleetWait 上。\n\
+         只存 listener 不存 box，是那个「永远等不到」bug 的原样。\n实际：\n{arm}"
+    );
+
+    // 轮询那边读的字段必须是同一个名字
+    let Some(poll_at) = body.find("const rec = window.__cor3FleetWait") else {
+        panic!("轮询表达式里找不到对 __cor3FleetWait 的读取");
+    };
+    let poll: String = body[poll_at..].chars().take(300).collect();
+    assert!(
+        poll.contains("rec.got"),
+        "轮询必须读 .got。\n实际：\n{poll}"
+    );
+}
+
+/// `helper_call` 的回执必须收进 task result。
+///
+/// ## 这条守的是哪个缺口
+///
+/// 扩展那批 `__cor3AutoJob*` 走 WebSocket，`waitFor` 拿到的回执是一整个 JSON：
+///
+/// - `sai/get.login.status` → `{ activeAccesses: [...] }`，主线靠它判断能不能登录
+/// - `network-map/get.map`  → `{ servers: [...] }`，主线靠它拿服务器 id
+/// - `sai/get.files`        → 文件清单，Step8 靠它找 KRVA_BB.png
+///
+/// 但脚本跑完之后，这些回执只写在 evidence 的文本里，**task result 里一个字段都没有**。
+/// 结果是：任务报 done、看着成功、而外部拿不到任何判断依据 ——
+/// 「跑一个只读诊断脚本」等于白跑。
+///
+/// 修法是把 `helper_call` 也算进「会把读数写进 observed」的动作。
+/// 判据用「输出是不是 JSON 对象」，不是「动作是不是只读」：
+/// 写操作的回执（EquipSoftware 之类）同样是判断成功与否的依据。
+#[test]
+fn helper_receipt_is_collected_into_task_result() {
+    let src = read("executor.rs");
+
+    // 规则必须是**一个函数**，不能在两处各写一份。
+    //
+    // 2026-12-10 踩过：只在脚本执行那处加了 HelperCall，忘了顶层 ——
+    // 于是「直接用 actions 数组下发」拿不到回执，「跑脚本」能拿到。
+    // 同一个能力两种行为，查起来极其费劲。
+    let Some(def_at) = src.find("fn collect_reading(") else {
+        panic!("找不到 collect_reading —— 读数收集规则没有统一出口");
+    };
+    let body: String = src[def_at..].chars().take(600).collect();
+
+    assert!(
+        body.contains("Action::HelperCall { .. }"),
+        "helper_call 必须算进「读数收进 result」。\n\
+         否则 WS 回执（登录状态、服务器清单、文件清单）全部拿不到，\n\
+         主线无法判断下一步该做什么 —— 任务 done 而外部一无所知。\n\
+         实际函数体：\n{body}"
+    );
+
+    // 两个调用点：顶层动作与脚本内步骤。
+    let calls = src.matches("collect_reading(").count();
+    assert!(
+        calls >= 3,
+        "collect_reading 至少要有「定义 1 次 + 调用 2 次」（顶层 action、脚本 step），\
+         实际出现 {calls} 次。\n\
+         只改一处会造成「跑脚本能拿回执、直接下发拿不到」的割裂。"
+    );
+}
+
 #[test]
 fn helper_arm_slicing_works() {
     let src = read("executor.rs");
