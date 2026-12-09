@@ -1324,7 +1324,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 13] = [
+const OBSERVE_FIELDS: [&str; 14] = [
     "url",
     "progress",
     "helper",
@@ -1351,6 +1351,14 @@ const OBSERVE_FIELDS: [&str; 13] = [
     "foreground",
     // 关键组件的读数与命中诊断。
     "probe",
+    // `components` 是 2026-12-09 加的：`ui_components` 有 120 条上限，
+    // 而 seq3 实测 137 个 —— 写主线脚本时正好差那 17 个，其中包括
+    // Market / Loadout / SAI 这些必须用到的选择器。
+    //
+    // 这个字段只给名字、不带坐标，因此可以全量列出而不撑大回执。
+    // 写脚本时先用它把真实选择器抄下来，再回头写步骤，
+    // 不靠猜组件名。
+    "components",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1389,6 +1397,31 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   }).filter((v, i, a) => a.findIndex(x => x.name === v.name) === i);
   const capped = all.slice(0, 120);
   return JSON.stringify({ total: all.length, truncated: all.length > capped.length, items: capped });
+})()"#
+        }
+        // 全部组件的名字清单，不带坐标、不截断。
+        //
+        // `ui_components` 封顶 120 条是为了防「仓库格子」那种成百上千同名组件
+        // 把回执撑到几百 KB。但写主线脚本时正好需要完整的名字表：
+        // 2026-12-09 实测 seq3 有 137 个组件，被截掉的 17 个里就有
+        // Market / Loadout / SAI 这些必须用到的选择器 —— 于是只能靠猜，
+        // 而猜出来的选择器点下去只会报 not-found。
+        //
+        // 这里只给名字与可见性，不给 rect，所以哪怕几百条也只有几 KB。
+        // 名字去重后按字母序，便于对照着抄。
+        "components" => {
+            r#"(() => {
+  const seen = new Set();
+  const items = [];
+  for (const e of document.querySelectorAll('[data-component-name]')) {
+    const name = e.getAttribute('data-component-name');
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const r = e.getBoundingClientRect();
+    items.push({ name, visible: r.width > 0 && r.height > 0 });
+  }
+  items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return JSON.stringify({ total: items.length, items });
 })()"#
         }
         // 浏览器地址栏的**精确内容**。
@@ -2226,6 +2259,58 @@ mod tests {
             ".value =",
         ] {
             assert!(!low.contains(bad), "taskbar 表达式里出现了写操作：{bad}");
+        }
+    }
+
+    /// `components` 必须只读、按名字去重、且不吐坐标。
+    ///
+    /// 这个字段是 2026-12-09 逼出来的：`ui_components` 封顶 120 条，
+    /// seq3 实测 137 个组件，被截掉的 17 个里就有 Market / Loadout / SAI
+    /// 这些主线必须用到的选择器 —— 于是写脚本只能靠猜，猜出来的选择器
+    /// 点下去只会报 not-found。
+    ///
+    /// 测试钉四条：
+    /// 1. 只读：不 click、不改 value、不导航、不派发事件；
+    /// 2. 必须去重（`seen`），否则几百个同名格子会把清单撑爆；
+    /// 3. **不许吐坐标**（`getBoundingClientRect` 只用来判可见性，
+    ///    结果里不能带 `rect` / `left` / `top`）—— 否则它和 `ui_components`
+    ///    一样会被撑大，而它存在的理由恰恰是不撑大；
+    /// 4. 必须真的扫 `[data-component-name]`。
+    #[test]
+    fn components_lists_every_name_without_coordinates() {
+        let e = observe_expr("components").expect("components 应当被允许");
+        let low = e.to_lowercase();
+
+        assert!(
+            e.contains("[data-component-name]"),
+            "必须按组件名扫描；换成别的选择器就扫不到真实组件"
+        );
+        assert!(
+            e.contains("seen"),
+            "必须去重。同名组件在仓库这种界面有成百上千个，\
+             不去重会把回执撑到几百 KB，而它存在的理由正是不撑大"
+        );
+
+        // 只读
+        for bad in [
+            ".click(",
+            "dispatchevent",
+            "location.reload",
+            "location.href =",
+            "window.open",
+            ".value =",
+        ] {
+            assert!(!low.contains(bad), "components 表达式里出现了写操作：{bad}");
+        }
+
+        // 不许吐坐标：结果对象里不能有这些键
+        for bad in ["rect:", "left:", "top:", "width:", "height:"] {
+            assert!(
+                !e.contains(bad),
+                "components 不许吐坐标（发现 {bad}）。\
+                 它只用 getBoundingClientRect 判可见性，回执里只留 name 与 visible。\
+                 带坐标会让它和 ui_components 一样被撑大"
+            );
         }
     }
 
