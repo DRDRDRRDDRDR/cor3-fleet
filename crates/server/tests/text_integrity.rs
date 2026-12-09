@@ -189,8 +189,8 @@ fn scanner_detects_and_does_not_over_report() {
 #[test]
 fn playbook_failure_carries_the_underlying_reason() {
     let path = repo_root().join("crates/node/src/executor.rs");
-    let src = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("读不到 {}: {e}", path.display()));
+    let src =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 {}: {e}", path.display()));
 
     // 脚本失败的那条错误串必须把底层错误接上去。
     // `step_error` 是唯一出口，它必须用 `{e:#}` 而不是 `{e}`：

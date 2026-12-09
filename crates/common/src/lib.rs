@@ -52,6 +52,25 @@ pub enum Action {
     ///
     /// 关窗口是纯界面操作，不动任何游戏数据。
     AppCloseAll,
+    /// 从整页界面退回桌面。
+    ///
+    /// ## 为什么需要它（2026-12-10 实测）
+    ///
+    /// Loadout 不是弹窗，是**整页路由**：打开之后 `document` 里
+    /// 只剩 28 个 Loadout 组件，`TabBarItem-NETWORK_MAP` 这类桌面元素
+    /// **全部消失**，而 `url` 仍然是 `https://os.cor3.gg/` —— 从地址栏
+    /// 看不出已经换了页面。
+    ///
+    /// 后果：主线脚本一旦进过 Loadout，后面每一步都会报「找不到元素」，
+    /// 而错误信息看着像「界面没打开」，实际是「开着别的页面」。
+    ///
+    /// 试过但无效的办法：
+    /// - `ui_press_key Escape`：Loadout 不响应，组件数仍为 28；
+    /// - `app_close_all`：它只关 `Application-*` 弹窗，Loadout 不是弹窗。
+    ///
+    /// 有效的是点页面自己的「返回」按钮。这个动作就是做那件事，
+    /// 并且**回读确认桌面元素回来了**才算成功 —— 否则又是假成功。
+    Back,
     /// 在终端输入一条命令。是否允许由护栏 G1 判断。
     TerminalCmd { cmd: String },
     /// 点击一个界面元素。
@@ -151,6 +170,7 @@ impl Action {
             Action::AppOpen { .. } => "app_open",
             Action::AppClose { .. } => "app_close",
             Action::AppCloseAll => "app_close_all",
+            Action::Back => "back",
             Action::TerminalCmd { .. } => "terminal_cmd",
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
@@ -305,6 +325,7 @@ impl Action {
             Action::AppOpen { app } => format!("app_open:{app}"),
             Action::AppClose { app } => format!("app_close:{app}"),
             Action::AppCloseAll => "app_close_all".into(),
+            Action::Back => "back".into(),
             Action::TerminalCmd { cmd } => format!("terminal_cmd:{}", cmd.trim().to_lowercase()),
             // 签名里带上 `count`：单击与双击是**不同动作**，
             // 签成一样会让 G6「同一动作重复」把「双击打开文件夹」误判成重复点击。

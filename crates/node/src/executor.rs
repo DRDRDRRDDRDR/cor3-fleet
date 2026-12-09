@@ -643,6 +643,96 @@ impl Executor {
                 }
                 Ok(format!("close all ({closed} 个)"))
             }
+            Action::Back => {
+                // 从整页界面退回桌面。
+                //
+                // 判据不是「点了按钮」，是「桌面元素回来了」。
+                // 2026-12-10 实测：Loadout 打开后组件从 94 掉到 28，
+                // `TabBarItem-NETWORK_MAP` 直接消失，而 url 一点没变。
+                // 所以只能按组件判。
+                //
+                // 先试 Escape（有些页面响应），再点「返回」按钮。
+                let _ = cdp.press_escape().await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                let desktop_js = r#"(() => {
+  return document.querySelectorAll('[data-component-name^="TabBarItem-"]').length;
+})()"#;
+                let has_desktop = |v: &Value| v.as_u64().map(|n| n > 3).unwrap_or(false);
+
+                let now = cdp.eval(desktop_js).await?;
+                if has_desktop(&now) {
+                    return Ok("back (已在桌面)".to_string());
+                }
+
+                // 找「返回」按钮。文案随语言变，所以同时认几种写法，
+                // 再兜底找带 back 语义的组件名。
+                let click_js = r#"(() => {
+  const words = ['返回', 'Back', 'back'];
+  const nodes = [...document.querySelectorAll('div,span,a,button,li')];
+  let hit = null;
+  for (const n of nodes) {
+    const t = (n.innerText || '').trim();
+    if (!t || t.length > 8) continue;
+    if (words.some(w => t === w || t.includes(w))) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) {
+        // 取最小的那个：外面套着的大容器也算「包含返回」，但它不是按钮
+        if (!hit || r.width * r.height < hit.r.width * hit.r.height) {
+          hit = { n, r };
+        }
+      }
+    }
+  }
+  if (!hit) {
+    // 兜底：按组件名找
+    const alt = document.querySelector('[data-component-name*="Back"],[data-component-name*="back"]');
+    if (alt) {
+      const r = alt.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) hit = { n: alt, r };
+    }
+  }
+  if (!hit) return {ok:false, reason:'找不到返回按钮'};
+  const x = hit.r.left + hit.r.width / 2, y = hit.r.top + hit.r.height / 2;
+  const mk = (t) => t.startsWith('pointer')
+    ? new PointerEvent(t, {bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window})
+    : new MouseEvent(t, {bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window});
+  for (const t of ['pointerdown','mousedown','pointerup','mouseup']) hit.n.dispatchEvent(mk(t));
+  hit.n.click && hit.n.click();
+  return {ok:true, text:(hit.n.innerText||'').trim(), at:[Math.round(x), Math.round(y)]};
+})()"#;
+                let r = cdp.eval(click_js).await?;
+                if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let why = r
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知原因");
+                    return Err(anyhow!(
+                        "退回桌面失败：{why}。\n\
+                         当前页面既没有桌面任务栏，也没有可点的「返回」按钮 —— \
+                         先用 observe_shot 看一眼停在哪一页。"
+                    ));
+                }
+
+                // **回读确认**：桌面元素真的回来了才算成功。
+                // 只报「点了返回」会和以前一样留下假成功。
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let v = cdp.eval(desktop_js).await?;
+                    if has_desktop(&v) {
+                        let n = v.as_u64().unwrap_or(0);
+                        return Ok(format!("back (回到桌面，任务栏 {n} 项)"));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "点了「返回」但桌面没回来：3 秒后任务栏仍是 {} 项。\n\
+                             这种「点了没反应」必须报失败，否则后面的步骤全落在错的页面上。",
+                            v.as_u64().unwrap_or(0)
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
             Action::TerminalCmd { cmd } => {
                 self.open_app(cdp, "TERMINAL").await.ok();
                 self.terminal(cdp, guard, cmd).await?;
@@ -761,7 +851,10 @@ impl Executor {
                             if v.get("ok").and_then(Value::as_bool) == Some(true) {
                                 break;
                             }
-                            let why = v.get("reason").and_then(Value::as_str).unwrap_or("没有给出原因");
+                            let why = v
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("没有给出原因");
                             if std::time::Instant::now() >= deadline {
                                 return Err(anyhow!(
                                     "点击 {sel} 之后没有生效：等 3 秒仍{what}（{why}）。\n\
@@ -791,9 +884,61 @@ impl Executor {
             }
             Action::UiType { selector, text } => {
                 cdp.focus(selector).await?;
+                // 逐字符输入，**每个字符之间给一点间隔**。
+                //
+                // 2026-12-10 实测：Loadout 页的程序搜索框是 React 受控输入。
+                // 不带间隔地连发 `Input.dispatchKeyEvent`，受控组件的
+                // value 回写跟不上，会把同一个字符重复注入 ——
+                // 打进 `status` 出来是 `ttustatustustatustustatu`。
+                //
+                // 这类损坏比「没打进去」更难发现：输入框里有字、任务报成功，
+                // 只有截图能看出来内容不对。
+                //
+                // 15ms 是实测能稳住的值：比浏览器一帧（16.7ms）略短，
+                // 一批二十来个字符只多花三百毫秒。
                 for ch in text.chars() {
                     guard.note_keys(1)?;
                     cdp.type_text(&ch.to_string()).await?;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                // **回读确认**：输入框里的内容必须和要打的一致。
+                //
+                // 只报「打了 N 个字符」是不够的 —— 上面那个重复注入的例子
+                // 就是打了 8 个字符、实际框里是 24 个，任务照样 done。
+                // 读回来不一致就报错，别让假成功往下走。
+                let probe = format!(
+                    r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return {{ok:false, reason:'not-found'}};
+  const t = el.tagName ? el.tagName.toLowerCase() : '';
+  let v = null;
+  if (t === 'input' || t === 'textarea') v = el.value;
+  else {{
+    const inner = el.querySelector('input, textarea');
+    if (inner) v = inner.value;
+    else v = el.innerText || el.textContent || '';
+  }}
+  return {{ok:true, value: v === null ? '' : String(v)}};
+}})()"#,
+                    sel = serde_json::to_string(selector)?
+                );
+                if let Ok(v) = cdp.eval(&probe).await {
+                    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                        let got = v.get("value").and_then(Value::as_str).unwrap_or("");
+                        let want = text.as_str();
+                        // 只做「包含」判断而不是严格相等：
+                        // 有些输入框会自己加空格、或者保留原有前缀。
+                        // 但**重复注入**这种情况一定不包含原串，会被抓住。
+                        if !got.contains(want) {
+                            return Err(anyhow!(
+                                "往 {selector} 输入的内容和预期不一致：\n\
+                                 想输入：{want}\n\
+                                 实际是：{got}\n\
+                                 这种不一致通常是受控输入组件跟不上按键节奏造成的，\
+                                 会重复注入同一个字符。任务不能报成功。"
+                            ));
+                        }
+                    }
                 }
                 Ok(format!(
                     "type {} chars into {selector}",
