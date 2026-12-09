@@ -941,9 +941,21 @@ impl Executor {
                     let boxed = Box::pin(self.execute(
                         &step, env_id, cdp, guard, dir, evidence, status, books, observed,
                     ));
-                    let note = boxed
-                        .await
-                        .with_context(|| format!("脚本 {name} 第 {i} 步失败"))?;
+                    // **报错必须带上真正的原因，不能只留「第 N 步失败」。**
+                    //
+                    // 2026-12-09 实测的坑：这里原来用 `with_context`，
+                    // 它会拼成「脚本 X 第 8 步失败: 点击失败 ... not-found」——
+                    // 但 `anyhow::Context` 的 Display 只显示最外层，
+                    // 而服务器把它存进 `result.error` 时只取 `e.to_string()`，
+                    // 于是**真正的原因被吞掉了**，只剩「第 8 步失败」。
+                    //
+                    // 后果：执行 agent 的 `classify_failure` 拿不到「not-found」，
+                    // 判成 Unknown，于是不敢自动解封 —— 账号就那样卡在 blocked。
+                    // 一条任务卡一整天，根因居然是错误信息被截断了。
+                    //
+                    // 用 `format!("{e:#}")` 把整条上下文链带上（anyhow 的 `#` 修饰符），
+                    // 既保留「第几步」，也保留底层原因。
+                    let note = boxed.await.map_err(|e| step_error(name, i, &e))?;
                     // 只读步骤的读数要落到 result 里，不能只活在 evidence 的文本里。
                     //
                     // 这和外面 `for (idx, action)` 那段是同一个道理：
@@ -1601,9 +1613,73 @@ fn base64_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// 把脚本某一步的失败包成一条**带完整原因链**的错误消息。
+///
+/// ## 为什么单独抽出来
+///
+/// 2026-12-09 实测的坑：这里原来用 `anyhow::Context` 的 `with_context`，
+/// 它会拼成「脚本 X 第 8 步失败: 点击失败 ... not-found」——
+/// 但 `anyhow` 的 `Display` **只显示最外层**，而服务器把它存进
+/// `result.error` 时取的是 `e.to_string()`，于是真正的原因被吞掉了，
+/// 只剩「脚本 X 第 8 步失败」。
+///
+/// 后果不是「不好看」，而是**执行 agent 判不出失败类型**：
+/// `classify_failure` 拿不到「not-found」，判成 Unknown，不敢自动解封，
+/// 账号就那样卡在 blocked 一整天。
+///
+/// 抽成纯函数是为了能直接测行为（给一个真错误、断言输出里含底层原因），
+/// 而不是在源码里找某个格式化字符串 —— 那样注释里也有，断言会自证。
+fn step_error(name: &str, step: usize, e: &anyhow::Error) -> anyhow::Error {
+    anyhow!("脚本 {name} 第 {step} 步失败：{e:#}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 脚本失败必须报出**底层原因**，不能只留「第 N 步失败」。
+    ///
+    /// 这条测的是行为：造一个带 context 链的真错误，断言输出里同时有
+    /// 「第 8 步」和底层那句「not-found」。
+    ///
+    /// 之前的写法是在源码里找 `{e:#}` 这个格式化字符串 ——
+    /// **注释里也有，断言会自证**（本项目反复踩的第 N 次「扫描器扫到自己」）。
+    /// 现在抽成纯函数 `step_error`，直接测它吐出来的东西。
+    ///
+    /// 为什么这条重要：`classify_failure` 靠错误文本判断该怎么处理。
+    /// 底层原因被吞掉 → 判成 Unknown → 不敢自动解封 → 账号卡在 blocked 一整天。
+    #[test]
+    fn step_error_keeps_the_underlying_reason() {
+        use anyhow::Context;
+
+        // 造一个和真实点击失败同形的错误链：
+        // 底层是 not-found，外面套一层「第 8 步」
+        let inner = anyhow::anyhow!(
+            r#"点击失败 [data-component-name="TabBarItem-NETWORK_MAP"]：{{"ok":false,"reason":"not-found"}}"#
+        );
+        let with_ctx = Err::<(), _>(inner).context("外层上下文").unwrap_err();
+
+        let msg = step_error("mainline-step3-connect", 8, &with_ctx).to_string();
+
+        assert!(
+            msg.contains("第 8 步"),
+            "必须保留步号，不然看不出卡在哪：{msg}"
+        );
+        assert!(
+            msg.contains("not-found"),
+            "**底层原因必须出现**。被吞掉的话 classify_failure 判成 Unknown，\
+             账号就卡在 blocked 不会自动解封：{msg}"
+        );
+
+        // 反向确认：如果只取最外层（anyhow 的 Display 默认行为），
+        // 就只剩 context，看不到 not-found —— 这正是原来的 bug。
+        let outer_only = with_ctx.to_string();
+        assert!(
+            !outer_only.contains("not-found"),
+            "前提校验：anyhow 的 Display 确实只给最外层，\
+             所以必须用 {{:#}} 才能拿到完整链"
+        );
+    }
 
     #[test]
     fn parses_status_output() {
@@ -2374,6 +2450,16 @@ mod tests {
         );
     }
 
+    /// 脚本失败时必须报出**底层原因**，不能只留「第 N 步失败」。
+    ///
+    /// 2026-12-09 实测的坑：原来用 `with_context`，`anyhow` 的 Display
+    /// 只显示最外层，而服务器存 `result.error` 时取的是 `to_string()`——
+    /// 真正的原因被吞掉了，只剩「脚本 X 第 8 步失败」。
+    ///
+    /// 后果不是「不好看」，而是**执行 agent 判不出失败类型**：
+    /// `classify_failure` 拿不到「not-found」，判成 Unknown，不敢自动解封，
+    /// 账号就那样卡在 blocked 一整天。
+    ///
     /// 脚本里的只读步骤，读数必须回到 result，不能只活在 evidence 的文本里。
     ///
     /// 2026-12-09 修的真 bug：`playbook` 分支把子步骤的返回值整个丢掉，
