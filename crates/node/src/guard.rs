@@ -339,7 +339,7 @@ fn forbidden_reload(action: &Action) -> Option<String> {
         "goto(",
     ];
     match action {
-        Action::HelperCall { func, args } => {
+        Action::HelperCall { func, args, .. } => {
             let s = format!("{func} {}", serde_json::to_string(args).unwrap_or_default())
                 .to_lowercase();
             BAD.iter()
@@ -380,6 +380,8 @@ mod g10_tests {
         let a = Action::HelperCall {
             func: "__cor3Refresh".into(),
             args: serde_json::json!([]),
+            wait_for: None,
+            wait_ms: None,
         };
         let e = g.check(&a, false).unwrap_err();
         assert_eq!(e.rule, "G10");
@@ -391,6 +393,8 @@ mod g10_tests {
         let a = Action::HelperCall {
             func: "__cor3Do".into(),
             args: serde_json::json!(["location.href = 'x'"]),
+            wait_for: None,
+            wait_ms: None,
         };
         assert_eq!(g.check(&a, false).unwrap_err().rule, "G10");
     }
@@ -495,6 +499,8 @@ mod g10_tests {
         let a = Action::HelperCall {
             func: "   ".into(),
             args: serde_json::json!([]),
+            wait_for: None,
+            wait_ms: None,
         };
         assert_eq!(g.check(&a, false).blocked("空函数名应被拦").rule, "G2");
 

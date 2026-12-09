@@ -1101,7 +1101,12 @@ impl Executor {
                     other => Err(anyhow!("未知的扩展工作流：{other}")),
                 }
             }
-            Action::HelperCall { func, args } => {
+            Action::HelperCall {
+                func,
+                args,
+                wait_for,
+                wait_ms,
+            } => {
                 // 少传参数不会报错：拼出来的 WS 消息只是缺一段，服务端收到畸形帧静默丢弃，
                 // 页面函数照样返回 true。所以在这里再挡一次——总管直接下发的任务
                 // 不经过脚本解析，这条是它唯一的防线。
@@ -1141,7 +1146,110 @@ impl Executor {
                     "Promise.resolve(window[{f}](...{list}))",
                     f = serde_json::to_string(func)?
                 );
+
+                // ## 等回执（`waitFor`）
+                //
+                // 扩展里那批 `__cor3AutoJob*` 是「发一条 WS 帧就返回」，
+                // 返回值恒为 undefined；结果由 content-early.js 收到 WS 消息后
+                // `window.postMessage({type: ...})` 发出来。
+                //
+                // 不等回执的话，「调用了」会被当成「成功了」——
+                // 主线 Step3 连接服务器就这么假成功过：调用返回 undefined、
+                // 任务记 done、访问权限其实还是「否」。
+                //
+                // 做法：**先装监听器，再调用**。顺序反了会漏掉立即回执。
+                if let Some(kind) = wait_for.as_deref() {
+                    // 监听器把回执塞进一个全局变量，调用之后再轮询取。
+                    // 为什么不用 Promise：CDP 的 evaluate 已经 await 了整个表达式，
+                    // 用一个 `new Promise` 会在超时控制上与 CDP 的 timeout 打架，
+                    // 而且拿不到「超时时页面还在不在」这种信息。
+                    let arm = format!(
+                        r#"(() => {{
+  if (window.__cor3FleetWait) {{
+    try {{ window.removeEventListener('message', window.__cor3FleetWait.h); }} catch (e) {{}}
+    window.__cor3FleetWait = null;
+  }}
+  const rec = {{ type: {t}, got: null }};
+  const h = (evt) => {{
+    if (!evt || !evt.data || evt.data.type !== {t}) return;
+    rec.got = evt.data;
+  }};
+  window.addEventListener('message', h);
+  window.__cor3FleetWait = {{ type: {t}, h }};
+  return true;
+}})()"#,
+                        t = serde_json::to_string(kind)?
+                    );
+                    cdp.eval(&arm).await?;
+                }
+
                 let v = cdp.eval(&js).await?;
+
+                if let Some(kind) = wait_for.as_deref() {
+                    let ms = wait_ms.unwrap_or(10_000);
+                    // 这个表达式没有任何插值，直接给字面量即可。
+                    // 原来写成 `format!(...)` 是为了让 `{{ }}` 转义成 `{ }`，
+                    // 但没有占位符时那是多余的 —— clippy 会拦。
+                    let poll = r#"(() => {
+  const rec = window.__cor3FleetWait;
+  if (!rec) return JSON.stringify({state:'no-listener'});
+  if (rec.got) {
+    try { window.removeEventListener('message', rec.h); } catch (e) {}
+    window.__cor3FleetWait = null;
+    return JSON.stringify({state:'got', msg: rec.got});
+  }
+  return JSON.stringify({state:'waiting'});
+})()"#;
+                    let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+                    let got = loop {
+                        let raw = cdp.eval(poll).await?.as_str().unwrap_or("{}").to_string();
+                        let rec: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                        match rec.get("state").and_then(Value::as_str) {
+                            Some("got") => {
+                                break Some(rec.get("msg").cloned().unwrap_or(Value::Null))
+                            }
+                            Some("no-listener") => {
+                                return Err(anyhow!(
+                                    "等 {kind} 回执时监听器不见了 —— 页面可能刷新过。\
+                                     这条不能当成功，否则又是假成功。"
+                                ));
+                            }
+                            _ => {}
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    };
+                    match got {
+                        Some(msg) => {
+                            // 回执里带 error 就是失败。扩展自己的代码也是这么判的
+                            // （见 content-early.js 对 set.endpoint 的处理）。
+                            if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                                let desc = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| err.to_string());
+                                return Err(anyhow!(
+                                    "{func} 调用后收到 {kind} 回执，但里面是错误：{desc}"
+                                ));
+                            }
+                            let s = serde_json::to_string(&msg)?;
+                            guard.note_output(&s);
+                            return Ok(s);
+                        }
+                        None => {
+                            return Err(anyhow!(
+                                "调用了 {func}，但 {ms} 毫秒内没等到 {kind} 回执。\n\
+                                 这通常有三种原因：游戏没连上（WS 断了）、\
+                                 这个动作本来就不发这条回执、或者界面还在加载。\n\
+                                 不管哪种，都不能当成功 —— 不然又是「调用成功、实际没做」。"
+                            ));
+                        }
+                    }
+                }
+
                 let s = serde_json::to_string(&v)?;
                 guard.note_output(&s);
                 Ok(s)
@@ -2224,8 +2332,11 @@ mod tests {
     #[test]
     fn helper_call_checks_function_exists_before_calling() {
         let src = include_str!("executor.rs");
+        // 分支头现在带 waitFor/waitMs，所以只匹配到 `Action::HelperCall {` 就够，
+        // 不把字段列表写死在断言里 —— 那种写法每加一个字段就要改测试，
+        // 而测试守的从来不是「字段有几个」。
         let at = src
-            .find("Action::HelperCall { func, args } =>")
+            .find("Action::HelperCall {")
             .expect("找不到 HelperCall 分支");
         let end = src[at..]
             .find("Action::Playbook")

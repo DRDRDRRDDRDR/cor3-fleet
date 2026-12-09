@@ -143,6 +143,39 @@ pub enum Action {
         func: String,
         #[serde(default)]
         args: Value,
+        /// 等一条 `window.postMessage` 回执，把它的内容当成调用结果。
+        ///
+        /// ## 为什么必须有这个字段（2026-12-10 实测）
+        ///
+        /// 扩展里那批 `__cor3AutoJob*` 函数**全部是发一条 WebSocket 帧就返回**，
+        /// 返回值恒为 `undefined`：
+        ///
+        /// ```js
+        /// window.__cor3AutoJobGetNetworkMap = function() {
+        ///   wsSend('42["event",{"event":{"name":"network-map","action":"get.map"},...}]');
+        ///   // 没有 return
+        /// };
+        /// ```
+        ///
+        /// 真正的结果由 `content-early.js` 收到 WS 消息后
+        /// `window.postMessage({type: "COR3_..._RESULT", ...})` 发出来。
+        ///
+        /// 于是「调用了」和「成功了」是两件事，而 `helper_call` 原来只报前者。
+        /// 主线 Step3「连接服务器」就是死在这里：调用返回 undefined、
+        /// 任务记 done、访问权限其实还是「否」。
+        ///
+        /// 给了 `waitFor` 就装一个 `message` 监听器、等这个 type 的回执，
+        /// 超时就报失败并带上已经等了多少毫秒。
+        ///
+        /// 回执的 `data` / `error` 会原样进 result，脚本下一步能据此判断。
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "waitFor")]
+        wait_for: Option<String>,
+        /// 等回执的超时毫秒数。默认 10000。
+        ///
+        /// 有的动作要等小游戏跑完（`hack.start` 要 30 秒），
+        /// 那时脚本要显式给大一点。
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "waitMs")]
+        wait_ms: Option<u64>,
     },
     /// 触发浏览器扩展里已经写好的一个工作流。
     ///
@@ -1046,7 +1079,7 @@ fn validate_steps(value: Value, policy: &GuardPolicy) -> Result<Vec<Action>, Str
         }
         // 参数个数按**声明**数：占位符也算给了一个，因为 `fill_args` 会在调用时填上；
         // 没填上的步骤会被整步跳过，那是另一种情况，不该在这里报。
-        if let Action::HelperCall { func, args } = step {
+        if let Action::HelperCall { func, args, .. } = step {
             Action::check_helper_args(func, args).map_err(|e| format!("第 {i} 步：{e}"))?;
         }
         check_action(step, policy).map_err(|e| format!("第 {i} 步：{e}"))?;
@@ -1257,6 +1290,8 @@ mod tests {
         let a = Action::HelperCall {
             func: "__cor3RefreshAllMarketsSequential".into(),
             args: Value::Null,
+            wait_for: None,
+            wait_ms: None,
         };
         let j = serde_json::to_value(&a).unwrap();
         assert_eq!(j["fn"], "__cor3RefreshAllMarketsSequential");
@@ -1382,6 +1417,8 @@ mod tests {
         let a = Action::HelperCall {
             func: "__cor3AutoJobTake".into(),
             args: serde_json::json!(["${jobId}"]),
+            wait_for: None,
+            wait_ms: None,
         };
         let out = fill_args(&a, &serde_json::json!({ "jobId": 42 }))
             .unwrap()
@@ -1416,6 +1453,8 @@ mod tests {
         let a = Action::HelperCall {
             func: "__cor3AutoJobTake".into(),
             args: serde_json::json!(["${jobId}"]),
+            wait_for: None,
+            wait_ms: None,
         };
         assert!(fill_args(&a, &serde_json::json!({})).unwrap().is_none());
         assert!(fill_args(&a, &Value::Null).unwrap().is_none());

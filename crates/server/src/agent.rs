@@ -163,6 +163,19 @@ pub fn classify_failure(text: &str) -> FailureKind {
     }
 
     // 3) 界面级：元素定位不到，脚本改一改就能过
+    //
+    // 2026-12-10 补了「没等到回执」这一档。起因是主线 Step3 改成走 WS 之后，
+    // 调用 `set.endpoint` 等不到回执，报错文本是：
+    //
+    //   「调用了 __cor3AutoJobSetEndpoint，但 15000 毫秒内没等到 ... 回执」
+    //
+    // 这条被归成 `Unknown`，而 `Unknown` 不解封 —— 于是每跑一次主线，
+    // seq3 就永久卡进 blocked，要人工去解。诊断任务也把它推进 blocked，
+    // 越查越查不动。
+    //
+    // 它根本不是账号问题：账号好好登着、WS 也可能通着，
+    // 问题在「脚本等的回执类型不对」或「那个动作不发这条回执」——
+    // 全是脚本层能改的。
     for ui in [
         "not-found",
         "invisible",
@@ -171,6 +184,15 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "页面上没有函数",
         "selector",
         "reason\":\"not-found",
+        // 等回执超时：脚本写错了回执类型，或者动作本来不发
+        "没等到",
+        "回执",
+        "监听器不见了",
+        // 输入内容与预期不一致：受控输入打坏字，脚本节奏要改
+        "输入的内容和预期不一致",
+        // 退不回桌面：页面停在了别的路由上
+        "退回桌面失败",
+        "桌面没回来",
     ] {
         if t.contains(ui) {
             return FailureKind::UiNotFound;
@@ -450,6 +472,52 @@ mod tests {
         }
         // 空报告要能被识别成「什么都没做」
         assert!(TickReport::default().is_empty());
+    }
+
+    /// 「等不到 WS 回执」是脚本级问题，必须自动解封。
+    ///
+    /// 2026-12-10 实测：主线 Step3 改成走 WebSocket 之后，
+    /// 调用 `set.endpoint` 等不到回执，报错文本里没有 `not-found`、
+    /// 也没有 `点击失败`，于是被归成 `Unknown`。
+    ///
+    /// 而 `Unknown` 不解封 —— 每跑一次主线 seq3 就永久卡进 blocked。
+    /// 诊断任务同样把它推进 blocked，变成「越查越查不动」。
+    ///
+    /// 它根本不是账号问题：账号登着、WS 也可能通着，
+    /// 问题在「脚本等的回执类型不对」或「那个动作不发这条回执」，全是脚本层能改的。
+    ///
+    /// 这条测试钉住：这三类新失败**必须**是 `UiNotFound`（会自动解封），
+    /// 而不是 `Unknown`。
+    #[test]
+    fn receipt_timeout_is_recoverable_not_account_level() {
+        let cases = [
+            // 等回执超时（真实报错文本的骨架）
+            "调用了 __cor3AutoJobSetEndpoint，但 15000 毫秒内没等到 COR3_WS_ENDPOINT_RESULT 回执。",
+            "等 COR3_WS_MAP_DATA 回执时监听器不见了 —— 页面可能刷新过。",
+            // 输入打坏字
+            "往 [data-component-name=\"SearchInput\"] 输入的内容和预期不一致：\\n想输入：status\\n实际是：ttustatus",
+            // 退不回桌面
+            "退回桌面失败：找不到返回按钮。\\n当前页面既没有桌面任务栏，也没有可点的「返回」按钮",
+            "点了「返回」但桌面没回来：3 秒后任务栏仍是 28 项。",
+        ];
+        for e in cases {
+            let k = classify_failure(e);
+            assert_eq!(
+                k,
+                FailureKind::UiNotFound,
+                "这类失败是脚本/界面层问题，自动解封才能继续改脚本。实际判成 {k:?}：\n{e}"
+            );
+        }
+
+        // 反证：不能把真正的账号问题也吞进 UiNotFound。
+        // 这几个词必须仍然优先命中账号级（顺序在界面级之前）。
+        for e in ["登录失效，请重新登录", "账号已冻结", "账户被 banned"] {
+            assert_eq!(
+                classify_failure(e),
+                FailureKind::AccountLevel,
+                "账号级必须优先，不能被新加的界面词抢走：{e}"
+            );
+        }
     }
 
     /// 界面失败必须给出**能直接拿去搜**的查询串。
