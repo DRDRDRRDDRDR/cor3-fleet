@@ -295,6 +295,26 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
             if st.store.has_pending_for(alias) {
                 continue;
             }
+            // **主线优先：该账号有主线任务在排队/执行时，调度器一律让位。**
+            //
+            // 2026-12-09 实测的冲突（改过一次才找准位置）：
+            // - 第一次把判据加在这里，测试红不了 —— 因为 `has_pending_for`
+            //   已经把「有任务在跑」的情况挡住了，而主线在排队时它同样返回 true。
+            //   所以真正需要的是**领取顺序**（已在 store::claim_for_node 里修）。
+            // - 但那条修完之后仍有残留：调度器每 30 秒就新建一条 monitor，
+            //   于是账号的空闲窗口永远被新任务填上，主线排进去也要等它跑完。
+            //
+            // 这里补的是「别在主线排队时继续塞新活」：
+            // 有 mainline 任务（不论 queued 还是 running）就整个跳过这个账号。
+            //
+            // 判据用 kind 而不是 id 前缀：id 里带工作流名，改个名字就失效。
+            if st.store.tasks().iter().any(|t| {
+                t.task.account == *alias
+                    && t.task.kind == cor3_common::TaskKind::Mainline
+                    && (t.state == "queued" || t.state == "running")
+            }) {
+                continue;
+            }
             // 距离上一条同类任务太近也跳过
             if let Some(last) = st
                 .store
