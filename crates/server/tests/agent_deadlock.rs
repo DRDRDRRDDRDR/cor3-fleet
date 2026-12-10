@@ -113,7 +113,92 @@ fn last_failure_of_ignores_the_time_window() {
     );
 }
 
-/// 反证：两个来源真的都在，且 `last_failure_of` 真的没过滤。
+/// **不能按「任务状态」过滤候选。**
+///
+/// ## 这条守的是哪个 bug（2026-12-11 实测，死锁的第三层）
+///
+/// `tick` 里原来有这一行：
+///
+/// ```rust
+/// if task_state != "blocked" && task_state != "unknown" { continue; }
+/// ```
+///
+/// 而 seq1 的最后一条失败任务是 **`failed`** —— 直接被跳过。
+/// 结果：`last_failure_of` 明明找到了记忆（`operation timed out`），
+/// 新加的 EnvBroken 判定也对，但永远走不到解封那一步。
+///
+/// 前两层修完了（时间窗 + blocked 回溯），这一层还在挡着，
+/// 于是「三处都修过」但账号依然 blocked。
+///
+/// ## 为什么这行本来就是错的
+///
+/// 任务状态（`failed` / `unknown` / `blocked`）和账号状态是两件事：
+/// - 前者是「那一条任务怎么了」
+/// - 后者是「这个号现在还能不能派活」
+///
+/// 我们要判的是「账号为什么被卡住」，判据只能是**错误文本**。
+/// 按任务状态预筛等于在判类型之前就丢掉了一半样本。
+///
+/// 「这条失败还没结束」由 `last_failure_of` 保证
+/// （它只取有状态的、非 done/cancelled 的），不需要在这里再筛一遍。
+#[test]
+fn tick_does_not_filter_candidates_by_task_state() {
+    let src = read("crates/server/src/agent.rs");
+    let Some(at) = src.find("pub fn tick(") else {
+        panic!("找不到 agent::tick");
+    };
+    let tail = &src[at..];
+    let end = tail.find("\nfn ").unwrap_or(tail.len());
+    let body = &tail[..end];
+
+    // 这个过滤必须消失。
+    //
+    // **先剥注释**：注释里必须能引用那行旧代码来解释为什么删掉它
+    // （那正是最有价值的记录）。不剥的话，断言会命中自己的注释 ——
+    // 这个坑在这个仓库里踩过三次了。
+    let code: String = body
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("//") && !t.starts_with("///")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains(r#"task_state != "blocked" && task_state != "unknown""#),
+        "不许按任务状态过滤候选。\n\
+         `failed` 也是失败，而且是最常见的一种 —— 把这行留着，\n\
+         `last_failure_of` 找到的记忆就永远用不上。\n\
+         实测：seq1 的最后失败是 `failed`，于是三层修复全做完账号还是 blocked。\n\
+         命中代码：\n{code}"
+    );
+    // 但账号状态仍要判
+    assert!(
+        code.contains(r#"acc.state != "blocked""#),
+        "必须判账号是不是 blocked —— 那才是「要不要解封」的判据"
+    );
+}
+
+/// 反证：`last_failure_of` 真的被用在 tick 里。
+///
+/// 这轮我连续修了三个坑（时间窗 / blocked 回溯 / 任务状态过滤），
+/// 每一层都能单独让整个机制失效。这条钉住最里层。
+#[test]
+fn the_backfill_actually_reaches_the_classifier() {
+    let src = read("crates/server/src/agent.rs");
+    let tick_at = src.find("pub fn tick(").expect("找不到 tick");
+    let seg: String = src[tick_at..].chars().take(3000).collect();
+
+    // 三个环节都要在，缺一个整条链断掉
+    assert!(seg.contains("accounts()"), "缺「遍历 blocked 号」");
+    assert!(seg.contains("last_failure_of"), "缺「回溯最后失败」");
+    assert!(
+        seg.contains("classify_failure"),
+        "缺「按错误文本判类型」—— 前两步找到的东西没被用上"
+    );
+}
+///
+/// ## 反证
 ///
 /// 这条会去数源码里出现次数 —— 如果哪天有人把回溯那一段删掉，
 /// 或者给 `last_failure_of` 加了时间过滤，这条会红。

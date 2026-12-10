@@ -138,7 +138,7 @@ pub fn classify_failure(text: &str) -> FailureKind {
         }
     }
 
-    // 2) 环境级：页面/CDP/浏览器的问题。
+    // 2) 环境级：页面/CDP/浏览器/网络的暂时问题。
     //    放在界面级之前判：`找不到游戏页面` 里既有「找不到」（像界面问题），
     //    但根因是环境，处理方式不同（要重新选页面，不是改选择器）。
     for env in [
@@ -156,6 +156,22 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "connection refused",
         "连接被拒绝",
         "target closed",
+        // **网络层超时（2026-12-11 补）**
+        //
+        // 实测的失败文本：
+        //   error decoding response body: request or response body error:
+        //   operation timed out
+        //
+        // 这条既不匹配界面级也不匹配上面的环境级词，于是落进 `Unknown` ——
+        // 而 `Unknown` 不解封，seq1 就那样卡在 blocked 一整天。
+        //
+        // 它明明是**网络暂时不通**，重试一次就好。判成「环境暂时坏了」
+        // 让 agent 解封 + 让节点重选页面，是正确处置。
+        "timed out",
+        "timeout",
+        "operation timed out",
+        "decoding response body",
+        "deadline has elapsed",
     ] {
         if t.contains(env) {
             return FailureKind::EnvBroken;
@@ -310,11 +326,22 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
     }
 
     for (alias, task_state, error) in candidates {
-        // 只有 blocked 才需要处理；unknown 只是这一条任务没结果，
-        // 账号还能继续接活，不需要解封
-        if task_state != "blocked" && task_state != "unknown" {
-            continue;
-        }
+        // 账号在 blocked，就要看它的最后失败是什么类型 —— 判类型才知道该不该解封。
+        //
+        // **不能按任务状态过滤。**
+        //
+        // 2026-12-11 实测：这行原来是
+        //   `if task_state != "blocked" && task_state != "unknown" { continue; }`
+        // 而 seq1 的最后一条失败任务是 `failed` —— 直接被跳过，
+        // 于是 `last_failure_of` 明明找到了记忆，却永远解不了封。
+        //
+        // 任务状态（`failed` / `unknown` / `blocked`）和账号状态是**两件事**：
+        // 前者是那一条任务怎么了，后者是这个号现在还能不能派活。
+        // 我们要判的是「账号为什么被卡住」，判据只能是错误文本。
+        //
+        // 真正该过滤的是「这条失败还没结束」—— 那由 `last_failure_of`
+        // 保证（它只取有状态的、非 done/cancelled 的）。
+        let _ = &task_state;
         let Some(acc) = st.store.account(&alias) else {
             continue;
         };
@@ -503,9 +530,17 @@ mod tests {
     }
 
     /// 判不出来时保守处理：不解封。
+    ///
+    /// 2026-12-11 调整：`timeout` / `timed out` 从这一档挪到 `EnvBroken` ——
+    /// 实测 seq1 的失败文本是
+    ///   `error decoding response body: ... operation timed out`
+    /// 它落进 `Unknown` 导致账号卡 blocked 一整天。网络超时是**暂时**问题，
+    /// 重试一次就好，判成环境级让 agent 解封才是正确处置。
+    ///
+    /// 这里保留真正「判不出来」的样本。
     #[test]
     fn unknown_failure_is_conservative() {
-        for e in ["", "timeout", "网络错误", "some weird thing"] {
+        for e in ["", "网络错误", "some weird thing", "boom"] {
             assert_eq!(
                 classify_failure(e),
                 FailureKind::Unknown,
@@ -514,6 +549,40 @@ mod tests {
         }
         // 空报告要能被识别成「什么都没做」
         assert!(TickReport::default().is_empty());
+    }
+
+    /// 网络层超时必须判成环境级（可自动解封）。
+    ///
+    /// 2026-12-11 实测：seq1 的失败文本是
+    ///   `error decoding response body: request or response body error:
+    ///    operation timed out`
+    ///
+    /// 这条既不匹配界面级也不匹配当时的环境级词表，于是落进 `Unknown`，
+    /// **而 `Unknown` 不解封** —— seq1 卡在 blocked 一整天。
+    ///
+    /// 它明明是网络暂时不通，重试一次就好。
+    #[test]
+    fn network_timeouts_are_recoverable() {
+        for e in [
+            "error decoding response body: request or response body error: operation timed out",
+            "operation timed out",
+            "deadline has elapsed",
+            "请求网关失败：timed out",
+        ] {
+            assert_eq!(
+                classify_failure(e),
+                FailureKind::EnvBroken,
+                "网络超时是环境级暂时故障，重试就好。\n\
+                 判成 Unknown 会让账号永久 blocked —— 这正是 seq1 卡一整天的那次。\n\
+                 实际文本：{e}"
+            );
+        }
+        // 但真正的账号问题仍优先
+        assert_eq!(
+            classify_failure("登录失效，operation timed out"),
+            FailureKind::AccountLevel,
+            "同时命中账号级和环境级时，必须按账号级 —— 顺序不能错"
+        );
     }
 
     /// 「等不到 WS 回执」是脚本级问题，必须自动解封。
