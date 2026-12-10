@@ -166,19 +166,29 @@ fn timeout_is_a_failure_not_a_silent_success() {
     //
     // 实际写法是 `if now >= deadline { break None; }`，然后由 `None` 分支报错 ——
     // 所以不能要求 `>= deadline` 紧跟着 `Err(`，得顺着往下找到那个 match。
+    //
+    // 窗口不能写死太小：2026-12-10 加 `allowError` 之后 `Some(msg)` 分支
+    // 变长了不少，1600 字符的窗口正好截在 `>= deadline {` 那行，
+    // 断言读不到 `None =>` 就红了 —— 而代码完全正确。
+    // 改成按 `None =>` 定位，不依赖长度。
     let Some(at) = body.find(">= deadline") else {
         panic!("等回执没有超时控制，页面不响应会一直轮询下去");
     };
-    let after: String = body[at..].chars().take(1600).collect();
+    let rest = &body[at..];
     assert!(
-        after.contains("break None"),
-        "超时应该退出轮询并留一个「没等到」的标记。\n实际：\n{after}"
+        rest.contains("break None"),
+        "超时应该退出轮询并留一个「没等到」的标记。\n实际：\n{rest}"
     );
+    // 从 `None =>` 往后取，确认它报错
+    let Some(none_at) = rest.find("None =>") else {
+        panic!("超时之后没有 `None =>` 分支 —— 那「没等到」该由谁报？\n实际：\n{rest}");
+    };
+    let none_arm: String = rest[none_at..].chars().take(400).collect();
     assert!(
-        after.contains("None =>") && after.contains("Err("),
+        none_arm.contains("Err("),
         "超时分支必须报错。\n\
          这是原来的假成功本身：调用返回 undefined、任务记 done、实际什么都没做。\n\
-         超时之后的内容：\n{after}"
+         实际 None 分支：\n{none_arm}"
     );
 
     // 回执里带 error 也必须是失败 —— 扩展自己的判定就是这样

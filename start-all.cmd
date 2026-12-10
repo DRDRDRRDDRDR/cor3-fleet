@@ -74,6 +74,14 @@ set "COR3_SCHEDULER=on"
 rem Side workflows stay OFF: user asked to stop wasting time on side quests.
 rem Turn on only when the mainline is explicitly blocked on money or gear.
 set "COR3_SCHEDULER_INCLUDE_SIDE="
+rem Mainline diagnostics ON: runs mainline-status every 30 minutes.
+rem Read-only only. Advancement actions (hack / buy / equip) stay human-gated.
+set "COR3_SCHEDULER_INCLUDE_MAINLINE=on"
+rem Planner budget per day. Default is 48. Raised because the user asked for
+rem faster story progress: each account gets one decision per round, six
+rem accounts means six calls per round, and a round every 3 minutes.
+set "COR3_PLANNER_DAILY_LIMIT=400"
+set "COR3_PLANNER_INTERVAL_SECS=180"
 rem Executive agent: turns task failures into next actions (auto-unblock UI-level failures).
 set "COR3_AGENT=on"
 set "COR3_AGENT_INTERVAL_SECS=60"

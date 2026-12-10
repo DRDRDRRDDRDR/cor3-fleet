@@ -202,6 +202,34 @@ pub enum Action {
         /// 回执的 `data` / `error` 会原样进 result，脚本下一步能据此判断。
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "waitFor")]
         wait_for: Option<String>,
+        /// 回执里带 error 时**不算失败**，继续往下走。
+        ///
+        /// ## 为什么需要它（2026-12-10 实测）
+        ///
+        /// `__cor3UnequipSoftware` 对一个**没装**的软件会回
+        /// `module-not-found`。那在语义上不是错误，是「本来就没装」。
+        ///
+        /// 但 `waitFor` 看到回执带 error 就报失败 —— 于是：
+        ///
+        /// - seq6 没装 Cypher+，脚本要卸它 → `module-not-found` → 任务失败
+        /// - 而下一步「装 Porter-lite」本来是可以成功的
+        ///
+        /// 结果是整条换装流程白跑，还占一次总管额度。
+        ///
+        /// ## 怎么用
+        ///
+        /// 只给**幂等操作**用：卸载（没装也算成功）、清理（本来就没有）、
+        /// 重复设置某个值（已经是那个值）。**不要给装东西/买东西用** ——
+        /// 那些的「失败」都意味着状态不对。
+        ///
+        /// 开了这个之后，回执里的 error 仍然会进 result（不吞掉），
+        /// 只是不中止脚本。
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "allowError"
+        )]
+        allow_error: Option<bool>,
         /// 等回执的超时毫秒数。默认 10000。
         ///
         /// 有的动作要等小游戏跑完（`hack.start` 要 30 秒），
@@ -1404,6 +1432,7 @@ mod tests {
             args: Value::Null,
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         let j = serde_json::to_value(&a).unwrap();
         assert_eq!(j["fn"], "__cor3RefreshAllMarketsSequential");
@@ -1531,6 +1560,7 @@ mod tests {
             args: serde_json::json!(["${jobId}"]),
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         let out = fill_args(&a, &serde_json::json!({ "jobId": 42 }))
             .unwrap()
@@ -1567,6 +1597,7 @@ mod tests {
             args: serde_json::json!(["${jobId}"]),
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         assert!(fill_args(&a, &serde_json::json!({})).unwrap().is_none());
         assert!(fill_args(&a, &Value::Null).unwrap().is_none());

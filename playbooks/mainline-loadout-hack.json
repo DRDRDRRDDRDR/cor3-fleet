@@ -1,53 +1,38 @@
 {
-  "note": "主线 Step10：把 Porter-lite r4 装上并 Power On，拿到 hackPower。\n\n## 背景（2026-12-10 真号实测）\n\nseq5 的 loadout 状态：\n\n  equippedSoftware: Cypher+ v1.4   类型 DECRYPT，computedPower 15\n  ownedSoftware:    Cypher+ v1.4、Porter-lite r4\n  resources.canBoot: true\n\n而 `__cor3AutoJobGetLoginStatus` 返回 `hackTools: []` ——\n**Porter-lite 在包里但没装上**，所以没有任何 HACK 能力。\n\n没有 HACK 能力就打不开受保护服务器（RM7-E1L2CT 防御率 7），\n也就解释不了「等待安全通道_」那个界面。\n\n## 攻略原文（mrsouer.com Act3）\n\n> Чтобы установить \"Porter-Lite r4\", нам нужно либо купить лучшее\n> оборудование, либо отключить CYPHER который мы устанавливали ранее.\n\n即：装 Porter-lite 必须先卸掉 Cypher —— 资源不够同时装两个。\n\n## 脚本做法\n\n1. 读一次 loadout，把当前状态记下来（id 要对得上）\n2. 卸掉 Cypher+（`__cor3UnequipSoftware`，参数是它的 moduleConfigId）\n3. 装上 Porter-lite（`__cor3EquipSoftware`）\n4. 再读一次 loadout，确认 equippedSoftware 变了、softwarePower 里出现 HACK\n\n## 为什么 in result 里要留两次快照\n\n「装了没有」不能靠「调用成功」判断 —— 那两个函数都只是发 WS 帧。\n只有对比前后两次 loadout 才算数。前后快照都留下来，\n人一眼能看出到底变没变。\n\n## 参数（调用时传，都有默认值）\n\n  unequipId  要卸的软件 id，默认 Cypher+ v1.4\n             （019d0b28-3af7-764a-9c73-32f00b7d2ef4）\n  equipId    要装的软件 id，默认 Porter-lite r4\n             （019d0b28-3af8-751d-b561-c70eadf72a26）\n\n**这两个 id 是 seq5 实测值。别的号要先读一次 loadout 拿自己的 id** ——\n同一件软件在不同账号下 id 相同（是市场配置 id），所以通常能直接复用。",
+  "note": "把 Loadout 换到目标软件（默认 Porter-lite r4）。\n\n## 为什么需要 allowError（2026-12-10 实测）\n\n总管把这份脚本派到 seq6，第一步就报错：\n\n  `__cor3UnequipSoftware 调用后收到 COR3_AUTOJOB_LOADOUT 回执，\n   但里面是错误：module-not-found`\n\n因为 seq6 根本没装 Cypher+。对**没装**的软件执行卸载，\n游戏回 `module-not-found` —— 那在语义上不是错误，是「本来就没装」。\n\n盲卸必然撞上这个（六个号装的软件各不相同），严格报错会让整条\n换装流程白跑，还占一次总管额度。\n\n所以卸载那一步标 `allowError: true`：\n  - 回执里的 error 仍然进 result（不吞掉，日志里也有一条 warning）\n  - 但不中止脚本，继续去装目标软件\n\n## 为什么只给卸载开这个\n\n`allowError` 只对**幂等操作**成立：卸载（没装也算成功）、\n清理（本来就没有）、重复设置某个值（已经是那个值）。\n\n装东西、买东西绝对不能开 —— 那些的「失败」都意味着状态不对，\n吞掉就是假成功。\n\n## 步骤\n\n1. 读 loadout（留个前快照）\n2. 卸掉 unequipId 指定的软件（allowError，没装也继续）\n3. 装 equipId 指定的软件（**不加 allowError**，装失败必须报）\n4. 再读一次 loadout（后快照，对比用）\n\n前后两次快照都留在 result 里，「装上了没有」靠对比判断，\n不靠调用是否成功。\n\n## 参数\n\n  unequipId  要卸的软件 id。**不给就跳过卸载步骤**（等价于「本来就空」）。\n  equipId    要装的软件 id，默认 Porter-lite r4。\n\n不给 unequipId 时卸载步整步跳过 —— 那正是「手上什么都没装」的正确处理。",
+
   "steps": [
-    {
-      "do": "helper_call",
+    { "do": "helper_call",
       "fn": "__cor3RequestLoadout",
       "args": [],
       "waitFor": "COR3_AUTOJOB_LOADOUT",
-      "waitMs": 12000
-    },
-    {
-      "do": "helper_call",
+      "waitMs": 12000 },
+
+    { "do": "helper_call",
       "fn": "__cor3UnequipSoftware",
-      "args": [
-        "${unequipId}"
-      ],
+      "args": ["${unequipId}"],
       "waitFor": "COR3_AUTOJOB_LOADOUT",
-      "waitMs": 12000
-    },
-    {
-      "do": "wait",
-      "ms": 1200
-    },
-    {
-      "do": "helper_call",
+      "waitMs": 12000,
+      "allowError": true },
+    { "do": "wait", "ms": 1200 },
+
+    { "do": "helper_call",
       "fn": "__cor3EquipSoftware",
-      "args": [
-        "${equipId}"
-      ],
+      "args": ["${equipId}"],
       "waitFor": "COR3_AUTOJOB_LOADOUT",
-      "waitMs": 12000
-    },
-    {
-      "do": "wait",
-      "ms": 1200
-    },
-    {
-      "do": "helper_call",
+      "waitMs": 12000 },
+    { "do": "wait", "ms": 1200 },
+
+    { "do": "helper_call",
       "fn": "__cor3RequestLoadout",
       "args": [],
       "waitFor": "COR3_AUTOJOB_LOADOUT",
-      "waitMs": 12000
-    },
-    {
-      "do": "observe_shot",
-      "tag": "loadout-换装后"
-    }
+      "waitMs": 12000 },
+
+    { "do": "observe_shot", "tag": "loadout-换装后" }
   ],
+
   "defaults": {
-    "unequipId": "019d0b28-3af7-764a-9c73-32f00b7d2ef4",
     "equipId": "019d0b28-3af8-751d-b561-c70eadf72a26"
   }
 }

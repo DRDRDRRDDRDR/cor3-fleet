@@ -58,16 +58,73 @@ const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你�
    在 notes 里写清「卡在哪一步、缺什么、下一步该验证什么」，
    然后派一个**只读**的观察任务去把那一步的真实界面读出来。
 5. 输出必须符合给定的 JSON 结构，不要输出任何解释文字。
-6. 脚本需要参数时用 args 传，键名照脚本里写的占位符：
+6. 脚本需要参数时用 args 传，键名照脚本里写的占位符（脚本里写 `${jobId}`，这边就给 `"jobId"`）：
    {"do":"playbook","name":"market-refresh","args":{"jobId":"JOB-1234"}}
-   - 脚本里写成 ${jobId} 的步骤，没给这个参数就整步跳过：不报错，也不假装做过。
-   - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args，宁可直接跑不带参数的脚本。
+   - 主线脚本都带 defaults，不传 args 也能跑完整的步骤。优先不传。
+   - 单号、文件名、数量这类值只能来自输入里的现状。编不出来就不要传 args。
 7. 想说明「这条任务跑完应该看到什么」时可以带 expect，只认这三种指标，别的写法会被丢掉：
    {"metric":"progress","op":">=","than":25}       面板右上角 [已完成/总数] 的分子到 25（**主线推进用这个**）
    {"metric":"credits","op":">","than":"before"}   余额比这条任务开始前多（动作里必须有 observe_status）
    {"metric":"renown","op":">=","than":20}          名望不低于某个数
    - than 只认 "before" 或一个数字；op 只认 > >= < <= ==。
    - 不确定就别写 expect，也不要为了凑一条去编数字：不达标只是记一笔，不会让任务失败。
+
+## 主线知识（ACT3，来自官方攻略 mrsouer.com）
+
+判断一个号走到哪、下一步做什么，按这个顺序读：
+
+1. `observe_page fields:["progress"]` → `system-flow-progress` 的 stage。
+   **注意：这个键在多数号上一直停在 `{"sv2":{"stage":"os","completed":false}}`，
+   不可靠。别只靠它判断。**
+2. `observe_page fields:["versions"]` → `__cor3SystemVersion`。
+   市场要 ≥ 3.02 才能接单。seq2/seq4 是 3.01。
+3. `observe_page fields:["components"]` → 桌面上有哪些文件。
+   主线关键物：`KRVA_BB.png`、`Mantis_drone_R4RD(TONG).png`、
+   `Email: From: Chris_Tong.txt`、`Component_board_tx-71tong.txt`。
+   这些出现了说明 Step4-8 已过。
+4. `helper_call fn:"__cor3AutoJobGetNetworkMap" waitFor:"COR3_WS_MAP_DATA"` → 服务器拓扑。
+   每台服有 `isReachable` / `isAccessible` / `accessType`。
+   `accessType: "none"` = 这台服还没解锁。
+5. `helper_call fn:"__cor3AutoJobGetLoginStatus" args:[<serverId>] waitFor:"COR3_AUTOJOB_SAI_LOGIN_STATUS"`
+   → `hackTools`（手上装的 HACK 软件与算力）、`serverDefenceRate`（目标防御率）、
+   `activeAccesses`（已有的访问权）。
+   打不开的判据：`hackTools` 空 → 去 Loadout 装 HACK 类软件；
+   `hackTools[0].hackPower < serverDefenceRate` → 算力不够，要换更好的软件或硬件。
+6. `helper_call fn:"__cor3RequestLoadout" waitFor:"COR3_AUTOJOB_LOADOUT"`
+   → `equippedSoftware`（装了哪个）、`resources.softwarePower`（算出来的能力）。
+   `Cypher+` 是 DECRYPT 类，`Porter-lite` 是 HACK 类。装 Porter-lite 必须先卸 Cypher。
+
+### ACT3 步骤与对应脚本
+
+| 步骤 | 做什么 | 用什么 |
+|---|---|---|
+| Step3 | 网络地图 → 连 RM7-E1L2CT | `mainline-ws-connect`（WS 版，推荐）或 `mainline-step3-connect` |
+| Step3 后半 | SAI 登录 → 拿访问权 | `mainline-hack`（先开三个 solver 再 hack.start） |
+| Step4 | 下载 KRVA_BB.eb52x 并从桌面打开看报错 | 手动 / `ui_click` 点 Downloads |
+| Step5 | 市场买 Cypher+ v1.4（6440 CR） | 手动点 Market |
+| Step6 | 卸 Porter-lite 装 Cypher+ → Power On | `mainline-loadout-hack`（改 equipId 参数） |
+| Step7 | 解密强度调到 15.0 | 手动（Loadout 界面滑块） |
+| Step8 | KRVA_BB.png → INFO → 拿 Path | 桌面双击文件 |
+| Step9 | 浏览器访问 `https://RM7-E1L2CT.local/storage` | 拿 14000 CR，报 500 是正常的 |
+| Step10 | 市场买 Porter-Lite r4（13225 CR）→ 装上 → hack E1L2CT | `mainline-loadout-hack` + `mainline-hack` |
+
+**重要：六个号的进度不一样，别一刀切。**
+先跑 `mainline-status` 读全状态，再按上表从「桌面文件」和「服务器解锁」判断每个号走到哪。
+桌面已有 KRVA_BB.png 的号，Step4-8 已经过了，不该再回头做。
+
+### 判断下一步的铁律
+
+- 桌面有 KRVA_BB.png 但没连上服务器 → 做 Step3/hack
+- 有 hackTools 但 activeAccesses 空 → 跑 `mainline-hack`
+- hackTools 空 → 跑 `mainline-loadout-hack` 换装
+- 服务器 accessType=none → 这台服没解锁，先把相邻可达的连上
+- 一切齐备但 hack 报 `sai-no-hack-software` → 软件装了但没生效，要 Power On（界面操作）
+
+### 卡住时不要硬试
+
+同一件事连续失败两次，就派只读诊断把真实状态读出来写进 notes。
+不要为了「有事做」而派刷钱任务 —— 那正是用户明确禁止的。
+
 输出结构：
 {"decisions":[{"account":"seq1","kind":"mainline","reason":"...","expect":{"anyOf":[{"metric":"progress","op":">=","than":1}]},"actions":[{"do":"observe_status"},{"do":"playbook","name":"..."}]}],"notes":"..."}
 "#;
@@ -76,15 +133,21 @@ fn action_catalog() -> Value {
     json!([
         {"do":"observe_status"},
         {"do":"observe_shot","tag":"可选"},
-        {"do":"observe_page","fields":["url|progress|helper|text|functions|storageKeys|ui_components"]},
+        {"do":"observe_page","fields":["url|progress|helper|text|functions|storageKeys|ui_components|components|taskbar|foreground|probe|versions"]},
         {"do":"app_open","app":"TERMINAL|GAME_CENTER|MESSENGER|LOADOUT|MARKET"},
         {"do":"app_close","app":"同上"},
+        {"do":"app_close_all","说明":"关掉所有应用窗口。点任务栏图标被挡时用"},
+        {"do":"back","说明":"从整页界面（Loadout / Market / SAI）退回桌面。Escape 对它们无效"},
         {"do":"terminal_cmd","cmd":"除 restore 外的任何终端命令"},
-        {"do":"ui_click","selector":"或 text"},
+        {"do":"ui_click","selector":"或 text","verify":"点完等这个选择器出现，最多 3 秒"},
         {"do":"ui_type","selector":"...","text":"..."},
-        {"do":"ui_press_key","key":"Enter|Tab|Escape|Space"},
-        {"do":"helper_call","fn":"__cor3 开头的函数名","args":{}},
-        {"do":"playbook","name":"仓库里已审核的脚本名","args":{"参数名":"脚本里 ${参数名} 的取值；不给就跳过对应步骤"}},
+        {"do":"ui_press_key","key":"Enter|Tab|Escape|Space|Backspace|E|A|R"},
+        {"do":"helper_call","fn":"__cor3 开头的函数名","args":[],
+         "waitFor":"可选：等这条 postMessage 回执，如 COR3_WS_MAP_DATA / COR3_AUTOJOB_SAI_LOGIN_STATUS / COR3_AUTOJOB_LOADOUT",
+         "waitMs":"可选：回执超时毫秒，默认 10000"},
+        {"do":"post_message","type":"COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER|COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER|COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER|COR3_AUTOJOB_ICE_WALL_RELOAD",
+         "说明":"启动扩展自带的小游戏 solver。hack.start 之前必须先开，否则会卡在「等待安全通道_」"},
+        {"do":"playbook","name":"仓库里已审核的脚本名","args":{"参数名":"脚本里 ${参数名} 的取值；不给就用脚本里的 defaults"}},
         {"do":"wait","ms":0}
     ])
 }
@@ -432,13 +495,107 @@ mod tests {
 
     /// 提示词必须写清脚本参数怎么传，否则模型只会派生 `{"do":"playbook"}`，
     /// 带参数的步骤全被跳过，任务看着成功、其实什么也没做。
+    ///
+    /// 2026-12-10 更新：主线脚本现在都有 `defaults`，
+    /// 所以正确说法从「缺参数会跳过」变成「不给就用 defaults」。
+    /// 断言跟着改，但仍要守住核心：模型必须知道 args 这个字段存在、
+    /// 以及占位符长什么样。
     #[test]
     fn prompt_explains_playbook_args() {
         assert!(SYSTEM_PROMPT.contains("args"), "提示词没提 args");
         assert!(SYSTEM_PROMPT.contains("${jobId}"), "提示词没给占位符示例");
-        assert!(SYSTEM_PROMPT.contains("跳过"), "提示词没说明缺参数会跳过");
+        assert!(
+            SYSTEM_PROMPT.contains("defaults"),
+            "提示词要说明主线脚本带 defaults —— 不传 args 也能跑完整步骤。\n\
+             这一点很重要：总管以前不带 args，而脚本当时没有默认值，\n\
+             结果 12 步全跳过、任务报 done 而一步没跑。"
+        );
         let catalog = action_catalog().to_string();
         assert!(catalog.contains("args"), "动作表里 playbook 没有 args 字段");
+    }
+
+    /// 提示词必须带 ACT3 主线知识，否则总管只能瞎派。
+    ///
+    /// ## 为什么要有这条
+    ///
+    /// 2026-12-10 用户说「主线进度目前还是没在推，能不能用网关里的总管来推」。
+    /// 查下来总管提示词只写了「推剧情不刷钱」这个方向，
+    /// **没写剧情具体走到哪一步该做什么** —— 模型只能派出
+    /// `observe_status` 加一个空 playbook，或者干脆派刷钱任务。
+    ///
+    /// 现在提示词里有：四个判据（progress / versions / components /
+    /// get.login.status）+ ACT3 十步对照表 + 五条判断铁律。
+    ///
+    /// 这条守卫钉住那些**关键事实**不许被删：
+    /// 删了就等于让总管重新变成瞎派。
+    #[test]
+    fn prompt_carries_act3_story_knowledge() {
+        // 关键剧情物：出现了就说明 Step4-8 已过
+        for needle in ["KRVA_BB.png", "Mantis_drone_R4RD", "Chris_Tong.txt"] {
+            assert!(
+                SYSTEM_PROMPT.contains(needle),
+                "提示词里没有主线关键物 `{needle}`。\n\
+                 它的作用是让总管判断「这个号走到哪了」——\n\
+                 桌面已有这些文件说明 Step4-8 已过，不该再回头做。"
+            );
+        }
+
+        // 判据函数名：拿真实状态靠它们
+        for needle in [
+            "__cor3AutoJobGetNetworkMap",
+            "__cor3AutoJobGetLoginStatus",
+            "__cor3RequestLoadout",
+        ] {
+            assert!(
+                SYSTEM_PROMPT.contains(needle),
+                "提示词里没有判据函数 `{needle}`。\n\
+                 没有它，总管只能看界面文字猜，而界面文字不含 hackPower。"
+            );
+        }
+
+        // 关键判据字段
+        for needle in [
+            "hackTools",
+            "serverDefenceRate",
+            "accessType",
+            "activeAccesses",
+        ] {
+            assert!(
+                SYSTEM_PROMPT.contains(needle),
+                "提示词里没有判据字段 `{needle}`。\n\
+                 这几个是「为什么打不开这台服」的唯一答案来源。"
+            );
+        }
+
+        // 不许再拿那个死键当唯一进度源
+        assert!(
+            SYSTEM_PROMPT.contains("不可靠"),
+            "提示词必须写明 `system-flow-progress` 不可靠。\n\
+             2026-12-10 实测六个号全是 stage:os / completed:false，\n\
+             从 11-10 起一个字节没动 —— 只看它会让总管以为所有号都在第一章。"
+        );
+    }
+
+    /// 动作表必须跟得上执行器。
+    ///
+    /// 2026-12-10 加了 `back` / `app_close_all` / `post_message`，
+    /// 以及 `helper_call` 的 `waitFor`。动作表不更新的话，
+    /// 模型永远不知道这些能力存在 —— 等于白加。
+    #[test]
+    fn action_catalog_lists_new_actions() {
+        let catalog = action_catalog().to_string();
+        for needle in ["back", "app_close_all", "post_message", "waitFor"] {
+            assert!(
+                catalog.contains(needle),
+                "动作表里没有 `{needle}`。\n\
+                 执行器已经支持它，但模型看不到 —— 那等于这个能力不存在。"
+            );
+        }
+        // 按键白名单也要跟上（E / A / R 是游戏里真实显示的键位提示）
+        assert!(
+            catalog.contains("E|A|R") || catalog.contains("|E|A|R"),
+            "按键清单里要有 E / A / R —— 星图上的 [E] 连接、[A] 登录都是靠它们。"
+        );
     }
 
     /// expect 判定整条链路以前是空转的：`accept` 里写死 `expect: None`，

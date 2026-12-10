@@ -382,6 +382,7 @@ mod g10_tests {
             args: serde_json::json!([]),
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         let e = g.check(&a, false).unwrap_err();
         assert_eq!(e.rule, "G10");
@@ -395,6 +396,7 @@ mod g10_tests {
             args: serde_json::json!(["location.href = 'x'"]),
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         assert_eq!(g.check(&a, false).unwrap_err().rule, "G10");
     }
@@ -501,6 +503,7 @@ mod g10_tests {
             args: serde_json::json!([]),
             wait_for: None,
             wait_ms: None,
+            allow_error: None,
         };
         assert_eq!(g.check(&a, false).blocked("空函数名应被拦").rule, "G2");
 

@@ -145,7 +145,7 @@ export COR3_AGENT_WINDOW_SECS=900
 | `COR3_LOG_DIR` | `./logs` | 日志目录；`off`/`none`/`0`/`false` 关掉落文件（只写 stdout），空串当没设 |
 | `COR3_PLANNER` | `on` | `off` 关掉总管（调度器照常跑，只是不再有模型派的新任务） |
 | `COR3_PLANNER_INTERVAL_SECS` | `600` | 总管多久跑一轮 |
-| `COR3_PLANNER_DAILY_LIMIT` | `48` | 每天最多调几次模型。**这是真正管钱的闸**，网关的 `max_budget` 需要 PostgreSQL 才生效 |
+| `COR3_PLANNER_DAILY_LIMIT` | `48` | 每天最多调几次模型。**这是真正管钱的闸**，网关的 `max_budget` 需要 PostgreSQL 才生效。总管每轮给每个号一条决策，六号一轮六次；要更快推剧情就调高（`start-all.cmd` 里设成 400）。**设 0 会回退到默认 48** |
 | `COR3_SCHEDULER` | `on` | `off` 关掉固定工作流的调度器 |
 | `COR3_SCHEDULER_INTERVAL_SECS` | `30` | 调度器扫描间隔。改它不会改各工作流的触发间隔（那在 `scheduler.rs` 的 `default_jobs()`） |
 | `COR3_SCHEDULER_INCLUDE_SIDE` | 空（关） | 置 `on` 把支线工作流（卖货/收远征/刷市场/接单）加回调度器。**默认关**：2026-12-09 用户要求「不要在任何支线任务上浪费时间」，支线会占住账号让主线抢不到空档 |

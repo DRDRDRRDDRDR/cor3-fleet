@@ -119,9 +119,25 @@ fn mainline_scripts_carry_their_fixed_parameters() {
         ("mainline-status", "serverId"),
         ("mainline-hack", "serverId"),
         ("mainline-hack", "viaId"),
-        ("mainline-loadout-hack", "unequipId"),
+        // `mainline-loadout-hack` 的 equipId 必须有默认值（目标软件固定）。
         ("mainline-loadout-hack", "equipId"),
     ];
+    //
+    // 而 `unequipId` **故意不给默认值**。理由：
+    // 不给就跳过卸载步骤 —— 那正是「手上什么都没装」的正确处理。
+    // 给一个写死的 Cypher+ id，会让脚本对没装它的号（seq6）盲卸，
+    // 报 `module-not-found` 白跑一次。2026-12-10 实测踩过这个。
+    assert!(
+        {
+            let p = dir.join("mainline-loadout-hack.json");
+            let raw = std::fs::read_to_string(p).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            v.get("defaults").and_then(|d| d.get("unequipId")).is_none()
+        },
+        "mainline-loadout-hack 的 defaults 里**不该**有 unequipId。\n\
+         盲卸会让没装那件软件的号报 module-not-found、白跑一次。\n\
+         正确做法是让总管从 mainline-loadout-read 的结果里读出实际 id 再传。"
+    );
 
     for (name, key) in required {
         let p = dir.join(format!("{name}.json"));

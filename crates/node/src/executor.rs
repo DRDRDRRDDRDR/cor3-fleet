@@ -1127,6 +1127,7 @@ impl Executor {
                 args,
                 wait_for,
                 wait_ms,
+                allow_error,
             } => {
                 // 少传参数不会报错：拼出来的 WS 消息只是缺一段，服务端收到畸形帧静默丢弃，
                 // 页面函数照样返回 true。所以在这里再挡一次——总管直接下发的任务
@@ -1257,15 +1258,35 @@ impl Executor {
                         Some(msg) => {
                             // 回执里带 error 就是失败。扩展自己的代码也是这么判的
                             // （见 content-early.js 对 set.endpoint 的处理）。
+                            //
+                            // 例外：`allowError: true` 时**不中止**，但仍然把 error 留在回执里。
+                            //
+                            // 2026-12-10 实测需求：`__cor3UnequipSoftware` 对一个
+                            // 没装的软件会回 `module-not-found` —— 那不是错误，
+                            // 是「本来就没装」。而总管会把换装脚本派给各种号的
+                            // （seq6 就没装 Cypher+），盲卸必然撞上这个。
+                            //
+                            // 严格报错会让整条换装流程白跑；放宽又会吞掉真的失败。
+                            // 所以做成按需开关，只给**幂等操作**用。
                             if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
                                 let desc = err
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .map(str::to_string)
                                     .unwrap_or_else(|| err.to_string());
-                                return Err(anyhow!(
-                                    "{func} 调用后收到 {kind} 回执，但里面是错误：{desc}"
-                                ));
+                                if *allow_error != Some(true) {
+                                    return Err(anyhow!(
+                                        "{func} 调用后收到 {kind} 回执，但里面是错误：{desc}"
+                                    ));
+                                }
+                                // 放行：记一条 warning 让它在日志里可见，
+                                // 回执本身原样返回（error 字段还在）。
+                                tracing::warn!(
+                                    func,
+                                    kind,
+                                    err = %desc,
+                                    "回执带 error，但这条标了 allowError，继续往下走"
+                                );
                             }
                             let s = serde_json::to_string(&msg)?;
                             guard.note_output(&s);

@@ -1,0 +1,12 @@
+{
+  "note": "读 Loadout 并判断「该卸哪个、该装哪个」。只读，不改状态。\n\n## 为什么需要它\n\n2026-12-10 实测：总管派 mainline-loadout-hack 到 seq6，\n第一步就报 `module-not-found` —— 因为 seq6 根本没装 Cypher+，\n而那个脚本默认要卸 Cypher+。\n\n盲卸是错的：不同号装的软件不一样，有的装 Cypher、有的空、\n有的装别的。要按**实际状态**决定卸谁。\n\n## 这份脚本给出什么\n\n  COR3_AUTOJOB_LOADOUT.data.equippedSoftware  —— 现在装着哪个（可能为空）\n  COR3_AUTOJOB_LOADOUT.data.ownedSoftware     —— 手上有哪些\n  COR3_AUTOJOB_LOADOUT.data.resources.softwarePower —— 算出来的能力\n\n判据：\n  1. equippedSoftware 为空 → 直接装 Porter-lite，不用卸\n  2. equippedSoftware 就是 Porter-lite → 已经是目标状态，什么都不用做\n  3. equippedSoftware 是别的（Cypher 等）→ 先卸它，再装 Porter-lite\n\n## 怎么用\n\n先跑这份读出 id，再把那个 id 传给 `mainline-equip-software`。\n或者直接跑 `mainline-equip-software` —— 它自己也会先读一次。",
+
+  "steps": [
+    { "do": "helper_call",
+      "fn": "__cor3RequestLoadout",
+      "args": [],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000 },
+    { "do": "observe_shot", "tag": "loadout-当前" }
+  ]
+}
