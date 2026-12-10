@@ -149,6 +149,7 @@ export COR3_AGENT_WINDOW_SECS=900
 | `COR3_SCHEDULER` | `on` | `off` 关掉固定工作流的调度器 |
 | `COR3_SCHEDULER_INTERVAL_SECS` | `30` | 调度器扫描间隔。改它不会改各工作流的触发间隔（那在 `scheduler.rs` 的 `default_jobs()`） |
 | `COR3_SCHEDULER_INCLUDE_SIDE` | 空（关） | 置 `on` 把支线工作流（卖货/收远征/刷市场/接单）加回调度器。**默认关**：2026-12-09 用户要求「不要在任何支线任务上浪费时间」，支线会占住账号让主线抢不到空档 |
+| `COR3_SCHEDULER_INCLUDE_MAINLINE` | 空（关） | 置 `on` 每 30 分钟跑一次 `mainline-status`（纯只读诊断）。**默认关**：主线推进动作会改剧情状态（买东西扣钱、装软件占算力、hack 失败扣押金），不适合无人值守批量跑。打开后只跑只读诊断，推进动作仍由人看着面板决定 |
 | `COR3_AGENT` | `on` | `off` 关掉执行 agent。它扫最近失败的任务，把「界面定位失败」的账号自动解封并触发重规划；账号级故障只记事件不解封 |
 | `COR3_AGENT_INTERVAL_SECS` | `60` | 执行 agent 多久扫一轮 |
 | `COR3_AGENT_WINDOW_SECS` | `900` | 只看最近这么宽窗口内结束的任务。窗口太大会在启机瞬间把历史失败全捞出来，连「有人手动停掉的号」也放跑 |

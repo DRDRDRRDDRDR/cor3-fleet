@@ -101,6 +101,55 @@ pub fn default_jobs() -> Vec<Job> {
     jobs
 }
 
+/// 主线推进工作流。**默认不启用**，要 `COR3_SCHEDULER_INCLUDE_MAINLINE=on`。
+///
+/// ## 为什么默认关
+///
+/// 主线动作**会改剧情状态**，而且有些是不可逆的：
+/// 买东西扣钱、装软件占算力、hack 失败扣押金、跟 NPC 说的话改剧情走向。
+/// 无人值守地批量跑，一次错的判定可能就是六个号一起走错。
+///
+/// ## 但它必须存在
+///
+/// `default_jobs` 里只有 keep-alive 和 monitor —— 两条纯维护任务。
+/// 也就是说调度器**从来不推主线**：六个号余额在涨、
+/// 而 `system-flow-progress` 从 2026-11-10 起一步没动。
+///
+/// 这是那个「零个推主线的脚本」缺口的调度侧镜像：
+/// 脚本写好了没人派，等于没写。
+///
+/// ## 它做什么
+///
+/// 每 30 分钟跑一次 `mainline-status`（纯只读诊断）：
+///
+///   get.map / get.login.status / loadout / 界面读数 / 截图
+///
+/// 它**不改任何游戏状态**，所以哪怕判定错了也只是白跑一次。
+/// 真正的推进动作由人看着面板决定，或者由总管在有把握时派。
+///
+/// 为什么不直接派 `mainline-hack`：那个会花钱、会扣押金、会改剧情。
+/// 先让诊断跑起来，等面板能稳定显示「每号卡在哪」之后再谈自动推进。
+pub fn mainline_jobs() -> Vec<Job> {
+    vec![
+        // 每 30 分钟诊断一次。纯只读，可以在六个号上放心跑。
+        //
+        // 不带 expect：它自己不产生「应该变好」的指标，
+        // 强行写一条只会得到永远判不出来的东西。
+        // 它的价值是**回执里的数据**，那些数据由面板读取。
+        Job {
+            name: "mainline-status",
+            every_secs: 1800,
+            kind: TaskKind::Mainline,
+            actions: vec![Action::Playbook {
+                name: "mainline-status".into(),
+                args: Value::Null,
+            }],
+            min_gap_secs: 900,
+            expect: None,
+        },
+    ]
+}
+
 /// 纯刷收益的支线工作流。**默认不启用。**
 ///
 /// 2026-12-09 按用户要求从默认计划里摘出来：
@@ -206,14 +255,20 @@ pub fn workflows_without_expect(jobs: &[Job]) -> std::collections::BTreeSet<Stri
 /// 同一账号同一时刻只保留一个未完成任务，避免把浏览器排队堵死。
 pub fn tick(st: &Arc<AppState>, now: i64) -> usize {
     let mut jobs = default_jobs();
+    // 主线诊断默认不开：用户明确要求「不要让主线在无人看着时自己往前走」。
+    // 打开后每 30 分钟跑一次 mainline-status（纯只读），
+    // 让面板能持续看到每号卡在哪。
+    if std::env::var("COR3_SCHEDULER_INCLUDE_MAINLINE").as_deref() == Ok("on") {
+        jobs.extend(mainline_jobs());
+    }
     // 支线默认不开：用户明确要求「不要在任何支线任务上浪费时间」。
     // 只有当人确认「主线卡在缺钱/缺装备」时才用这个开关加回来。
     if std::env::var("COR3_SCHEDULER_INCLUDE_SIDE").as_deref() == Ok("on") {
         jobs.extend(side_jobs());
-        // 重新按间隔降序排：支线里 valuable-seller 是 6 小时，
-        // 不重排的话它会被排到最后，永远抢不过高频的 monitor。
-        jobs.sort_by_key(|j| std::cmp::Reverse(j.every_secs));
     }
+    // 加过任何一类之后都要重排：主线 1800 秒、支线 valuable-seller 是 21600，
+    // 不重排的话它们会被排到最后，永远抢不过高频的 monitor。
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.every_secs));
     tick_with(st, now, &jobs)
 }
 
