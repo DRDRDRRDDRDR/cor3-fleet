@@ -258,16 +258,58 @@ pub fn research_hint(error: &str) -> Option<String> {
 
 /// 跑一轮。
 ///
-/// 只处理**最近 `window_secs` 秒内**结束的任务，避免一开机就把历史失败全捞出来
-/// 重新解封一遍 —— 那会在启机瞬间把所有 blocked 账号全放出来，
-/// 等于把「有人手动停掉的号」也一起放跑了。
+/// ## 为什么有两个判据（2026-12-11 修的死锁）
+///
+/// 原来只处理**最近 `window_secs` 秒内**结束的失败任务。那个设计是为了
+/// 避免一开机就把历史失败全捞出来重新解封 —— 会把「有人手动停掉的号」也放跑。
+///
+/// 但它有个致命后果：**账号一旦 blocked 超过窗口宽度，就永远解不开。**
+///
+/// blocked 的号不再派活 → 没有新任务 → 没有新失败记录 → `recent_failed_tasks`
+/// 永远是空的 → agent 永远看不到它。这是自锁。
+///
+/// 2026-12-11 实测：seq1/seq4/seq6 三个号的最后失败在 12-10，
+/// 而窗口是 900 秒，于是它们卡了一整夜。面板上显示成一片「—」。
+///
+/// ## 现在的做法
+///
+/// 两个来源合并：
+///
+/// 1. **窗口内的失败任务**（原有逻辑）—— 及时处理刚发生的失败
+/// 2. **已经 blocked 的账号，回溯它最后一条失败**（新增）—— 破死锁
+///
+/// 第二条不会把「手动停掉」的号放跑，因为：
+/// - 手动停掉是 `frozen`（`read_only`），不是 `blocked`；这两个状态分开判
+/// - 手动 `block` 的号不会被 agent 碰，因为它的最后失败文本判出来是
+///   `AccountLevel` 或 `Unknown`（这两类不解封）
+/// - 真正需要人处理的账号级失败（登录失效 / 冻结 / 密码）仍然拦得住
+///
+/// 换句话说：破死锁用的是**同一个分类器**，只是把「看得见」的范围扩大了。
 pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
     let mut rep = TickReport::default();
     let cutoff = now - window_secs;
 
-    // 最近结束、且失败的账号任务
-    let recent = st.store.recent_failed_tasks(cutoff);
-    for (alias, task_state, error) in recent {
+    // 来源 1：窗口内的失败任务（原有逻辑）
+    let mut candidates = st.store.recent_failed_tasks(cutoff);
+
+    // 来源 2：已经 blocked 的账号 —— 回溯它最后一条失败。
+    //
+    // 这一条是破死锁的关键：blocked 的号不再派活，因此永远不会有
+    // 「窗口内的失败」可看。不回溯就永远解不开。
+    for acc in st.store.accounts() {
+        if acc.state != "blocked" {
+            continue;
+        }
+        // 已经有候选了就别重复加（窗口内那条更新）
+        if candidates.iter().any(|(a, _, _)| a == &acc.alias) {
+            continue;
+        }
+        if let Some((ts, err)) = st.store.last_failure_of(&acc.alias) {
+            candidates.push((acc.alias.clone(), ts, err));
+        }
+    }
+
+    for (alias, task_state, error) in candidates {
         // 只有 blocked 才需要处理；unknown 只是这一条任务没结果，
         // 账号还能继续接活，不需要解封
         if task_state != "blocked" && task_state != "unknown" {

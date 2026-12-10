@@ -118,7 +118,60 @@ fn mainline_section_reads_ws_receipts_not_the_dead_localstorage_key() {
     );
 }
 
-/// 反证：切片函数真的切到了区块主体。
+/// 面板必须明确区分「没数据」和「数据是空」。
+///
+/// ## 这条守的是哪个体验问题
+///
+/// 2026-12-11 用户贴了一张面板截图：三个号 blocked、六个号全是「—」。
+/// 那一片「—」看不出任何东西 —— 分不清是「没跑过」「跑失败了」
+/// 还是「脚本坏了」。
+///
+/// 修法是把三种状态分开写：
+///   `无回执`        —— 主线任务跑过但没拿到 WS 回执
+///   `blocked：<原因>` —— 账号卡住了，后面跟一条最近的错误
+///   `空闲，没在跑主线` —— 真的没跑
+///
+/// 这条测试钉住这三句话都必须出现在渲染代码里。
+#[test]
+fn panel_distinguishes_no_receipt_from_empty_data() {
+    let sec = mainline_section(&panel_src());
+    assert!(!sec.is_empty());
+
+    assert!(
+        sec.contains("无回执"),
+        "必须有「无回执」这个状态。\n\
+         主线任务跑过但没拿到 WS 回执，和「没跑过」是两件事 ——\
+         都显示「—」的话，看面板的人分不清该去查脚本还是去查环境。"
+    );
+    assert!(
+        sec.contains("hasReceipt"),
+        "必须读后端给的 `hasReceipt` 标记。\n\
+         没有它，前端分不清「这条主线任务的 result 里有回执」还是「只有一条错误」。"
+    );
+    assert!(
+        sec.contains("blocked"),
+        "blocked 状态要单独一条，且带上最近的错误 —— 那是唯一能看出卡点的信息"
+    );
+}
+
+/// 反证：真的存在「有主线任务但没回执」这条分支。
+#[test]
+fn panel_has_a_no_receipt_branch() {
+    let sec = mainline_section(&panel_src());
+    assert!(!sec.is_empty());
+    let Some(at) = sec.find("hasReceipt === false") else {
+        panic!(
+            "找不到 `hasReceipt === false` 分支。\n\
+             这说明面板仍然把「有任务但没回执」和「没任务」混在一起，\
+             那正是那片「—」的成因。"
+        );
+    };
+    let seg: String = sec[at..].chars().take(400).collect();
+    assert!(
+        seg.contains("没拿到回执") || seg.contains("无回执"),
+        "这条分支必须写出人能看懂的原因。\n实际：\n{seg}"
+    );
+}
 #[test]
 fn mainline_section_slicing_works() {
     let src = panel_src();

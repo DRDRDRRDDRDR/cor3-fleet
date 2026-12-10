@@ -811,6 +811,46 @@ impl Store {
         self.with(|db| db.accounts.get(alias).cloned())
     }
 
+    /// 全部账号，按别名排序。
+    ///
+    /// 给执行 agent 用：它要遍历「现在 blocked 的号」，
+    /// 不能只靠「最近失败」那个时间窗（blocked 的号不再派活，
+    /// 因此永远不会产生窗口内的新失败 —— 那是自锁）。
+    pub fn accounts(&self) -> Vec<AccountRow> {
+        self.with(|db| {
+            let mut v: Vec<AccountRow> = db.accounts.values().cloned().collect();
+            v.sort_by(|a, b| a.alias.cmp(&b.alias));
+            v
+        })
+    }
+
+    /// 某个账号**最后一条失败任务**的 `(状态, 错误文本)`。
+    ///
+    /// 不看时间窗。给执行 agent 破死锁用：
+    /// 账号 blocked 之后不再派活，也就不会再有新的失败记录；
+    /// 只按「最近 N 秒内的失败」去捞，超过 N 秒就永远捞不到。
+    ///
+    /// 返回的「状态」是那条任务的状态（`blocked` / `unknown` / `failed`），
+    /// 让调用方保持和 `recent_failed_tasks` 一样的判据。
+    pub fn last_failure_of(&self, alias: &str) -> Option<(String, String)> {
+        self.with(|db| {
+            db.tasks
+                .values()
+                .filter(|t| t.task.account == alias)
+                .filter(|t| t.state != "done" && t.state != "cancelled")
+                .max_by_key(|t| t.finished_at.unwrap_or(t.created_at))
+                .map(|t| {
+                    let err = t
+                        .result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t.result.to_string());
+                    (t.state.clone(), err)
+                })
+        })
+    }
+
     pub fn set_account_flags(
         &self,
         alias: &str,
@@ -1698,10 +1738,26 @@ impl Store {
             //
             // 那个「—」会让人以为「没跑过主线」，而实际是跑过、只是看不见。
             // 这类「数据在，但看不见」比没数据更误导。
+            // **每个号最近一次「有 WS 回执」的主线任务**，不受 tasks 50 条窗口限制。
+            //
+            // 挑法有个讲究（2026-12-11 修）：
+            // 第一版取「最新一条有 result 的主线任务」，于是面板上全「—」——
+            // 因为最新那条往往是个失败的 `mainline-loadout-hack`，
+            // 它没有 `COR3_*` 回执，面板读不到 hackTools / servers。
+            //
+            // 现在按优先级挑：
+            //   1. 成功的、带 `COR3_` 回执的（最好是 mainline-status 那种诊断）
+            //   2. 失败的也留着 —— 它标明了卡点，但没有回执就只是「一条错误」
+            //
+            // 判据用「result 里有没有 COR3_ 开头的键」，不是「任务 state 是不是 done」：
+            // 有些诊断任务 done 但没回执（脚本早早失败），那种对面板没用。
             let mainline: Vec<Value> = {
-                let mut out = Vec::new();
-                // 按账号分组，各取一条最新的
-                let mut by_acc: std::collections::BTreeMap<&str, &TaskRow> =
+                let has_receipt = |v: &Value| {
+                    v.as_object()
+                        .map(|m| m.keys().any(|k| k.starts_with("COR3_")))
+                        .unwrap_or(false)
+                };
+                let mut best: std::collections::BTreeMap<&str, (&TaskRow, u8)> =
                     std::collections::BTreeMap::new();
                 for t in db.tasks.values() {
                     let is_mainline_task = t.task.kind == cor3_common::TaskKind::Mainline
@@ -1709,32 +1765,43 @@ impl Store {
                             matches!(a, cor3_common::Action::Playbook { name, .. }
                                      if name.starts_with("mainline"))
                         });
-                    if !is_mainline_task {
+                    if !is_mainline_task || t.result.is_null() {
                         continue;
                     }
-                    // 只要「有回执」的（result 非 null），跑失败的也要，它标明了卡点
-                    if t.result.is_null() {
+                    // 分越高越优先：有回执且成功 = 2，有回执但失败 = 1，其他 = 0
+                    let rank = match (has_receipt(&t.result), t.state == "done") {
+                        (true, true) => 2u8,
+                        (true, false) => 1,
+                        _ => 0,
+                    };
+                    // 只有状态非空的任务才进榜：用户手动 cancelled 的、还在排队的都不要
+                    if t.state == "queued" || t.state == "running" || t.state == "cancelled" {
                         continue;
                     }
-                    by_acc
-                        .entry(t.task.account.as_str())
-                        .and_modify(|old| {
-                            if t.created_at > old.created_at {
+                    best.entry(t.task.account.as_str())
+                        .and_modify(|(old, old_rank)| {
+                            // 先比等级，同等级再比时间
+                            if rank > *old_rank
+                                || (rank == *old_rank && t.created_at > old.created_at)
+                            {
                                 *old = t;
+                                *old_rank = rank;
                             }
                         })
-                        .or_insert(t);
+                        .or_insert((t, rank));
                 }
-                for (alias, t) in by_acc {
-                    out.push(json!({
-                        "account": alias,
-                        "id": t.task.id,
-                        "state": t.state,
-                        "createdAt": t.created_at,
-                        "result": t.result,
-                    }));
-                }
-                out
+                best.into_iter()
+                    .map(|(alias, (t, rank))| {
+                        json!({
+                            "account": alias,
+                            "id": t.task.id,
+                            "state": t.state,
+                            "createdAt": t.created_at,
+                            "hasReceipt": rank >= 1,
+                            "result": t.result,
+                        })
+                    })
+                    .collect()
             };
             let events: Vec<Value> = db
                 .events

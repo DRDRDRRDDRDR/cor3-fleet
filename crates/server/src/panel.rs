@@ -406,10 +406,20 @@ async function load(){
     const loadout = loadoutR ? (loadoutR.data || loadoutR) : null;
 
     // 目标服状态
+    //
+    // 三层兜底（2026-12-11 修）：
+    //   1. 有 get.map 回执 → 精确
+    //   2. 有 login 回执 → 至少知道 activeAccess
+    //   3. 都没有 → 明确写「无回执」，别显示「—」让人以为坏了
     let target = '—';
     if (Array.isArray(servers)) {
       const t = servers.find(s => s && s.serverName === 'RM7-E1L2CT');
       if (t) target = t.isAccessible ? '已解锁' : (t.isReachable ? '可达未解锁' : '不可达');
+      else target = '地图里没有这台服';
+    } else if (login) {
+      target = login.activeAccess && login.activeAccess !== 'none' ? '有访问权' : '无访问权';
+    } else if (diag && diag.hasReceipt === false) {
+      target = '无回执';
     }
 
     // hackPower vs 防御率
@@ -418,6 +428,28 @@ async function load(){
       const p = login.hackTools.length ? (login.hackTools[0].hackPower || 0) : 0;
       const need = login.serverDefenceRate || 0;
       power = p + ' / ' + need + (need > 0 ? (p >= need ? ' ✓' : ' ✗') : '');
+    } else if (loadout) {
+      // 只有 loadout 回执时也能给出「装了没有、算力多少」——
+      // 这比一个「—」有用：至少知道该不该去换装。
+      //
+      // `resources.softwarePower` 是个数组，每个元素带 abilities。
+      // 找出 type=HACK 的那条，它的 computedPower 就是 hackPower。
+      const arr = (loadout.resources && loadout.resources.softwarePower) || [];
+      const list = Array.isArray(arr) ? arr : [arr];
+      let hack = null;
+      for (const sw of list) {
+        const ab = (sw && sw.abilities) || [];
+        for (const a of (Array.isArray(ab) ? ab : [ab])) {
+          if (a && a.type === 'HACK') hack = a.computedPower;
+        }
+      }
+      if (hack !== null && hack !== undefined) {
+        power = hack + ' / ?';
+      } else if (loadout.equippedSoftware && loadout.equippedSoftware.type === 'DECRYPT') {
+        power = '装了 DECRYPT 类（不是 HACK）';
+      } else {
+        power = '未装';
+      }
     }
 
     // 卡在哪：优先看**最近一次失败**的错误，但如果是主线回执已经成功，
@@ -441,14 +473,40 @@ async function load(){
       } else if (login && login.activeAccess === 'none') {
         stuck = '有工具但没访问权：跑 mainline-hack';
         cls = 'warn';
+      } else if (!login && loadout) {
+        // 只有 loadout 回执：说清现在装了哪个软件。
+        //
+        // 这一条必须放在 `state === 'done'` 里面 —— 2026-12-11 踩过：
+        // 放在外面写成 `else if (state==='done' && loadout && !login)`，
+        // 结果被前面的 `if (state==='done')` 抢先命中，
+        // stuck 先被设成「回执正常，等待下一步」，走不出来了。
+        const eq = loadout.equippedSoftware;
+        if (eq && eq.name) {
+          const isHack = eq.type === 'HACK';
+          stuck = '装了 ' + eq.name + (isHack ? '（HACK 类）' : '（不是 HACK 类）');
+          cls = isHack ? 'ok' : 'warn';
+        } else {
+          stuck = '没装任何软件：去 Loadout 装 Porter-lite';
+          cls = 'warn';
+        }
       }
       if (stuck === '—') stuck = '回执正常，等待下一步';
+    } else if (diag && diag.hasReceipt === false && diag.result && diag.result.error) {
+      // 有主线任务但没拿到 WS 回执 —— 那多半是环境或页面问题。
+      // 明确说出来，别让它掉进下面那条「空闲」里被当成没事。
+      const e = String(diag.result.error);
+      stuck = '主线没拿到回执：' + e.split('\n')[0].slice(0, 48);
+      cls = 'bad';
+    } else if (a.state === 'blocked') {
+      // blocked 优先于「最近失败」显示，因为那才是现在的状态
+      const e = (lastFail && lastFail.result && lastFail.result.error)
+        ? String(lastFail.result.error).split('\n')[0].slice(0, 44) : '';
+      stuck = 'blocked' + (e ? '：' + e : '，等执行 agent 判类型');
+      cls = 'warn';
     } else if (lastFail && lastFail.result && lastFail.result.error) {
       const e = String(lastFail.result.error);
       stuck = e.split('\n')[0].slice(0, 60);
       cls = 'bad';
-    } else if (a.state === 'blocked') {
-      stuck = '账号被 blocked，等执行 agent 判类型'; cls = 'warn';
     } else {
       stuck = '空闲，没在跑主线';
     }
