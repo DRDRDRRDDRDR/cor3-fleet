@@ -642,6 +642,25 @@ async fn control(
     match req.op.as_str() {
         "pause" => st.store.set_paused(true, &req.reason),
         "resume" => st.store.set_paused(false, &req.reason),
+        // 立刻跑一轮总管。
+        //
+        // 为什么需要（2026-12-11）：总管默认每 180 秒一轮。
+        // 改完提示词/加完记忆之后想立刻验证，只能干等三分钟 ——
+        // 排查节奏被这个间隔拖死，一轮改一句要等一轮。
+        //
+        // 这个 op 只触发一次 `planner::run_once`，不改变任何长期状态：
+        // 额度照算（note_planner_call 在 run_once 里），
+        // 跳过条件（pause / 额度用完）也照常生效。
+        "plan_now" => {
+            let out = crate::planner::run_once(&st).await;
+            return Json(match out {
+                Ok(v) => json!({"ok": true, "planner": v}),
+                // 失败也要把原因原样返回 —— 面板看不到的时候，
+                // 这条 HTTP 响应是唯一能拿到错误的地方。
+                Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+            })
+            .into_response();
+        }
         "revoke" => {
             if let Some(id) = &req.task_id {
                 st.store.set_task_state(id, "blocked");

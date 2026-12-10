@@ -263,22 +263,41 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
         snapshot = snapshot
     );
 
-    let req = json!({
+    // 输出预算。第一轮 8192；被截断就翻倍重试一次。
+    //
+    // 推理型模型的思考长度随输入增长，固定值永远只是「概率上够」。
+    // 认出来再重试才是确定性的解法 —— 见下面 `is_truncated` 那段。
+    let mut token_budget: u32 = 8192;
+    let mut req = json!({
         "model": st.planner_model,
         "temperature": 0.2,
-        // **必须显式给 max_tokens，否则网关的默认值会把输出截断。**
+        // **必须显式给 max_tokens，而且要给足。**
         //
-        // 2026-12-11 实测：总管连续失败，`lastError` 里是
-        //   「总管输出不是合法的 JSON：{"decisions":[{"account":"seq2",... "name":"m」
-        // —— 停在 `"name":"m`，明显是被切断了。
+        // ## 第一版为什么错（2026-12-11 实测两次）
         //
-        // 六个号各一条决策、每条带 reason + 2~3 个动作，很容易超过网关默认值
-        // （很多实现默认 512 或 1024）。截断之后 JSON 不完整，
-        // `serde_json::from_str` 直接报错，**整轮作废** —— 六个号一起白等。
+        // 第一次：没给 max_tokens，网关默认值太小，输出停在 `"name":"m`。
         //
-        // 2048 够：实测一份完整决策大约 300~600 token，
-        // 六号加起来一千出头，留一倍余量。
-        "max_tokens": 2048,
+        // 第二次：给了 2048，还是失败。而新的诊断信息救了我：
+        //
+        //   finish_reason=length, message.content 是 null=true,
+        //   reasoning_content: "Let me analyze the situation carefully..."
+        //
+        // **模型是推理型的**：它先写 `reasoning_content`（内部思考），
+        // 再写 `content`（正文）。2048 全被思考吃掉了，正文一个字没出来。
+        //
+        // 实测三档（长提示词 + 六号决策）：
+        //   mt=2048  completion=770   reasoning=589   content_len=657
+        //   mt=4096  completion=907   reasoning=720   content_len=717
+        //   mt=8192  completion=1423  reasoning=1236  content_len=729
+        //
+        // 那三次都成功了，但它们是**短提示词**。真实提示词包含：
+        //   SYSTEM_PROMPT 3875 字符（≈1900 token）
+        //   action_catalog 1349 字符
+        //   六号快照 + 操作记忆
+        // 输入总量 4000+ token，模型的思考会更长。
+        //
+        // 8192 留足余量：即使思考占掉 6000，正文还有 2000。
+        "max_tokens": token_budget,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user}
@@ -288,7 +307,31 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     let started = std::time::Instant::now();
     // 先记账再调用：模型回了不合法的东西也算花掉了这次额度
     st.store.note_planner_call();
-    let content = st.llm.complete(&req).await?;
+    let content = match st.llm.complete(&req).await {
+        Ok(c) => c,
+        // **被截断就翻倍重试一次。**
+        //
+        // 推理型模型把预算花在 `reasoning_content` 上、正文空着 ——
+        // 那是一种「必然会发生」的故障，不是偶发抖动。
+        // 光靠把固定值调大只是降低概率；认出来再翻倍才是确定性的。
+        //
+        // 只重试一次：再截断说明提示词本身有问题（比如某段无限增长），
+        // 无限重试会烧光额度还不解决。
+        Err(e) if crate::llm::is_truncated(&e) => {
+            token_budget = token_budget.saturating_mul(2);
+            tracing::warn!(
+                first = 8192,
+                retry = token_budget,
+                "总管输出被 max_tokens 截断（推理占满了预算），翻倍重试一次"
+            );
+            if let Some(m) = req.as_object_mut() {
+                m.insert("max_tokens".into(), json!(token_budget));
+            }
+            st.store.note_planner_call();
+            st.llm.complete(&req).await?
+        }
+        Err(e) => return Err(e),
+    };
     let content = content.as_str();
 
     let cleaned = strip_fences(content);

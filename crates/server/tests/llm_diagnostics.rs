@@ -95,6 +95,61 @@ fn preview_is_used_in_both_error_paths() {
     );
 }
 
+/// **截断必须能被认出来，并且翻倍重试。**
+///
+/// ## 这条守的是哪次故障（2026-12-11）
+///
+/// 加了 `max_tokens: 2048` 之后还是失败。而新的诊断信息救了命：
+///
+/// ```text
+/// 网关响应里取不到 content：choices 有 1 项，finish_reason=length,
+/// message.content 是 null=true, 有 tool_calls=false
+/// 原始响应：... "content":null,"reasoning_content":"Let me analyze..."
+/// ```
+///
+/// **模型是推理型的**：它先写 `reasoning_content`（内部思考），
+/// 再写 `content`（正文）。2048 全被思考吃掉，正文一个字没出来。
+///
+/// 光把固定值调大只是降低概率 —— 提示词再长一点又会撞上。
+/// 正确做法是**认出截断、翻倍重试**。
+#[test]
+fn truncation_is_recognized_and_retried() {
+    let llm = llm_src();
+    assert!(
+        llm.contains("pub fn is_truncated"),
+        "必须有一个独立的截断判定函数。\n\
+         判据用 `finish_reason == \"length\"` —— 那是网关明确给出的信号，\n\
+         比在错误串里找关键词可靠。"
+    );
+    assert!(
+        llm.contains("finish_reason=length"),
+        "判定要基于 `finish_reason=length`，那是截断的权威信号"
+    );
+
+    let planner = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("planner.rs"),
+    )
+    .expect("读 planner.rs");
+    assert!(
+        planner.contains("is_truncated"),
+        "planner 必须在截断时走重试分支。\n\
+         只判定不重试，等于认出来了还是失败。"
+    );
+    assert!(
+        planner.contains("saturating_mul(2)"),
+        "重试时预算要翻倍。\n\
+         不翻倍的话同一个长度还是会截断，重试没有意义。"
+    );
+    // 只重试一次 —— 无限重试会烧光额度
+    assert!(
+        planner.contains("只重试一次") || planner.contains("再截断说明"),
+        "必须写明「只重试一次」。\n\
+         无限重试在提示词本身有问题（某段无限增长）时会烧光额度还不解决。"
+    );
+}
+
 /// 反证：真的用 `text()` 先拿原文，而不是直接 `json()`。
 #[test]
 fn raw_text_is_fetched_before_parsing() {

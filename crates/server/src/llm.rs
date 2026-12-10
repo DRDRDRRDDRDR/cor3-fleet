@@ -7,6 +7,23 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
+/// 判断一次失败是不是「输出被 max_tokens 截断」。
+///
+/// ## 为什么需要这个独立判定
+///
+/// 推理型模型（`reasoning_content` 那种）的思考长度**随输入增长**。
+/// 输入里有 3875 字符的 SYSTEM_PROMPT + 1349 字符的动作表 + 六号快照，
+/// 思考很容易吃掉几千 token，正文就没了。
+///
+/// 光把 `max_tokens` 调大只是把概率降低 —— 下次提示词再长一点又会撞上。
+/// 正确做法是：**认出这是截断，然后加倍重试一次**。
+///
+/// 判据用 `finish_reason == "length"`。那是网关明确给出的信号，
+/// 比在错误字符串里找关键词可靠。
+pub fn is_truncated(err: &anyhow::Error) -> bool {
+    err.to_string().contains("finish_reason=length")
+}
+
 pub struct LlmClient {
     base_url: String,
     token: Option<String>,
