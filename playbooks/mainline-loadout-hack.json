@@ -1,0 +1,53 @@
+{
+  "note": "主线 Step10：把 Porter-lite r4 装上并 Power On，拿到 hackPower。\n\n## 背景（2026-12-10 真号实测）\n\nseq5 的 loadout 状态：\n\n  equippedSoftware: Cypher+ v1.4   类型 DECRYPT，computedPower 15\n  ownedSoftware:    Cypher+ v1.4、Porter-lite r4\n  resources.canBoot: true\n\n而 `__cor3AutoJobGetLoginStatus` 返回 `hackTools: []` ——\n**Porter-lite 在包里但没装上**，所以没有任何 HACK 能力。\n\n没有 HACK 能力就打不开受保护服务器（RM7-E1L2CT 防御率 7），\n也就解释不了「等待安全通道_」那个界面。\n\n## 攻略原文（mrsouer.com Act3）\n\n> Чтобы установить \"Porter-Lite r4\", нам нужно либо купить лучшее\n> оборудование, либо отключить CYPHER который мы устанавливали ранее.\n\n即：装 Porter-lite 必须先卸掉 Cypher —— 资源不够同时装两个。\n\n## 脚本做法\n\n1. 读一次 loadout，把当前状态记下来（id 要对得上）\n2. 卸掉 Cypher+（`__cor3UnequipSoftware`，参数是它的 moduleConfigId）\n3. 装上 Porter-lite（`__cor3EquipSoftware`）\n4. 再读一次 loadout，确认 equippedSoftware 变了、softwarePower 里出现 HACK\n\n## 为什么 in result 里要留两次快照\n\n「装了没有」不能靠「调用成功」判断 —— 那两个函数都只是发 WS 帧。\n只有对比前后两次 loadout 才算数。前后快照都留下来，\n人一眼能看出到底变没变。\n\n## 参数（调用时传，都有默认值）\n\n  unequipId  要卸的软件 id，默认 Cypher+ v1.4\n             （019d0b28-3af7-764a-9c73-32f00b7d2ef4）\n  equipId    要装的软件 id，默认 Porter-lite r4\n             （019d0b28-3af8-751d-b561-c70eadf72a26）\n\n**这两个 id 是 seq5 实测值。别的号要先读一次 loadout 拿自己的 id** ——\n同一件软件在不同账号下 id 相同（是市场配置 id），所以通常能直接复用。",
+  "steps": [
+    {
+      "do": "helper_call",
+      "fn": "__cor3RequestLoadout",
+      "args": [],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3UnequipSoftware",
+      "args": [
+        "${unequipId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 1200
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3EquipSoftware",
+      "args": [
+        "${equipId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 1200
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3RequestLoadout",
+      "args": [],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "loadout-换装后"
+    }
+  ],
+  "defaults": {
+    "unequipId": "019d0b28-3af7-764a-9c73-32f00b7d2ef4",
+    "equipId": "019d0b28-3af8-751d-b561-c70eadf72a26"
+  }
+}

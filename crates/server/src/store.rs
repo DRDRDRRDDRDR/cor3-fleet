@@ -1689,6 +1689,53 @@ impl Store {
                     "result": t.result, "evidence": t.evidence,
                 })).collect()
             };
+            // **每个号最近一次主线回执**，不受上面 50 条窗口限制。
+            //
+            // 为什么单独给：面板的「主线进度」区要回答「这个号现在卡在哪」，
+            // 而诊断任务（mainline-status）可能几十分钟前就跑完了 ——
+            // 之后调度器又塞了十几条 keep-alive / monitor，把 50 条窗口填满，
+            // 于是主线回执被挤出去，面板只能显示「—」。
+            //
+            // 那个「—」会让人以为「没跑过主线」，而实际是跑过、只是看不见。
+            // 这类「数据在，但看不见」比没数据更误导。
+            let mainline: Vec<Value> = {
+                let mut out = Vec::new();
+                // 按账号分组，各取一条最新的
+                let mut by_acc: std::collections::BTreeMap<&str, &TaskRow> =
+                    std::collections::BTreeMap::new();
+                for t in db.tasks.values() {
+                    let is_mainline_task = t.task.kind == cor3_common::TaskKind::Mainline
+                        || t.task.actions.iter().any(|a| {
+                            matches!(a, cor3_common::Action::Playbook { name, .. }
+                                     if name.starts_with("mainline"))
+                        });
+                    if !is_mainline_task {
+                        continue;
+                    }
+                    // 只要「有回执」的（result 非 null），跑失败的也要，它标明了卡点
+                    if t.result.is_null() {
+                        continue;
+                    }
+                    by_acc
+                        .entry(t.task.account.as_str())
+                        .and_modify(|old| {
+                            if t.created_at > old.created_at {
+                                *old = t;
+                            }
+                        })
+                        .or_insert(t);
+                }
+                for (alias, t) in by_acc {
+                    out.push(json!({
+                        "account": alias,
+                        "id": t.task.id,
+                        "state": t.state,
+                        "createdAt": t.created_at,
+                        "result": t.result,
+                    }));
+                }
+                out
+            };
             let events: Vec<Value> = db
                 .events
                 .iter()
@@ -1751,6 +1798,7 @@ impl Store {
                 "alertsCount": alerts.len(),
                 "alerts": alerts,
                 "tasks": tasks,
+                "mainline": mainline,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
             })

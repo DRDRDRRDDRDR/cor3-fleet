@@ -1,0 +1,63 @@
+{
+  "note": "主线诊断（WebSocket 版）：一次把「这个号主线走到哪」读全。\n\n## 为什么重写\n\n旧的 mainline-diagnose 只读界面（progress / versions / taskbar）。\n2026-12-10 实测证明那不够 —— 六个号的 `system-flow-progress`\n全是 `stage:os / completed:false`，从 2026-11-10 起一个字节没动，\n**这个键不是真正的剧情进度来源**。\n\n真正的进度在服务器的 WS 回执里：\n\n  network-map/get.map      → 哪些服务器已解锁、哪些可达、endpoint 是谁\n  sai/get.login.status     → 对某台服务器有没有访问权、hackPower 够不够\n  loadout/get.options      → 手上有什么软件、装了哪个、能算出多少 power\n  desktop 文件清单          → 剧情道具（KRVA_BB.png 之类）有没有到手\n\n## 这份脚本做什么\n\n全部只读，可以在六个号上随便跑：\n\n1. `get.map` —— 服务器拓扑与解锁状态\n2. `get.login.status` —— 对目标服（默认 RM7-E1L2CT）的访问状态\n3. `requestLoadout` —— 软件与算力\n4. 界面读数（taskbar / components / text）—— 界面卡在哪个应用上\n5. 截图\n\n## 判据（写给人看）\n\n  servers[].isAccessible = false 且 accessType = none\n    → 这台服还没解锁，要往前走剧情\n  loginStatus.activeAccesses 为空\n    → 连不上，缺访问权\n  loginStatus.hackTools 为空\n    → 没有 HACK 软件，打不开受保护服\n  loginStatus.hackTools[0].hackPower < serverDefenceRate\n    → 有工具但算力不够\n  loadout.equippedSoftware 是 DECRYPT 类\n    → 该换成 HACK 类了（见 mainline-loadout-hack）\n\n参数：`serverId` 要诊断的服务器，默认 RM7-E1L2CT。",
+  "steps": [
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetNetworkMap",
+      "args": [],
+      "waitFor": "COR3_WS_MAP_DATA",
+      "waitMs": 15000
+    },
+    {
+      "do": "wait",
+      "ms": 800
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 600
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3RequestLoadout",
+      "args": [],
+      "waitFor": "COR3_AUTOJOB_LOADOUT",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 600
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "url",
+        "progress",
+        "versions",
+        "taskbar",
+        "components"
+      ]
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "text"
+      ]
+    },
+    {
+      "do": "observe_shot",
+      "tag": "主线诊断"
+    }
+  ],
+  "defaults": {
+    "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0"
+  }
+}

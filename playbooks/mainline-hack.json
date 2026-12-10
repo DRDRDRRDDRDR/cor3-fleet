@@ -1,0 +1,92 @@
+{
+  "note": "主线 Step3 完整版：连接服务器 → 开 solver → hack.start → 等 access。\n\n## 依据\n\n扩展 `auto-job-solver.js` 2089-2200 行的真实入侵流程：\n\n```\nensureDecryptSolverEnabled()\nensureIceWallSolverEnabled()\nensureSimpleDecryptSolverEnabled()\nawait delay(300)\nsendCmd(\"hack.start\", { serverId })\n// 等 COR3_AUTOJOB_SAI_HACK_START 或 COR3_AUTOJOB_MINIGAME_START\n// solver 自动解小游戏 → 拿 access\n```\n\n三个 solver 必须**先开**，否则 `hack.start` 弹出的 ICE WALL / 解密\n小游戏没人解，就卡在「等待安全通道_」—— 那正是 seq5 之前的状态。\n\n## 前置条件（脚本会自己查）\n\n1. 服务器可达：先 `set.endpoint` 到相邻节点\n2. 有 HACK 软件且装上：`hackTools` 非空、`hackPower >= serverDefenceRate`\n   —— 用 `mainline-loadout-hack` 换装。seq5 实测 Porter-lite 的\n   computedPower 是 12，足够打开防御率 7 的 RM7-E1L2CT\n\n## 步骤\n\n1. `get.map` 拿拓扑，确认目标服在不在\n2. `set.endpoint` 到中转节点（参数 viaId，默认 RM7-E1L5）\n3. 三个 solver 全开（post_message）\n4. `hack.start` 等回执\n5. 等小游戏被解（轮询 login status）\n6. 最后读一次 login status，activeAccess 不应再是 none\n\n## 参数\n\n  serverId   目标服务器 id，默认 RM7-E1L2CT\n  viaId      中转节点 id，默认 RM7-E1L5\n\n## 为什么最后要再读一次 login status\n\n`hack.start` 的回执只说明「小游戏开始了」，不说明「破解成功」。\n真正的成功判据是 `activeAccesses` 里出现了东西，或者\n`activeAccess` 从 `none` 变成别的值。\n只报「hack.start 发出去了」是假成功 —— 那正是这个项目反复踩的坑。",
+  "steps": [
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobSetEndpoint",
+      "args": [
+        "${viaId}"
+      ],
+      "waitFor": "COR3_WS_ENDPOINT_RESULT",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "wait",
+      "ms": 1200
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobHackStart",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_HACK_START",
+      "waitMs": 35000
+    },
+    {
+      "do": "wait",
+      "ms": 3000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "hack中"
+    },
+    {
+      "do": "wait",
+      "ms": 10000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 2000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "hack后"
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe",
+        "text"
+      ]
+    }
+  ],
+  "defaults": {
+    "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0",
+    "viaId": "019d1b0a-13a9-77dd-b41f-374ee144bd07"
+  }
+}

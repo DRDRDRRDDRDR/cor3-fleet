@@ -90,6 +90,14 @@ word-break:break-all}
     <div id="ainotes" class="mono" style="margin-top:8px;color:#c9d1d9;white-space:pre-wrap"></div>
   </section>
   <section><h2>节点</h2><table id="nodes"></table></section>
+  <section>
+    <h2>主线进度</h2>
+    <div class="mono" style="color:#8b949e;margin-bottom:6px">
+      每号当前卡在哪一步。数据来自 <code>mainline-status</code> 脚本的回执，
+      以及最后一次失败任务的错误文本。
+    </div>
+    <table id="mainline"></table>
+  </section>
   <section><h2>账号</h2><table id="accounts"></table></section>
   <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
   <section><h2>脚本（跳过比例）</h2><div id="booksum" class="mono" style="color:#8b949e;margin-bottom:6px"></div><table id="books"></table></section>
@@ -341,8 +349,123 @@ async function load(){
         '<td><button class="mini" onclick="toggleFreeze(\''+esc(a.alias)+'\',\''+esc(a.nodeId)+'\',\''+esc(a.envId)+'\','+(a.frozen?0:1)+')">'+(a.frozen?'解冻':'冻结')+'</button></td></tr>';
     }).join('') : '<tr><td colspan="9" class="empty">还没有账号</td></tr>');
 
-  const wfs = data.workflows || [];
-  const pct = v => (v === null || v === undefined) ? '<span style="color:#8b949e">—</span>'
+  // ---- 主线进度 ----
+  //
+  // 数据来自两处，都不新造接口：
+  //   1. 每号最近一次主线任务的回执 —— 用 `data.mainline`，它**不受 tasks
+  //      50 条窗口限制**（诊断任务可能几十分钟前就跑完，之后调度器塞十几条
+  //      keep-alive 把窗口填满，回执会被挤出去，面板显示「—」看着像没跑过）
+  //   2. 每号最近一次失败任务的错误文本（判「卡在哪一步」最准）
+  //
+  // 为什么不用 `system-flow-progress`：2026-12-10 实测六个号全是
+  // `stage:os / completed:false`，从 11-10 起一个字节没动 —— 那个键不是真进度。
+  const mlTasks = (data.mainline && data.mainline.length ? data.mainline : tasks) || [];
+  const mlMap = {};
+  mlTasks.forEach(t => {
+    if (!t || !t.account) return;
+    const prev = mlMap[t.account];
+    if (!prev || (t.createdAt || 0) >= (prev.createdAt || 0)) mlMap[t.account] = t;
+  });
+
+  const ml = accs.map(a => {
+    const diag = mlMap[a.alias] || null;
+    const lastFail = (tasks || [])
+      .filter(t => t.account === a.alias && t.state && t.state !== 'done')
+      .slice(-1)[0];
+
+    // 面板从 `COR3_*` 名下取回执，不靠数组顺序。
+    //
+    // 2026-12-10 实测：`get.login.status` 与 `loadout` 两份回执都只有 `data`，
+    // 靠「累积成数组再取最后一个」根本分不清哪个是哪个 ——
+    // 面板一度把 loadout 当成登录状态，于是 hackPower 永远显示「—」。
+    //
+    // 现在按 `type` 分名存放，直接按名字取。
+    const receipt = (r, name) => {
+      if (!r) return null;
+      const v = r[name];
+      if (!v) return null;
+      return Array.isArray(v) ? v[v.length - 1] : v;
+    };
+    const loginR = receipt(diag && diag.result, 'COR3_AUTOJOB_SAI_LOGIN_STATUS');
+    const mapR = receipt(diag && diag.result, 'COR3_WS_MAP_DATA');
+    const loadoutR = receipt(diag && diag.result, 'COR3_AUTOJOB_LOADOUT');
+
+    // servers 在 get.map 回执的 `data.servers` 里
+    let servers = null;
+    if (mapR) {
+      const s = mapR.servers || (mapR.data && mapR.data.servers);
+      if (Array.isArray(s)) servers = s;
+    }
+    // 兼容老格式（直接读顶层 servers）
+    if (!servers && Array.isArray(diag && diag.result && diag.result.servers)) {
+      const s = diag.result.servers;
+      if (s.length && s[0] && s[0].serverName) servers = s;
+    }
+
+    const login = loginR ? (loginR.data || loginR) : null;
+    const loadout = loadoutR ? (loadoutR.data || loadoutR) : null;
+
+    // 目标服状态
+    let target = '—';
+    if (Array.isArray(servers)) {
+      const t = servers.find(s => s && s.serverName === 'RM7-E1L2CT');
+      if (t) target = t.isAccessible ? '已解锁' : (t.isReachable ? '可达未解锁' : '不可达');
+    }
+
+    // hackPower vs 防御率
+    let power = '—';
+    if (login && Array.isArray(login.hackTools)) {
+      const p = login.hackTools.length ? (login.hackTools[0].hackPower || 0) : 0;
+      const need = login.serverDefenceRate || 0;
+      power = p + ' / ' + need + (need > 0 ? (p >= need ? ' ✓' : ' ✗') : '');
+    }
+
+    // 卡在哪：优先看**最近一次失败**的错误，但如果是主线回执已经成功，
+    // 就用回执里的实际卡点（更有价值）。
+    //
+    // 第一版只看 lastFail，于是 seq5 跑完 mainline-status 之后
+    // 面板还显示几小时前那条 DesktopOptions 的旧错误 ——
+    // 那条错误早已被修掉，显示它等于误导。
+    let stuck = '—', cls = '';
+    if (diag && diag.state === 'done') {
+      // 主线回执成功：从回执里判真正卡在哪
+      if (servers) {
+        const t = servers.find(s => s && s.serverName === 'RM7-E1L2CT');
+        if (t && t.isAccessible) {
+          stuck = 'RM7-E1L2CT 已解锁'; cls = 'ok';
+        }
+      }
+      if (login && Array.isArray(login.hackTools) && login.hackTools.length === 0) {
+        stuck = '没有 HACK 软件：去 Loadout 装 Porter-lite';
+        cls = 'warn';
+      } else if (login && login.activeAccess === 'none') {
+        stuck = '有工具但没访问权：跑 mainline-hack';
+        cls = 'warn';
+      }
+      if (stuck === '—') stuck = '回执正常，等待下一步';
+    } else if (lastFail && lastFail.result && lastFail.result.error) {
+      const e = String(lastFail.result.error);
+      stuck = e.split('\n')[0].slice(0, 60);
+      cls = 'bad';
+    } else if (a.state === 'blocked') {
+      stuck = '账号被 blocked，等执行 agent 判类型'; cls = 'warn';
+    } else {
+      stuck = '空闲，没在跑主线';
+    }
+
+    return { alias: a.alias, state: a.state, target, power, stuck, cls };
+  });
+
+  $('mainline').innerHTML = '<tr><th>账号</th><th>状态</th><th>RM7-E1L2CT</th><th>hackPower / 防御率</th><th>卡在哪</th></tr>' +
+    (ml.length ? ml.map(m =>
+      '<tr><td class="mono">' + esc(m.alias) + '</td>' +
+      '<td class="' + sc(m.state) + '">' + esc(m.state) + '</td>' +
+      '<td>' + esc(m.target) + '</td>' +
+      '<td class="mono">' + esc(m.power) + '</td>' +
+      '<td class="mono ' + m.cls + '">' + esc(m.stuck) + '</td></tr>'
+    ).join('') : '<tr><td colspan="5" class="empty">还没有账号</td></tr>');
+
+  const wfs = data.workflows || [];  const pct = v => (v === null || v === undefined) ? '<span style="color:#8b949e">—</span>'
     : '<span class="'+(v>=80?'ok':(v>=50?'warn':'bad'))+'">'+v+'%</span>';
   const dur = s => (s === null || s === undefined) ? '—' : (s >= 90 ? Math.round(s/60)+' 分' : s+' 秒');
   const wfCell = (v, cls) => '<td'+(cls?' class="'+cls+'"':'')+'>'+(v===null||v===undefined?'—':v)+'</td>';

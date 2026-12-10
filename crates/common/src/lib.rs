@@ -1017,6 +1017,26 @@ pub struct PlaybookFile {
     pub note: Option<String>,
     /// 待现场核实的函数名（`__cor3*`）。非空 = 这份脚本还没验过，总管不派。
     pub pending: Vec<String>,
+    /// 参数默认值。调用方没给的 `${名字}` 用这里补上。
+    ///
+    /// ## 为什么需要它（2026-12-10 实测）
+    ///
+    /// `fill_args` 的规则是「取不到参数就整步跳过」—— 那个设计本身没问题，
+    /// 一份脚本能当两份用。但它有个致命后果：
+    ///
+    /// 总管派任务时往往只写 `{"do":"playbook","name":"mainline-hack"}`
+    /// 不带 args。于是 `${serverId}` 取不到，**12 步全跳过**，
+    /// 任务报 done 而一步都没跑。面板上显示成：
+    ///
+    /// > mainline-hack（seq1、seq5）连续 3 次在跳：12 步全跳过
+    ///
+    /// 而错误信息说「多半是总管没把 ${参数} 填进 args」—— 那是在让读日志的人
+    /// 去猜到底填什么。主线服务器 id 是固定的（RM7-E1L2CT 永远是那一串 UUID），
+    /// 完全没有「每次都得现给」的理由。
+    ///
+    /// 有了 `defaults`，脚本可以说「你不给就按这个来」，
+    /// 同时保留「给了就覆盖」的灵活性。
+    pub defaults: serde_json::Map<String, Value>,
     /// 展开后的动作序列。
     pub steps: Vec<Action>,
 }
@@ -1046,14 +1066,31 @@ pub const NOTE_MAX_CHARS: usize = 400;
 ///   （那种备注会一直挂着，让人以为「还没验过」，其实早就验过了）。
 pub fn parse_playbook(raw: &str, policy: &GuardPolicy) -> Result<PlaybookFile, String> {
     let value: Value = serde_json::from_str(raw).map_err(|e| format!("解析失败：{e}"))?;
-    let (note, pending, steps_value) = split_playbook(value)?;
+    let (note, pending, steps_value, defaults_value) = split_playbook(value)?;
     let steps = validate_steps(steps_value, policy)?;
     check_pending(&pending, &steps)?;
 
     let note = note.map(|n| n.chars().take(NOTE_MAX_CHARS).collect::<String>());
+    // defaults 的键必须是合法参数名（只允许字母数字下划线），
+    // 否则 `fill_args` 里拼 `${名字}` 会拼出认不出的东西。
+    let defaults = match defaults_value {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(m) => {
+            for k in m.keys() {
+                if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(format!(
+                        "defaults 里的参数名不合法：{k}（只允许字母、数字、下划线）"
+                    ));
+                }
+            }
+            m
+        }
+        _ => unreachable!("split_playbook 已经保证是对象或 null"),
+    };
     Ok(PlaybookFile {
         note,
         pending,
+        defaults,
         steps,
     })
 }
@@ -1068,10 +1105,10 @@ pub fn validate_playbook(raw: &str, policy: &GuardPolicy) -> Result<Vec<Action>,
 /// 手写 `Value` 而不是 `#[serde(untagged)]`：untagged 认不出来时只会说
 /// 「data did not match any variant」，脚本里少个括号也看不出是哪一条——这个仓库的
 /// 报错是要能直接照着改的。
-fn split_playbook(value: Value) -> Result<(Option<String>, Vec<String>, Value), String> {
+fn split_playbook(value: Value) -> Result<(Option<String>, Vec<String>, Value, Value), String> {
     let Value::Object(mut map) = value else {
         if value.is_array() {
-            return Ok((None, Vec::new(), value));
+            return Ok((None, Vec::new(), value, Value::Null));
         }
         return Err("脚本必须是动作数组，或 {note, pending, steps} 对象".into());
     };
@@ -1113,12 +1150,25 @@ fn split_playbook(value: Value) -> Result<(Option<String>, Vec<String>, Value), 
         Some(_) => return Err("pending 必须是字符串数组".into()),
     };
 
+    // `defaults`：参数默认值。调用方没给的 `${名字}` 用它补上。
+    //
+    // 为什么需要：`fill_args` 的规则是「取不到参数就整步跳过」。
+    // 总管派任务时往往只写 `{"do":"playbook","name":"mainline-hack"}` 不带 args，
+    // 于是 `${serverId}` 全取不到、**12 步全跳过**，任务报 done 而一步没跑。
+    //
+    // 而主线服务器 id 是固定的，没有「每次都得现给」的理由。
+    let defaults = match map.remove("defaults") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err("defaults 必须是对象（{\"参数名\": 值}）".into()),
+    };
+
     if let Some(extra) = map.keys().next() {
         return Err(format!(
-            "脚本里有认不出的字段：{extra}（只认 note / pending / steps）"
+            "脚本里有认不出的字段：{extra}（只认 note / pending / steps / defaults）"
         ));
     }
-    Ok((note, pending, steps))
+    Ok((note, pending, steps, defaults))
 }
 
 fn validate_steps(value: Value, policy: &GuardPolicy) -> Result<Vec<Action>, String> {

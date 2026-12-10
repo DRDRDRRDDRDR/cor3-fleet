@@ -302,6 +302,59 @@ fn helper_receipt_is_collected_into_task_result() {
     );
 }
 
+/// 同名回执字段不能互相覆盖。
+///
+/// ## 这条守的是哪个 bug
+///
+/// 一份诊断脚本里连着两次 `helper_call`（`get.login.status` + `get.map`），
+/// 两份回执都有 `data` 字段。原来的实现是 `observed.insert(k, val)`——
+/// 后一个直接把前一个盖掉，result 里只剩服务器拓扑，
+/// 登录状态（hackTools / activeAccess）一个字都没留下。
+///
+/// 那种丢失极难发现：任务 done、字段看着齐全、只是内容不全。
+/// 而「换装前后」「hack 前后」这类判断恰恰需要**两份读数都在**。
+///
+/// ## 修法的演进（这段历史要留着）
+///
+/// 第一版：所有同名键都累积成数组。
+/// 问题：`servers` 自己就是数组（一次 get.map 返回 17 个服务器），
+/// 被当成「重复」又 push 一次，面板 `find` 直接崩。
+///
+/// 第二版（现在）：回执里带 `type` 时按 `type` 分名存放 ——
+/// `COR3_WS_MAP_DATA`、`COR3_AUTOJOB_SAI_LOGIN_STATUS` 各占一个键。
+/// 这比数组顺序可靠得多：那个 `type` 字段本来就是扩展用来区分的。
+/// 同名的读多次才累积成数组。
+#[test]
+fn repeated_reading_keys_become_an_array() {
+    let src = read("executor.rs");
+    let Some(at) = src.find("fn collect_reading(") else {
+        panic!("找不到 collect_reading");
+    };
+    // 取 function body 要够长：`collect_reading` 有 70 多行，
+    // 2400 个字符截不到后面的累积逻辑，断言会在截断处误判红。
+    let body: String = src[at..].chars().take(6000).collect();
+
+    // 按 type 分名：这是主要修法
+    assert!(
+        body.contains(r#"starts_with("COR3_")"#),
+        "必须按回执里的 `type` 分名存放。\n\
+         两份回执都有 `data` 字段时，靠数组顺序分不清哪个是 loadout、\
+         哪个是登录状态 —— 第一版就这么错过，面板把 loadout 当成登录状态，\
+         hackPower 永远显示「—」。\n实际函数体：\n{body}"
+    );
+
+    // 同名读多次要累积
+    assert!(
+        body.contains("is_array") && body.contains("as_array_mut"),
+        "同名回执读多次时必须累积成数组，不能覆盖。\n\
+         「hack 前后各读一次」正需要两份都在。\n实际：\n{body}"
+    );
+    assert!(
+        body.contains("json!([first,"),
+        "第一次重复时要把「旧值 + 新值」都留下，不能只留新的。\n实际：\n{body}"
+    );
+}
+
 #[test]
 fn helper_arm_slicing_works() {
     let src = read("executor.rs");

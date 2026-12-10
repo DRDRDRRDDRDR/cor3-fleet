@@ -1,24 +1,49 @@
 {
   "note": "主线 ACT3 Step3（WebSocket 版）：把某个服务器设为当前端点并等回执确认。\n\n## 为什么不用点界面\n\n2026-12-10 读扩展源码 content-early.js 时发现的架构事实：\n\n整条主线在扩展里**全部是 WebSocket 协议**，界面只是它的显示层：\n\n  __cor3AutoJobSetEndpoint(serverId)   → network-map / set.endpoint\n  __cor3AutoJobGetNetworkMap()         → network-map / get.map\n  __cor3AutoJobGetLoginStatus(serverId)→ sai / get.login.status\n  __cor3AutoJobLoginWithAccess(sid,id) → sai / login.with-access\n  __cor3AutoJobHackStart(serverId)     → sai / hack.start\n  __cor3AutoJobGetFiles(serverId)      → sai / get.files\n  __cor3AutoJobFileDownload(sid,fid)   → sai / file.download\n  __cor3AutoJobTransitAdd(sid,ip,desc) → sai / transit.add\n  __cor3AutoJobDecryptFile(fileId)     → desktop / decrypt.file\n\n而点界面那条路有三道坑：\n  1. 搜索框是 32x32 的 div，被左侧 ServerInfoPanel 盖住，真实鼠标点不到\n  2. 就算点到了，它只是个 div，focus() 对它无效，打不进字\n  3. 星图节点坐标随缩放平移变化，按坐标点极不稳定\n\n走 WS 一个坑都没有，而且**有回执**。\n\n## 回执怎么确认\n\n扩展收到 WS 结果后会 postMessage：\n  { type: \"COR3_WS_ENDPOINT_RESULT\", success, data, error, serverId }\n\n所以 helper_call 带 waitFor，等这一条。超时或回执里带 error 都报失败。\n这是关键 —— 之前的版本调用返回 undefined 就报 done，访问权限其实还是「否」。\n\n## 参数\n\n  serverId  服务器 UUID。RM7-E1L2CT 是 019d53aa-5101-7f08-b3dd-378b0ddcf7d0\n            （这个名字到 id 的对应关系在 __cor3ServerTypeMap 里，\n             用 observe_page fields:[\"versions\"] 可以读到）\n\n## 验证\n\n最后一步读 probe，看 PanelStatusRowAccessValue 是否从「否」变「是」。\n",
-
   "steps": [
-    { "do": "observe_page", "fields": ["url"] },
-
-    { "do": "helper_call",
+    {
+      "do": "observe_page",
+      "fields": [
+        "url"
+      ]
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobGetNetworkMap",
       "args": [],
       "waitFor": "COR3_WS_MAP_DATA",
-      "waitMs": 15000 },
-    { "do": "wait", "ms": 800 },
-
-    { "do": "helper_call",
+      "waitMs": 15000
+    },
+    {
+      "do": "wait",
+      "ms": 800
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobSetEndpoint",
-      "args": ["${serverId}"],
+      "args": [
+        "${serverId}"
+      ],
       "waitFor": "COR3_WS_ENDPOINT_RESULT",
-      "waitMs": 20000 },
-    { "do": "wait", "ms": 1500 },
-
-    { "do": "observe_shot", "tag": "连接后" },
-    { "do": "observe_page", "fields": ["probe", "text"] }
-  ]
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "observe_shot",
+      "tag": "连接后"
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe",
+        "text"
+      ]
+    }
+  ],
+  "defaults": {
+    "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0"
+  }
 }

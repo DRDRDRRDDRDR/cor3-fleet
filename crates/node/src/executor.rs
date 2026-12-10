@@ -1293,9 +1293,37 @@ impl Executor {
                 let raw = std::fs::read_to_string(&path)
                     .with_context(|| format!("找不到脚本 {}", path.display()))?;
                 // 和 --check 同一套规则：动作红线、空脚本、脚本套脚本，在执行第一步之前就拒
-                let steps =
-                    cor3_common::validate_playbook(&raw, &cor3_common::GuardPolicy::default())
-                        .map_err(|e| anyhow!("脚本 {name} 不合规：{e}"))?;
+                let book = cor3_common::parse_playbook(&raw, &cor3_common::GuardPolicy::default())
+                    .map_err(|e| anyhow!("脚本 {name} 不合规：{e}"))?;
+                let steps = book.steps;
+                // **调用方给的 args 覆盖脚本的 defaults。**
+                //
+                // 2026-12-10 实测：总管派任务时往往只写
+                // `{"do":"playbook","name":"mainline-hack"}` 不带 args，
+                // 于是 `${serverId}` 全取不到、12 步全跳过 —— 任务报 done 而一步没跑。
+                // 面板上显示成「连续 3 次在跳：12 步全跳过」。
+                //
+                // 主线服务器 id 是固定的（RM7-E1L2CT 永远是那一串 UUID），
+                // 没有「每次都得现给」的理由。脚本里写死默认值，
+                // 调用方要给就给、不给就用默认。
+                let args = {
+                    let mut merged = serde_json::Map::new();
+                    for (k, v) in &book.defaults {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    // 调用方给的覆盖默认值
+                    match args {
+                        Value::Object(m) => {
+                            for (k, v) in m {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        Value::Null => {}
+                        _ => {}
+                    }
+                    Value::Object(merged)
+                };
+
                 // 先占一个位置，边跑边填：中途出错时这条统计也不丢，
                 // 回执里能看出卡在哪个脚本、已经跑了几步。
                 let slot = books.len();
@@ -1305,11 +1333,11 @@ impl Executor {
                     skipped: 0,
                     // 先存快照再跑：中途失败时这份快照也得留下，
                     // 否则「跑了一半失败」的任务同样查不出参数对不对。
-                    args: cor3_common::args_snapshot(args),
+                    args: cor3_common::args_snapshot(&args),
                 });
                 for (i, step) in steps.iter().enumerate() {
                     // 参数没给全的步骤直接跳过，脚本里不用写条件分支
-                    let Some(step) = cor3_common::fill_args(step, args)
+                    let Some(step) = cor3_common::fill_args(step, &args)
                         .with_context(|| format!("脚本 {name} 第 {i} 步的参数填不进去"))?
                     else {
                         books[slot].skipped += 1;
@@ -2018,9 +2046,77 @@ fn collect_reading(action: &Action, note: &str, observed: &mut serde_json::Map<S
     if !worth {
         return;
     }
-    if let Some(obj) = parse_step_output(note).and_then(|v| v.as_object().cloned()) {
-        for (k, val) in obj {
-            observed.insert(k, val);
+    let Some(obj) = parse_step_output(note).and_then(|v| v.as_object().cloned()) else {
+        return;
+    };
+
+    // **回执本身带 `type` 时，用它做前缀。**
+    //
+    // 2026-12-10 实测：`get.login.status` 和 `loadout` 两份回执
+    // 都只有 `data` 一个字段，靠累积成数组也分不清哪个是哪个。
+    // 而回执里的 `type`（`COR3_AUTOJOB_SAI_LOGIN_STATUS` /
+    // `COR3_AUTOJOB_LOADOUT`）本来就是用来区分的 —— 它是扩展自己写的。
+    //
+    // 所以：有 `type` 时把整份回执挂到 `type` 名下，
+    // 形如 `{"COR3_AUTOJOB_SAI_LOGIN_STATUS": {...}}`。
+    // 这样面板/脚本可以按名字直接取，不用猜数组顺序。
+    //
+    // 没有 `type` 的（`observe_page` 的 probe / versions 之类）保持原样，
+    // 它们本来就只有一个来源。
+    if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+        if kind.starts_with("COR3_") {
+            let kind = kind.to_string();
+            let whole = Value::Object(obj);
+            match observed.get_mut(&kind) {
+                None => {
+                    observed.insert(kind, whole);
+                }
+                Some(existing) => {
+                    // 同名回执读多次（比如 hack 前后各读一次）时累积成数组，
+                    // 那正是「前后对比」需要的东西。
+                    if let Some(arr) = existing.as_array_mut() {
+                        arr.push(whole);
+                    } else {
+                        let first = existing.clone();
+                        *existing = serde_json::json!([first, whole]);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    for (k, val) in obj {
+        // **同名键不能直接覆盖，要留成数组。**
+        //
+        // 2026-12-10 实测：一份诊断脚本里连着两次 `helper_call` ——
+        // `get.login.status` 和 `get.map`。两份回执都有 `data` 字段，
+        // 后一个把前一个盖掉了，于是 result 里只剩服务器拓扑，
+        // 登录状态（hackTools / activeAccess）一个字都没留下。
+        //
+        // 那种丢失极难发现：任务 done、字段看着齐全、只是内容不全。
+        //
+        // 现在的做法：
+        //   - 第一次出现，直接放
+        //   - 第二次出现同名键，把它变成数组 `[旧, 新]`
+        //   - 第三次往后，追加进数组
+        //
+        // 这样「两次读数的差异」也能一眼看出来（对比数组两个元素），
+        // 那正是「换装前后」「hack 前后」这类判断需要的。
+        match observed.get_mut(&k) {
+            None => {
+                observed.insert(k, val);
+            }
+            Some(existing) => {
+                if existing.is_array() {
+                    if let Some(arr) = existing.as_array_mut() {
+                        arr.push(val);
+                    }
+                } else {
+                    let first = existing.clone();
+                    *existing = serde_json::json!([first, val]);
+                }
+            }
         }
     }
 }
