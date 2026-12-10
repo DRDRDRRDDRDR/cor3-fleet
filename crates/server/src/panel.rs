@@ -95,6 +95,7 @@ word-break:break-all}
     <div class="mono" style="color:#8b949e;margin-bottom:6px">
       每号当前卡在哪一步。数据来自 <code>mainline-status</code> 脚本的回执，
       以及最后一次失败任务的错误文本。
+      <b>剧情进度</b>那一列是面板右上角 <code>[n/400]</code> 的分子 —— 它才是真进度。
     </div>
     <table id="mainline"></table>
   </section>
@@ -369,6 +370,36 @@ async function load(){
   // `stage:os / completed:false`，从 11-10 起一个字节没动 —— 那个键不是真进度。
   const mlTasks = (data.mainline && data.mainline.length ? data.mainline : tasks) || [];
   const mlMap = {};
+
+  // 剧情进度：面板右上角 `[305/400]` 的分子。
+  //
+  // 来源是 `accounts[].lastStatus.raw`（`observe_status` 的读数），
+  // **不是** `mainline` 的 result —— 那个字段现在可能混着
+  // `flowStage` 的 JSON 对象，形状不一样。
+  //
+  // 2026-12-11 修：原来这里读错了字段，于是面板显示 `(stage 数据)`
+  // 而不是真实数字，看的人根本不知道剧情推进了没有。
+  const progressCell = alias => {
+    const a = (accs || []).find(x => x.alias === alias);
+    // 后端给的是扁平字段 `statusRaw`（不是 lastStatus.raw）。
+    //
+    // 2026-12-11 修：第一版写的是 `a.lastStatus.raw`，但 overview 的
+    // accounts[] 里根本没有 lastStatus 这个嵌套对象 —— 只有扁平的
+    // credits / renown / statusAt。于是整列显示「—」，
+    // 而「剧情进度」恰恰是验收指标，不能看不见。
+    const raw = a && a.statusRaw;
+    if (!raw) return '<span style="color:#8b949e">—</span>';
+    // raw 里有 "progress":"305","total":"400"
+    const m = String(raw).match(/"progress":"?(\d+)"?/);
+    const t = String(raw).match(/"total":"?(\d+)"?/);
+    if (!m) return '<span style="color:#8b949e">—</span>';
+    const n = parseInt(m[1], 10);
+    const tot = t ? parseInt(t[1], 10) : 0;
+    // 进度涨不涨是验收指标，所以给个颜色：有数字就绿，0 就灰
+    const cls = n > 0 ? 'ok' : '';
+    return '<span class="' + cls + '">' + n + (tot ? '/' + tot : '') + '</span>';
+  };
+
   mlTasks.forEach(t => {
     if (!t || !t.account) return;
     const prev = mlMap[t.account];
@@ -519,17 +550,18 @@ async function load(){
       stuck = '空闲，没在跑主线';
     }
 
-    return { alias: a.alias, state: a.state, target, power, stuck, cls };
+    return { alias: a.alias, state: a.state, target, power, stuck, cls, prog: progressCell(a.alias) };
   });
 
-  $('mainline').innerHTML = '<tr><th>账号</th><th>状态</th><th>RM7-E1L2CT</th><th>hackPower / 防御率</th><th>卡在哪</th></tr>' +
+  $('mainline').innerHTML = '<tr><th>账号</th><th>状态</th><th>剧情进度</th><th>RM7-E1L2CT</th><th>hackPower / 防御率</th><th>卡在哪</th></tr>' +
     (ml.length ? ml.map(m =>
       '<tr><td class="mono">' + esc(m.alias) + '</td>' +
       '<td class="' + sc(m.state) + '">' + esc(m.state) + '</td>' +
+      '<td class="mono">' + m.prog + '</td>' +
       '<td>' + esc(m.target) + '</td>' +
       '<td class="mono">' + esc(m.power) + '</td>' +
       '<td class="mono ' + m.cls + '">' + esc(m.stuck) + '</td></tr>'
-    ).join('') : '<tr><td colspan="5" class="empty">还没有账号</td></tr>');
+    ).join('') : '<tr><td colspan="6" class="empty">还没有账号</td></tr>');
 
   // ---- 操作记忆 ----
   //

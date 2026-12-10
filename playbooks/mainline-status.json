@@ -40,7 +40,7 @@
       "do": "observe_page",
       "fields": [
         "url",
-        "progress",
+        "flowStage",
         "versions",
         "taskbar",
         "components"

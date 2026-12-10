@@ -1907,6 +1907,13 @@ impl Store {
                             "credits": a.last_status.as_ref().map(|s| s.credits),
                             "renown": a.last_status.as_ref().map(|s| s.renown),
                             "statusAt": a.last_status.as_ref().map(|s| s.at),
+                            // 面板的「剧情进度」列要 `[305/400]` 里的分子。
+                            //
+                            // 那个数字不在 credits/renown 里，只能从
+                            // `last_status.raw`（面板右上角的原始文本）里抠。
+                            // 不暴露 raw 的话前端只能显示「—」——
+                            // 而「剧情进度」恰恰是验收指标，不能看不见。
+                            "statusRaw": a.last_status.as_ref().map(|s| s.raw.clone()),
                             "todayDelta": today,
                             "lastTask": last.map(|t| json!({
                                 "id": t.task.id, "kind": t.task.kind,

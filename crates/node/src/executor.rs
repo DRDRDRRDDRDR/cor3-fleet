@@ -1659,9 +1659,9 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 14] = [
+const OBSERVE_FIELDS: [&str; 15] = [
     "url",
-    "progress",
+    "flowStage",
     "helper",
     "text",
     "functions",
@@ -1684,6 +1684,26 @@ const OBSERVE_FIELDS: [&str; 14] = [
     // 光看 DOM 只知道某个坐标上有别的东西，看不出那是哪个窗口、多大、在哪儿。
     // 这个字段按 z 序把当前所有可见的应用窗口列出来，一眼能看出谁在最上面。
     "foreground",
+    // `observe_page` 里那个 localStorage 的 stage 数据。
+    //
+    // **改名前叫 `progress`，那是个真 bug（2026-12-11 发现）**：
+    //
+    // 两个不同的东西共用了同一个字段名：
+    //
+    // | 来源 | `progress` 是什么 |
+    // |---|---|
+    // | `observe_status` | 面板右上角 `[305/400]` 的分子，**数字** |
+    // | `observe_page fields:["progress"]` | `localStorage['system-flow-progress']`，**JSON 对象** |
+    //
+    // 后果：
+    // - `expect: {"metric":"progress","op":">=","than":25}` 读到的是
+    //   `{"sv2":{"stage":"os",...}}`，比较必然失败，判定永远「无法判定」
+    // - 面板「主线进度」区显示 `(stage 数据)` 而不是真实数字
+    // - 总管看到一堆形状不同的东西，判断混乱
+    //
+    // 现在分开命名：`progress` 归 `observe_status`（数字），
+    // `flowStage` 归 `observe_page`（stage JSON）。
+    "flowStage",
     // 关键组件的读数与命中诊断。
     "probe",
     // `components` 是 2026-12-09 加的：`ui_components` 有 120 条上限，
@@ -1701,7 +1721,9 @@ const OBSERVE_FIELDS: [&str; 14] = [
 fn observe_expr(field: &str) -> Option<&'static str> {
     Some(match field {
         "url" | "location.href" => "location.href",
-        "progress" => "localStorage.getItem('system-flow-progress') || ''",
+        // 改名过：原来也叫 `progress`，和 `observe_status` 的数字撞名。
+        // 详见 OBSERVE_FIELDS 里 flowStage 的注释。
+        "flowStage" => "localStorage.getItem('system-flow-progress') || ''",
         "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length",
         "text" => "document.body ? document.body.innerText.slice(0,20000) : ''",
         // 页面上所有和 cor3 有关的全局名字，用来核对脚本里的函数名是否有对得上的

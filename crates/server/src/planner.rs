@@ -73,7 +73,9 @@ const SYSTEM_PROMPT: &str = r#"你是六个游戏账号的任务规划器。你�
 
 判断一个号走到哪、下一步做什么，按这个顺序读：
 
-1. `observe_page fields:["progress"]` → `system-flow-progress` 的 stage。
+1. `observe_page fields:["flowStage"]` → `system-flow-progress` 的 stage。
+   （**注意**：这个字段原来叫 `progress`，和 `observe_status` 的 `[n/400]` 数字撞名，
+   已于 2026-12-11 改名 —— 别再用旧名，会拿不到东西。）
    **注意：这个键在多数号上一直停在 `{"sv2":{"stage":"os","completed":false}}`，
    不可靠。别只靠它判断。**
 2. `observe_page fields:["versions"]` → `__cor3SystemVersion`。
