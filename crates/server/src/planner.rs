@@ -191,29 +191,94 @@ pub async fn run_once(st: &Arc<AppState>) -> Result<Value> {
 async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     let snapshot = st.store.snapshot_for_planner();
     let playbooks = st.playbook_names();
+
+    // **操作记忆**：别的号（或本号早先）在这些节点上试过什么、结果如何。
+    //
+    // 这一条是「重复造轮子」的解药。原来总管只看当前快照，
+    // 没有任何跨账号/跨轮的历史，于是：
+    //   seq1 花 20 分钟发现「先点 NETWORK_MAP 再按 E」不对
+    //   seq3 再花 20 分钟发现同一件事
+    //   seq5 又来一遍
+    //
+    // 记忆按「剧情节点」存（`mainline-hack/RM7-E1L2CT`），不按账号 ——
+    // 这样 seq1 学到的 seq5 能直接用。
+    let lessons = st.store.lessons_for_planner(20);
+    let lessons_text = if lessons.is_empty() {
+        "（还没有任何操作记忆。这是头几轮，放心试，结果会自动记下来）".to_string()
+    } else {
+        lessons
+            .iter()
+            .map(|l| {
+                let who = if l.tried_by.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", l.tried_by.join(","))
+                };
+                if l.ok {
+                    format!(
+                        "- ✅ {} 走通过（{} 次{}）。别再摸索，直接照做。",
+                        l.node, l.attempts, who
+                    )
+                } else {
+                    format!(
+                        "- ❌ {} 失败 {} 次{}：{}",
+                        l.node,
+                        l.attempts,
+                        who,
+                        l.why.as_deref().unwrap_or("（没留下原因）")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let user = format!(
         "目标：**推进剧情**，不是刷钱。\n\
          判断进度的唯一依据是剧情节点（system-flow-progress 的 stage、__cor3SystemVersion、\n\
-         [n/200] 这种主线进度、任务要求的剧情物），不是余额。\n\
+         [n/400] 这种主线进度、任务要求的剧情物），不是余额。\n\
          不要在任何支线任务（佣兵、远征、单纯刷市场卖货）上浪费时间；\n\
          只有主线明确卡在缺钱或缺装备时才做，并在 notes 写明卡在哪一步、需要多少。\n\
-         可用动作：{}\n\
-         可用脚本：{}\n\
-         当前现状：{}\n\
+         \n\
+         ## 操作记忆（别的号试过什么，别重复造轮子）\n\
+         {lessons_text}\n\
+         \n\
+         **用法**：\n\
+         - 标 ❌ 的路不要再派同样的动作；换个思路，或者在 notes 里写清「这条已证明不通，需要什么新条件」\n\
+         - 标 ✅ 的路直接照做，不要重新摸索\n\
+         - 某条已失败 2 次以上还派第三次，等于浪费一轮额度\n\
+         \n\
+         可用动作：{catalog}\n\
+         可用脚本：{playbooks}\n\
+         当前现状：{snapshot}\n\
          本轮限制：只允许 daily、market、mainline、observe 四种类型；每个账号最多一个任务。",
-        action_catalog(),
-        if playbooks.is_empty() {
+        lessons_text = lessons_text,
+        catalog = action_catalog(),
+        playbooks = if playbooks.is_empty() {
             "（没有已验证的脚本。只能靠 ui_click / helper_call / terminal_cmd 直接做主线动作）"
                 .to_string()
         } else {
             playbooks.join(", ")
         },
-        snapshot
+        snapshot = snapshot
     );
 
     let req = json!({
         "model": st.planner_model,
         "temperature": 0.2,
+        // **必须显式给 max_tokens，否则网关的默认值会把输出截断。**
+        //
+        // 2026-12-11 实测：总管连续失败，`lastError` 里是
+        //   「总管输出不是合法的 JSON：{"decisions":[{"account":"seq2",... "name":"m」
+        // —— 停在 `"name":"m`，明显是被切断了。
+        //
+        // 六个号各一条决策、每条带 reason + 2~3 个动作，很容易超过网关默认值
+        // （很多实现默认 512 或 1024）。截断之后 JSON 不完整，
+        // `serde_json::from_str` 直接报错，**整轮作废** —— 六个号一起白等。
+        //
+        // 2048 够：实测一份完整决策大约 300~600 token，
+        // 六号加起来一千出头，留一倍余量。
+        "max_tokens": 2048,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user}
@@ -227,8 +292,36 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     let content = content.as_str();
 
     let cleaned = strip_fences(content);
-    let parsed: PlannerOut = serde_json::from_str(&cleaned)
-        .with_context(|| format!("总管输出不是合法的 JSON：{}", truncate(&cleaned, 300)))?;
+    let parsed: PlannerOut = serde_json::from_str(&cleaned).with_context(|| {
+        // **报错必须能区分「截断」和「写错」。**
+        //
+        // 2026-12-11 实测：连续几轮都是「不是合法的 JSON」，而真相是
+        // 输出被 max_tokens 截断 —— 结尾停在 `"name":"m`。
+        // 光看「不是合法 JSON」会让人以为是提示词写坏了，
+        // 去改提示词、改格式、加示例，全白费。
+        //
+        // 判据：合法 JSON 必须括号配平且以 `}` 结尾。
+        // 现在报错时把「结尾长什么样」和「括号差多少」一起写出来，
+        // 一眼能看出是截断还是语法错。
+        let tail: String = {
+            let n = cleaned.chars().count();
+            cleaned.chars().skip(n.saturating_sub(120)).collect()
+        };
+        let opens = cleaned.matches('{').count() as i64;
+        let closes = cleaned.matches('}').count() as i64;
+        let hint = if opens > closes {
+            "\n**这看起来是输出被截断了**：{ 比 } 多 ".to_string()
+                + &(opens - closes).to_string()
+                + " 个。把 max_tokens 调大，或让每条决策更短。"
+        } else {
+            String::new()
+        };
+        format!(
+            "总管输出不是合法的 JSON。\n\
+             结尾是：…{tail}\n\
+             花括号：{opens} 个 {{ / {closes} 个 }}{hint}"
+        )
+    })?;
 
     let policy = st.store.policy();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -467,10 +560,6 @@ fn strip_fences(s: &str) -> String {
     t.trim().to_string()
 }
 
-fn truncate(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +684,65 @@ mod tests {
         assert!(
             catalog.contains("E|A|R") || catalog.contains("|E|A|R"),
             "按键清单里要有 E / A / R —— 星图上的 [E] 连接、[A] 登录都是靠它们。"
+        );
+    }
+
+    /// 请求必须显式给 `max_tokens`，且报错要能区分「截断」与「语法错」。
+    ///
+    /// ## 这条守的是哪次故障（2026-12-11）
+    ///
+    /// 总管连续失败，`lastError` 是：
+    ///
+    /// ```text
+    /// 总管输出不是合法的 JSON：{"decisions":[{"account":"seq2",...
+    ///                          "name":"m
+    /// ```
+    ///
+    /// 停在 `"name":"m` —— **输出被截断**。而报错只说「不是合法 JSON」，
+    /// 会让人以为是提示词写坏了，去改提示词、改格式、加示例，全白费。
+    ///
+    /// 两件事都要守：
+    /// 1. 请求里必须有 `max_tokens`（网关默认值太小，六个号的决策装不下）
+    /// 2. 解析失败时要把「结尾长什么样」和「括号差多少」写进错误
+    #[test]
+    fn planner_requests_enough_tokens_and_diagnoses_truncation() {
+        // 1) 请求里必须有 max_tokens
+        let Some(req_at) = SYSTEM_PROMPT.len().checked_sub(SYSTEM_PROMPT.len()) else {
+            unreachable!()
+        };
+        let _ = req_at;
+        // 请求是运行时构造的（在 attempt 里），只能查源码。
+        // 用 include_str 拿到本文件自身，找 "max_tokens" 这个键。
+        let src = include_str!("planner.rs");
+        // 找**真正的请求字段**（`"max_tokens":` 后面跟数字），不是注释里的词。
+        //
+        // 反证时踩过：第一版只查 `src.contains("\"max_tokens\"")`，
+        // 把注释里那句「必须显式给 max_tokens」也命中了，
+        // 删掉真实字段后测试照样绿。
+        let has_field = src
+            .lines()
+            .any(|l| l.trim_start().starts_with(r#""max_tokens":"#));
+        assert!(
+            has_field,
+            "总管请求必须显式给 max_tokens（要的是真的 JSON 字段，不是注释里提一句）。\n\
+             不给的话网关用默认值（很多实现是 512/1024），\n\
+             六个号各一条决策装不下，JSON 被截断，整轮作废。"
+        );
+
+        // 2) 解析失败要能看出是截断
+        assert!(
+            src.contains("这看起来是输出被截断了"),
+            "解析失败时必须能区分截断与语法错。\n\
+             只说「不是合法 JSON」会让人去改提示词，而真相是 max_tokens 太小。"
+        );
+        assert!(
+            src.contains("花括号"),
+            "必须把括号配平情况写出来 —— 那是判断截断最直接的依据"
+        );
+        // 结尾要打出来（截断时结尾是关键线索）
+        assert!(
+            src.contains("结尾是："),
+            "必须把输出的结尾打出来。截断时那几十个字符就是全部线索。"
         );
     }
 

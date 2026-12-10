@@ -260,6 +260,60 @@ pub struct Db {
     pub planner_last_error_at: Option<i64>,
     #[serde(default)]
     pub planner_last_ok_at: Option<i64>,
+    /// **操作记忆**：按「剧情节点」记下「谁试过、结果如何」。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 六个号各自从零试错，同一个死路能被踩六遍：
+    ///
+    /// - seq1 花 20 分钟发现「先点 NETWORK_MAP 再按 E」不对
+    /// - seq3 再花 20 分钟发现同一件事
+    /// - seq5 又来一遍
+    ///
+    /// 更糟的是总管每轮只看当前快照（`snapshot_for_planner`），
+    /// **没有跨轮记忆**：它会反复派同一条已经被证明行不通的脚本。
+    ///
+    /// ## 键为什么是「剧情节点」不是「账号」
+    ///
+    /// 因为要跨账号复用。`RM7-E1L2CT/hack` 这个节点的经验
+    /// 对六个号都成立；按账号存的话 seq1 学到的 seq5 用不上，
+    /// 那等于没解决问题。
+    ///
+    /// 节点名用「服务器/动作」这种稳定写法，不用任务 id
+    /// （任务 id 每次都变，没法聚合）。
+    #[serde(default)]
+    pub lessons: Vec<LessonRow>,
+}
+
+/// 一条操作记忆：某个剧情节点上，谁试过、结果如何。
+///
+/// 只记**结论**，不记过程。「第 3 步点了 X 然后报 Y」那种细节在
+/// 任务的 evidence 里已经有了；这里要的是「这条路上次走通没有」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LessonRow {
+    /// 剧情节点，形如 `RM7-E1L2CT/hack`、`loadout/equip-hack`。
+    pub node: String,
+    /// 最近一次是成功还是失败。
+    pub ok: bool,
+    /// 试过的账号（去重，最多留 6 个 —— 一共就六个号）。
+    #[serde(default)]
+    pub tried_by: Vec<String>,
+    /// 失败原因摘要（成功时为空）。截断到 200 字，只留最有用的那句。
+    #[serde(default)]
+    pub why: Option<String>,
+    /// 最后一次尝试的时间。
+    pub at: i64,
+    /// 累计尝试次数。用来判「是不是在死磕同一条路」。
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl LessonRow {
+    /// 一条记忆最多被几个账号试过之后就不再值得记（一共六个号）。
+    pub const MAX_TRIED_BY: usize = 6;
+    /// 失败原因最多留多少字。
+    pub const WHY_MAX_CHARS: usize = 200;
 }
 
 fn default_planner_limit() -> u32 {
@@ -1025,6 +1079,141 @@ impl Store {
         })
     }
 
+    /// 从一条刚结束的任务里提炼「操作记忆」。
+    ///
+    /// ## 节点名怎么来
+    ///
+    /// 不靠人填、不靠任务 id（每次都变，没法聚合）。从两处提炼：
+    ///
+    /// 1. `result.playbooks[].name` —— 脚本名就是最稳的节点名，
+    ///    形如 `mainline-hack`、`mainline-loadout-hack`
+    /// 2. `result.error` 里出现的服务器名 —— 补成 `<脚本>/<服务器>`，
+    ///    这样「同一脚本对 A 服成功、对 B 服失败」能分开记
+    ///
+    /// 拿不到脚本名就退回任务 kind（`mainline` / `daily`），
+    /// 粒度粗一点但总比不记好。
+    ///
+    /// ## 为什么只记结论
+    ///
+    /// 「第 3 步点了 X 报 Y」那种细节在任务的 evidence 里已经有了。
+    /// 这里要的是「这条路走通没有」—— 一行字，能塞进提示词。
+    fn record_lesson(
+        db: &mut Db,
+        account: &str,
+        kind: &str,
+        state: TaskState,
+        result: &Value,
+        now: i64,
+    ) {
+        // 节点名：优先脚本名
+        let mut node = result
+            .get("playbooks")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|b| b.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if node.is_none() {
+            node = Some(kind.to_string());
+        }
+        let mut node = node.unwrap_or_else(|| kind.to_string());
+
+        // 错误里带服务器名就补进去，让「同脚本不同服」分开记
+        let err_text = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        for srv in ["RM7-E1L2CT", "RM7-E1L5", "RM7-E1SCP", "RM7-E1L3"] {
+            if err_text.contains(srv) {
+                node = format!("{node}/{srv}");
+                break;
+            }
+        }
+
+        // `unknown` 不算成功也不算失败：它意味着「不知道做没做」，
+        // 记成失败会误导（下次以为这条路不通），记成成功更糟。
+        // 直接不记，让它保持「没数据」。
+        if state == TaskState::Unknown {
+            return;
+        }
+        let ok = state == TaskState::Done;
+
+        let why = if ok {
+            None
+        } else {
+            let raw = if err_text.is_empty() {
+                // 没有 error 字段就退回整个 result 的第一行
+                result.to_string()
+            } else {
+                err_text
+            };
+            Some(
+                raw.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(LessonRow::WHY_MAX_CHARS)
+                    .collect::<String>(),
+            )
+        };
+
+        if let Some(row) = db.lessons.iter_mut().find(|l| l.node == node) {
+            row.ok = ok;
+            row.why = why;
+            row.at = now;
+            row.attempts = row.attempts.saturating_add(1);
+            if !row.tried_by.iter().any(|a| a == account)
+                && row.tried_by.len() < LessonRow::MAX_TRIED_BY
+            {
+                row.tried_by.push(account.to_string());
+            }
+            return;
+        }
+        db.lessons.push(LessonRow {
+            node,
+            ok,
+            tried_by: vec![account.to_string()],
+            why,
+            at: now,
+            attempts: 1,
+        });
+    }
+
+    /// 给总管看的操作记忆。
+    ///
+    /// 只给**有信息量**的那些：
+    /// - 失败过的（告诉它别走这条路）
+    /// - 成功过的（告诉它这条路能走通，别重复摸索）
+    ///
+    /// 按「失败优先、次数多的优先」排 —— 提示词长度有限，
+    /// 最该看到的排前面。
+    pub fn lessons_for_planner(&self, limit: usize) -> Vec<LessonRow> {
+        self.with(|db| {
+            let mut v: Vec<LessonRow> = db.lessons.clone();
+            // 失败优先。
+            //
+            // `ok` 是 bool：`false < true`。要「失败排前面」就得让 false 更小，
+            // 所以用 `a.ok.cmp(&b.ok)`（a 是 false 时返回 Less → a 排前）。
+            //
+            // 第一版写的是 `b.ok.cmp(&a.ok)`，方向正好相反 ——
+            // 成功的全排在最前面，失败的被挤到后面甚至被 truncate 掉，
+            // 那等于「最该看到的反而看不到」。
+            v.sort_by(|a, b| {
+                a.ok.cmp(&b.ok)
+                    .then(b.attempts.cmp(&a.attempts))
+                    .then(b.at.cmp(&a.at))
+            });
+            v.truncate(limit);
+            v
+        })
+    }
+
+    /// 某个节点试过几次、成没成。给测试与面板用。
+    pub fn lesson_of(&self, node: &str) -> Option<LessonRow> {
+        self.with(|db| db.lessons.iter().find(|l| l.node == node).cloned())
+    }
+
     pub fn finish_task(
         &self,
         task_id: &str,
@@ -1033,7 +1222,7 @@ impl Store {
         evidence: Vec<Value>,
         now: i64,
     ) -> Option<String> {
-        self.with(|db| {
+        let out = self.with(|db| {
             let (account, kind) = {
                 let t = db.tasks.get_mut(task_id)?;
                 t.state = state.as_str().into();
@@ -1042,6 +1231,12 @@ impl Store {
                 t.evidence = evidence.clone();
                 (t.task.account.clone(), t.task.kind.as_str().to_string())
             };
+            // 记一条操作记忆。放在这里是因为 `finish_task` 是**唯一**的落库点 ——
+            // 放别处会漏（节点回执、超时作废、手动取消都走这里）。
+            //
+            // 用 `result` 而不是 `evidence`：前者是结构化回执，
+            // 后者是给人看的文本，提炼不出节点。
+            Self::record_lesson(db, &account, &kind, state, &result, now);
 
             // 前值必须在账本写下去**之前**取。下面那段会把 `last_status` 换成这一轮的读数，
             // 之后再读拿到的就是「刚写进去的新值」——`{"op":">","than":"before"}` 会变成自己跟自己比，
@@ -1141,7 +1336,8 @@ impl Store {
                 json!({"state": state.as_str()}),
             );
             Some(account)
-        })
+        });
+        out
     }
 
     pub fn set_task_state(&self, task_id: &str, state: &str) {
@@ -1803,6 +1999,30 @@ impl Store {
                     })
                     .collect()
             };
+            // 面板用的操作记忆。和总管看到的是同一份内容，
+            // 只是这里不截断排序（面板会自己排）。
+            let lessons: Vec<Value> = {
+                let mut v: Vec<&LessonRow> = db.lessons.iter().collect();
+                // 和 `lessons_for_planner` 同一个顺序（失败优先），
+                // 面板和总管看到的东西必须一致。
+                v.sort_by(|a, b| {
+                    a.ok.cmp(&b.ok)
+                        .then(b.attempts.cmp(&a.attempts))
+                        .then(b.at.cmp(&a.at))
+                });
+                v.into_iter()
+                    .map(|l| {
+                        json!({
+                            "node": l.node,
+                            "ok": l.ok,
+                            "triedBy": l.tried_by,
+                            "why": l.why,
+                            "at": l.at,
+                            "attempts": l.attempts,
+                        })
+                    })
+                    .collect()
+            };
             let events: Vec<Value> = db
                 .events
                 .iter()
@@ -1866,6 +2086,9 @@ impl Store {
                 "alerts": alerts,
                 "tasks": tasks,
                 "mainline": mainline,
+                // 操作记忆：哪个节点试过、成没成、谁试的。
+                // 面板要能看到 —— 否则「AI 在不在重复踩坑」这件事没人监督得了。
+                "lessons": lessons,
                 "events": events,
                 "ledger": db.ledger.iter().rev().take(50).collect::<Vec<_>>(),
             })
@@ -3227,6 +3450,216 @@ mod tests {
         let p = std::env::temp_dir().join(format!("cor3-test-{name}.json"));
         let _ = std::fs::remove_file(&p);
         Store::open(p).unwrap()
+    }
+
+    /// 造一个已入队并跑完的任务，用来驱动 `finish_task` 落记忆。
+    fn run_task(
+        s: &Store,
+        id: &str,
+        account: &str,
+        result: serde_json::Value,
+        state: TaskState,
+        now: i64,
+    ) {
+        let task = Task {
+            id: id.to_string(),
+            request_key: format!("{account}/{id}"),
+            account: account.to_string(),
+            kind: TaskKind::Mainline,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        s.enqueue(task, now);
+        // 先置 running，否则 finish_task 可能因为状态机拒绝
+        s.set_task_state(id, "running");
+        s.finish_task(id, state, result, vec![], now);
+    }
+
+    /// **操作记忆：同一节点跨账号聚合，失败的能跨账号看见。**
+    ///
+    /// 这是用户 2026-12-11 明确要的那个能力：
+    ///
+    /// > 防止一个号已经推过的成果其他号的 ai 还要重新推重复造轮子
+    ///
+    /// 场景复现：seq1 跑 `mainline-hack` 失败（`sai-no-hack-software`），
+    /// 然后 seq5 也该看到「这条路 seq1 试过、失败了、原因是没装 hack 软件」——
+    /// 而不是自己去撞一遍。
+    ///
+    /// 这里直接驱动真实的 `finish_task`，不 mock：「记没记住」这个问题的
+    /// 答案只能在真实落库路径上验。
+    #[test]
+    fn lessons_aggregate_across_accounts_by_node() {
+        let s = tmp_store("lessons-cross-account");
+        let now = 1_700_000_000;
+
+        // seq1 跑 mainline-hack，失败
+        run_task(
+            &s,
+            "t1",
+            "seq1",
+            json!({
+                "playbooks": [{"name": "mainline-hack", "ran": 6, "skipped": 0, "args": {}}],
+                "error": "脚本 mainline-hack 第 6 步失败：调用后收到回执，但里面是错误：sai-no-hack-software"
+            }),
+            TaskState::Unknown,
+            now,
+        );
+        // unknown 不记
+        assert!(
+            s.lesson_of("mainline-hack").is_none(),
+            "unknown 不该进记忆，实际：{:?}",
+            s.lesson_of("mainline-hack")
+        );
+
+        // 换成 failed（明确的失败）→ 要记
+        run_task(
+            &s,
+            "t2",
+            "seq1",
+            json!({
+                "playbooks": [{"name": "mainline-hack", "ran": 6, "skipped": 0, "args": {}}],
+                "error": "脚本 mainline-hack 第 6 步失败：sai-no-hack-software"
+            }),
+            TaskState::Failed,
+            now + 10,
+        );
+        let l = s.lesson_of("mainline-hack").expect("seq1 的失败应当被记住");
+        assert!(!l.ok, "应当记成失败");
+        assert_eq!(l.tried_by, vec!["seq1".to_string()]);
+        assert!(
+            l.why
+                .as_deref()
+                .unwrap_or("")
+                .contains("sai-no-hack-software"),
+            "失败原因要留住，实际：{:?}",
+            l.why
+        );
+
+        // seq5 跑同一个脚本，成功 → **同一节点**，聚合而不是新建
+        run_task(
+            &s,
+            "t3",
+            "seq5",
+            json!({
+                "playbooks": [{"name": "mainline-hack", "ran": 9, "skipped": 0, "args": {}}],
+            }),
+            TaskState::Done,
+            now + 20,
+        );
+        let l2 = s.lesson_of("mainline-hack").expect("节点还在");
+        assert!(l2.ok, "最新一次成功，所以要记成通过");
+        assert_eq!(l2.attempts, 2, "两次尝试要累计到同一条");
+        assert_eq!(
+            l2.tried_by,
+            vec!["seq1".to_string(), "seq5".to_string()],
+            "两个号都要记进去 —— 这正是「跨账号复用」的证据"
+        );
+        assert!(l2.why.is_none(), "成功时不留失败原因");
+    }
+
+    /// 节点名要带上服务器名，让「同脚本不同服」分开记。
+    #[test]
+    fn lesson_node_includes_server_when_error_mentions_it() {
+        let s = tmp_store("lessons-server-node");
+        let now = 1_700_000_000;
+        run_task(
+            &s,
+            "t1",
+            "seq1",
+            json!({
+                "playbooks": [{"name": "mainline-hack", "ran": 6}],
+                "error": "点击失败 RM7-E1L2CT：被挡住"
+            }),
+            TaskState::Failed,
+            now,
+        );
+        assert!(
+            s.lesson_of("mainline-hack/RM7-E1L2CT").is_some(),
+            "错误里带服务器名时，节点要细化成 `脚本/服务器`。\
+             否则「对 A 服成功、对 B 服失败」会被混成一条。\
+             实际记忆：{:?}",
+            s.lessons_for_planner(10)
+                .iter()
+                .map(|l| l.node.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 总管看到的记忆必须「失败优先」，且失败的排在成功前面。
+    ///
+    /// 提示词长度有限，最该看到的排前面。失败的比成功的更该被看到 ——
+    /// 「这条路不通」比「这条路通」更能防止浪费时间。
+    #[test]
+    fn planner_lessons_put_failures_first() {
+        let s = tmp_store("lessons-order");
+        let now = 1_700_000_000;
+        run_task(
+            &s,
+            "t1",
+            "seq1",
+            json!({"playbooks": [{"name": "ok-book"}], "error": null}),
+            TaskState::Done,
+            now,
+        );
+        for i in 0..3 {
+            run_task(
+                &s,
+                &format!("bad{i}"),
+                "seq3",
+                json!({"playbooks": [{"name": "bad-book"}], "error": "炸了"}),
+                TaskState::Failed,
+                now + i as i64,
+            );
+        }
+        let v = s.lessons_for_planner(10);
+        assert!(!v.is_empty());
+        assert!(!v[0].ok, "第一条必须是失败的 —— 那是最该被模型看到的");
+        assert_eq!(v[0].node, "bad-book");
+        assert_eq!(v[0].attempts, 3, "三次尝试要累计");
+        assert!(v.last().map(|l| l.ok).unwrap_or(false), "成功的排在最后");
+    }
+
+    /// 记忆要能跨重启活着 —— 它必须在落盘的那份状态里。
+    ///
+    /// 注意：`with()` 只是把序列化结果放进 `pending`，
+    /// 真正写盘由后台线程每 400ms 做一次（见 `Store::open` 里那个 spawn）。
+    /// 所以测试不能立刻重开 —— 要等文件真的变了。
+    ///
+    /// 第一版没等，读到的还是空文件，于是这条测试红了，
+    /// 而代码完全正确。那不是「记忆丢了」，是「测试没等落盘」。
+    #[test]
+    fn lessons_survive_a_restart() {
+        let p = std::env::temp_dir().join("cor3-test-lessons-restart.json");
+        let _ = std::fs::remove_file(&p);
+        {
+            let s = Store::open(&p).unwrap();
+            run_task(
+                &s,
+                "t1",
+                "seq1",
+                json!({"playbooks": [{"name": "mainline-hack"}], "error": "sai-no-hack-software"}),
+                TaskState::Failed,
+                1_700_000_000,
+            );
+            // 等后台线程把它写下去。落盘间隔 400ms，给到 3 秒余量。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let written = std::fs::read_to_string(&p)
+                    .map(|t| t.contains("mainline-hack"))
+                    .unwrap_or(false);
+                if written || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let s2 = Store::open(&p).unwrap();
+        let l = s2
+            .lesson_of("mainline-hack")
+            .expect("重启后记忆应当还在。它存在落盘的状态文件里；如果丢了，说明没被序列化 —— 那记忆就只有当前进程有效，重启等于清零。");
+        assert!(!l.ok);
+        let _ = std::fs::remove_file(&p);
     }
 
     /// 「今天正午」的时间戳，给所有「今天是哪天」相关的测试当锚点。

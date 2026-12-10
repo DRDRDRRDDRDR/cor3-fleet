@@ -98,6 +98,14 @@ word-break:break-all}
     </div>
     <table id="mainline"></table>
   </section>
+  <section>
+    <h2>操作记忆</h2>
+    <div class="mono" style="color:#8b949e;margin-bottom:6px">
+      哪个剧情节点被谁试过、成没成。<b>总管每轮都会看到这份清单</b>，
+      所以标 ❌ 的路它不该再派 —— 这是防止六个号重复踩同一个坑的机制。
+    </div>
+    <table id="lessons"></table>
+  </section>
   <section><h2>账号</h2><table id="accounts"></table></section>
   <section><h2>工作流（问题优先级）</h2><table id="workflows"></table></section>
   <section><h2>脚本（跳过比例）</h2><div id="booksum" class="mono" style="color:#8b949e;margin-bottom:6px"></div><table id="books"></table></section>
@@ -523,7 +531,34 @@ async function load(){
       '<td class="mono ' + m.cls + '">' + esc(m.stuck) + '</td></tr>'
     ).join('') : '<tr><td colspan="5" class="empty">还没有账号</td></tr>');
 
-  const wfs = data.workflows || [];  const pct = v => (v === null || v === undefined) ? '<span style="color:#8b949e">—</span>'
+  // ---- 操作记忆 ----
+  //
+  // 哪个剧情节点被谁试过、成没成。总管每轮都看同一份内容
+  // （见 store::lessons_for_planner），所以面板显示的
+  // 和 AI 判断的依据必须一致 —— 不一致的话「为什么它还派这条」就查不清。
+  const lessons = data.lessons || [];
+  $('lessons').innerHTML =
+    '<tr><th>剧情节点</th><th>结果</th><th>试过几次</th><th>谁试的</th><th>原因 / 说明</th></tr>' +
+    (lessons.length ? lessons.map(l => {
+      const mark = l.ok
+        ? '<span class="ok">✅ 通过</span>'
+        : '<span class="bad">❌ 失败</span>';
+      const who = (l.triedBy || []).join('、') || '—';
+      const why = l.ok
+        ? '<span style="color:#8b949e">别重复摸索，直接照做</span>'
+        : esc((l.why || '（没留下原因）').slice(0, 110));
+      // 失败 2 次以上标黄：那是「AI 还在死磕同一条路」的信号
+      const over = (!l.ok && (l.attempts || 0) >= 2);
+      return '<tr>' +
+        '<td class="mono' + (over ? ' warn' : '') + '">' + esc(l.node) + '</td>' +
+        '<td>' + mark + '</td>' +
+        '<td class="mono' + (over ? ' warn' : '') + '">' + (l.attempts || 1) + '</td>' +
+        '<td class="mono">' + esc(who) + '</td>' +
+        '<td class="mono">' + why + '</td></tr>';
+    }).join('') : '<tr><td colspan="5" class="empty">还没有操作记忆 —— 跑几轮任务就会攒出来</td></tr>');
+
+  const wfs = data.workflows || [];
+  const pct = v => (v === null || v === undefined) ? '<span style="color:#8b949e">—</span>'
     : '<span class="'+(v>=80?'ok':(v>=50?'warn':'bad'))+'">'+v+'%</span>';
   const dur = s => (s === null || s === undefined) ? '—' : (s >= 90 ? Math.round(s/60)+' 分' : s+' 秒');
   const wfCell = (v, cls) => '<td'+(cls?' class="'+cls+'"':'')+'>'+(v===null||v===undefined?'—':v)+'</td>';
