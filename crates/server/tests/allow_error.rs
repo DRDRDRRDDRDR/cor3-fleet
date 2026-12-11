@@ -58,18 +58,32 @@ fn allow_error_field_exists_and_is_read() {
         "执行器必须读这个字段，否则只是声明了个没用的属性"
     );
     // 关键：开了之后不许 return Err
+    //
+    // 2026-12-11：改成按「下一个分支」为界，不再用固定字符窗口。
+    // 固定窗口会随注释增长而失效 —— 这个仓库里已经因此红过五次。
+    // 这次是我把错误处理的注释写长了，1800 字符全被注释占满，
+    // 于是 `seg` 里连 `info!` 都还没到。
     let Some(at) = node.find("回执里带 error 就是失败") else {
         panic!("找不到回执错误处理那段");
     };
-    let seg: String = node[at..].chars().take(1800).collect();
+    let tail = &node[at..];
+    let end = tail.find("None => {").unwrap_or(tail.len().min(6000));
+    let seg: String = tail[..end].to_string();
+    assert!(!seg.is_empty(), "取到的段落是空的 —— 边界判据写错了");
     assert!(
         seg.contains("allow_error"),
         "回执错误处理里必须判 allow_error。\n实际：\n{seg}"
     );
-    // 要有「放行但仍然记一条」的痕迹
+    // 要有「放行但仍然记一条」的痕迹。
+    //
+    // 2026-12-11：从 `warn!` 改成了 `info!`。原因是放行分两种：
+    //   allowError        —— 调用方预先声明「这条失败可接受」，是预期内的
+    //   幂等错误码命中    —— 目标状态已经达成，等价于成功
+    // 两者都不是「警告」，用 warn 会让日志里全是假警报。
+    // 但「必须留痕」这个要求不变 —— 静默吞掉的错误没人查得到。
     assert!(
-        seg.contains("warn!") || seg.contains("tracing::warn"),
-        "放行时必须记一条 warning。\n\
+        seg.contains("warn!") || seg.contains("tracing::warn") || seg.contains("info!"),
+        "放行时必须记一条日志。\n\
          静默吞掉的错误没人查得到 —— 那是最难查的一类。\n实际：\n{seg}"
     );
 }

@@ -1556,33 +1556,52 @@ impl Executor {
                             // 回执里带 error 就是失败。扩展自己的代码也是这么判的
                             // （见 content-early.js 对 set.endpoint 的处理）。
                             //
-                            // 例外：`allowError: true` 时**不中止**，但仍然把 error 留在回执里。
+                            // ## 两类例外，都不算失败
                             //
-                            // 2026-12-10 实测需求：`__cor3UnequipSoftware` 对一个
-                            // 没装的软件会回 `module-not-found` —— 那不是错误，
-                            // 是「本来就没装」。而总管会把换装脚本派给各种号的
-                            // （seq6 就没装 Cypher+），盲卸必然撞上这个。
+                            // 1. `allowError: true` —— 调用方显式标了「这条的失败可接受」。
+                            //    只给**幂等操作**用（卸载没装的东西、清理本来就没有的东西）。
                             //
-                            // 严格报错会让整条换装流程白跑；放宽又会吞掉真的失败。
-                            // 所以做成按需开关，只给**幂等操作**用。
+                            // 2. `IDEMPOTENT_ERRORS` 里那几个错误码 —— 「目标状态已经达成」。
+                            //    这是 2026-12-11 实测补的：
+                            //
+                            //    `__cor3AutoJobHackStart` 对一个**已经有访问权**的服务器
+                            //    会回 `sai-hack-already-granted`。那不是「hack 失败」，
+                            //    是「不用再 hack 了」—— 目标恰恰达成了。
+                            //
+                            //    当时脚本把这条当错误报出去，于是：
+                            //    修好了解密、真的拿到了 access，任务却记 failed。
+                            //    而总管看到 failed 会再派一次，每次都被同一个错误拦下。
+                            //
+                            //    这类误判最坏的地方在于：它让人去修**已经好了**的东西。
+                            //
+                            // 判据写死成常量而不是正则匹配任意文本 ——
+                            // 「错误信息里含 already」这种判法会把
+                            // 「already-failed」也放过去。
                             if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
                                 let desc = err
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .map(str::to_string)
                                     .unwrap_or_else(|| err.to_string());
-                                if *allow_error != Some(true) {
+
+                                let idempotent = IDEMPOTENT_ERRORS.contains(&desc.as_str());
+                                if !idempotent && *allow_error != Some(true) {
                                     return Err(anyhow!(
                                         "{func} 调用后收到 {kind} 回执，但里面是错误：{desc}"
                                     ));
                                 }
-                                // 放行：记一条 warning 让它在日志里可见，
-                                // 回执本身原样返回（error 字段还在）。
-                                tracing::warn!(
+                                // 放行：记一条 info 让它在日志里可见，
+                                // 回执本身原样返回（error 字段还在，脚本下一步能看到）。
+                                tracing::info!(
                                     func,
                                     kind,
                                     err = %desc,
-                                    "回执带 error，但这条标了 allowError，继续往下走"
+                                    why = if idempotent {
+                                        "目标状态已经达成，这条错误等价于成功"
+                                    } else {
+                                        "这条标了 allowError"
+                                    },
+                                    "回执带 error，但不算失败，继续往下走"
                                 );
                             }
                             let s = serde_json::to_string(&msg)?;
@@ -1717,6 +1736,67 @@ impl Executor {
                 let ms = (*ms).min(60_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(format!("wait {ms}ms"))
+            }
+            Action::ReloadPage { wait_ms } => {
+                // **刷新页面清掉卡死的浮层。**
+                //
+                // 2026-12-11 实测：`mainline-hack` 连跑几次后，页面上
+                // 留着一个卡死的「简单解密」浮层（`SimpleDecryptApplication`，
+                // 进度 0%、按钮「连接中」）。它是 `hack.start` 弹出来
+                // 之后没能正常收尾的残留。
+                //
+                // 这个浮层会挡住后续所有操作：
+                //   ui_click 命中测试报「被 div 挡住」
+                //   app_close_all 管不到（它不是 Application-*）
+                //   Escape 无效
+                //
+                // 而它不该被当成 hack 小游戏继续解 —— 那是解密加密文件
+                // 用的，主线在 RM7-E1L2CT 上要的是协议求解（matchup）。
+                //
+                // 刷新安全：装备、余额、进度全在服务器端，
+                // 扩展自己的 ICE Wall 求解器卡住时也会 `location.reload()`。
+                // 唯一代价是丢掉前端未提交的临时状态，所以这个动作
+                // 不该进正常流程，只在确认页面卡死时用。
+                cdp.eval("(() => { location.reload(); return true; })()")
+                    .await?;
+
+                // 等页面重新进游戏。SPA 要重新加载 + 重新登录，
+                // 15 秒是实测的保守值（比 ICE Wall 求解器自带的等待更久一点）。
+                let ms = wait_ms.unwrap_or(15_000).min(60_000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+
+                // **回读确认真的活过来了。**
+                //
+                // 只报「调了 location.reload」不算 —— 刷新后页面可能
+                // 停在登录页、或者游戏还没连上 WS。那时后面所有步骤
+                // 都会以一种含糊的方式失败（找不到元素 / 收不到回执），
+                // 而错误指向的是那些步骤，不是「页面没起来」。
+                //
+                // 判据用账号面板：游戏进得去才会显示余额与 `FREEL_` 编号。
+                let alive = cdp
+                    .eval(
+                        r#"(() => {
+  const t = document.body ? document.body.innerText : '';
+  return JSON.stringify({
+    hasFreel: /FREEL_[0-9A-F-]+/i.test(t),
+    len: t.length
+  });
+})()"#,
+                    )
+                    .await?;
+                let alive = match alive.as_str() {
+                    Some(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                    None => alive.clone(),
+                };
+                if alive.get("hasFreel").and_then(Value::as_bool) != Some(true) {
+                    return Err(anyhow!(
+                        "刷新后 {ms} 毫秒页面还没进游戏（读不到 FREEL_ 账号编号）。\n\
+                         页面可能停在登录页，或者 WS 还没连上。\n\
+                         这时后面的步骤都会以「找不到元素」的方式失败，\
+                         而根因在这里 —— 别去改那些步骤。"
+                    ));
+                }
+                Ok(format!("reload_page 已重新进游戏（{ms}ms）"))
             }
             Action::Assert {
                 field,
@@ -2080,6 +2160,33 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
+/// **幂等错误码：这些「错误」等价于「目标状态已经达成」。**
+///
+/// ## 为什么需要这份清单（2026-12-11 实测）
+///
+/// `__cor3AutoJobHackStart` 对一个**已经有访问权**的服务器会回
+/// `sai-hack-already-granted`。那不是「hack 失败」，是「不用再 hack 了」。
+///
+/// 当时脚本把它当错误报出去，结果很荒诞：
+/// 解密跑通、access 真的拿到了（`activeAccess = regular`），
+/// 任务却记 failed。而总管看到 failed 会再派一次，
+/// 每次都被同一个错误拦下 —— 看起来像「一直失败」，实际早就成功了。
+///
+/// 这类误判最坏的地方：它让人去修**已经好了**的东西。
+///
+/// ## 为什么不按「含 already 就算」判
+///
+/// 那种判法会把 `already-failed`、`already-in-use-by-another-session`
+/// 这类真错误也放过去。清单是封闭的，只列**确认过**的。
+const IDEMPOTENT_ERRORS: [&str; 2] = [
+    // hack.start 时服务器已经有访问权 —— 目标已达成
+    "sai-hack-already-granted",
+    // 卸载一个本来就没装的软件 —— 目标已达成
+    // （这条和 allowError 覆盖同一件事，列在这里是因为换装脚本
+    //   有时会跨账号复用，不该逼每个调用方都记得标 allowError）
+    "module-not-found",
+];
+
 const OBSERVE_FIELDS: [&str; 18] = [
     "url",
     "flowStage",

@@ -307,6 +307,40 @@ pub enum Action {
     },
     /// 等待。
     Wait { ms: u64 },
+    /// **刷新当前页面。**
+    ///
+    /// ## 为什么需要它（2026-12-11 实测）
+    ///
+    /// `mainline-hack` 连跑几次之后，页面上留下一个卡死的
+    /// 「简单解密」浮层：`SimpleDecryptApplication` 一直在 DOM 里、
+    /// 进度 0%、按钮写「连接中」。它是 `hack.start` 弹出来之后
+    /// 没能正常收尾的残留。
+    ///
+    /// 这个浮层会挡住后续所有操作：
+    ///   - `ui_click` 命中测试报「被 div 挡住」
+    ///   - `app_close_all` 管不到它（它不是 `Application-*`）
+    ///   - `Escape` 无效
+    ///
+    /// 而它**不该**被当成 hack 小游戏继续解 —— 那是解密加密文件用的，
+    /// 主线在 `RM7-E1L2CT` 上要的是协议求解小游戏（matchup）。
+    ///
+    /// ## 为什么刷新是安全的
+    ///
+    /// 扩展自己的 ICE Wall 求解器卡住时就会 `location.reload()`
+    /// （见 `executor.rs` 里 `auto_jobs` 分支的注释）。游戏的
+    /// 装备、余额、进度全在服务器端，刷新只重建前端状态。
+    ///
+    /// **唯一的代价是丢掉前端还没提交的临时状态**（比如正开着的
+    /// 小游戏）。所以这个动作不能随手加进正常流程，
+    /// 只在「确认页面卡死」时用。
+    ///
+    /// 刷新后要等页面重新进游戏（SPA 加载 + 登录），
+    /// 所以默认等 15 秒再往下走。
+    ReloadPage {
+        /// 刷新后等多久让页面重新进游戏。默认 15000。
+        #[serde(default, rename = "waitMs", skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
+    },
     /// **断言：把「什么才算成功」写进脚本里。**
     ///
     /// ## 为什么需要它（2026-12-11 实测的假成功）
@@ -382,6 +416,7 @@ impl Action {
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
             Action::Wait { .. } => "wait",
+            Action::ReloadPage { .. } => "reload_page",
             Action::Assert { .. } => "assert",
         }
     }
@@ -586,6 +621,7 @@ impl Action {
             Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),
             Action::Wait { ms } => format!("wait:{ms}"),
+            Action::ReloadPage { .. } => "reload_page".to_string(),
             Action::Assert { field, path, .. } => {
                 format!("assert:{}:{}", field, path.clone().unwrap_or_default())
             }
@@ -1086,6 +1122,15 @@ pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String>
             return Err(format!("未知的扩展工作流：{kind}"));
         }
         Action::Wait { ms } if *ms > 60_000 => return Err("等待时间超过 60 秒".into()),
+        // `reload_page` 的等待也受 60 秒上限约束 —— 它内部 `.min(60_000)`，
+        // 所以这里只需挡「明显写错的超大值」。
+        Action::ReloadPage { wait_ms: Some(ms) } if *ms > 60_000 => {
+            return Err(format!(
+                "刷新后等待超过 60 秒：{ms}。\n\
+                 60 秒后还没进游戏，多等也不会好 —— 那是真故障，\
+                 应该报错让人查，而不是继续挂着。"
+            ));
+        }
         Action::UiPressKey { key } if !Action::PRESS_KEYS.contains(&key.as_str()) => {
             return Err(format!(
                 "不允许按这个键：{key}（只认 {}）",
