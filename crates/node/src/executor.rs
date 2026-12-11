@@ -1108,31 +1108,79 @@ impl Executor {
   const el = document.querySelector({sel});
   if (!el) return {{ok:false, reason:'not-found'}};
   const t = el.tagName ? el.tagName.toLowerCase() : '';
-  let v = null;
-  if (t === 'input' || t === 'textarea') v = el.value;
-  else {{
+
+  // **取文本要按「最可能真的有内容」的顺序试，不能只看 value。**
+  //
+  // 2026-12-11 实测：Messenger 的对话输入框是一个
+  // `role="textbox"` 的 div（contenteditable），它的 `value`
+  // 永远是 undefined —— 内容在 textContent 里。
+  //
+  // 而反过来，某些受控 input 的 textContent 是空的、只有 value 有值。
+  //
+  // 所以这里把两个都取出来，交给 Rust 侧判「哪个像真正的输入」，
+  // 而不是在 JS 里猜。判据是：非空、且不是纯占位符。
+  const vals = [];
+  if (t === 'input' || t === 'textarea') {{
+    vals.push(el.value);
+  }} else {{
+    vals.push(el.value);
+    vals.push(el.innerText);
+    vals.push(el.textContent);
     const inner = el.querySelector('input, textarea');
-    if (inner) v = inner.value;
-    else v = el.innerText || el.textContent || '';
+    if (inner) vals.push(inner.value);
   }}
-  return {{ok:true, value: v === null ? '' : String(v)}};
+  // placeholder 要单独排除：某些组件会把提示文字放进 textContent
+  const ph = el.getAttribute('placeholder') || '';
+  const cleaned = vals
+    .filter(v => typeof v === 'string' && v.length > 0)
+    .map(v => v.trim())
+    .filter(v => v.length > 0 && v !== ph.trim());
+
+  return {{ok:true, candidates: cleaned}};
 }})()"#,
                     sel = serde_json::to_string(selector)?
                 );
                 if let Ok(v) = cdp.eval(&probe).await {
                     if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                        let got = v.get("value").and_then(Value::as_str).unwrap_or("");
                         let want = text.as_str();
-                        // 只做「包含」判断而不是严格相等：
-                        // 有些输入框会自己加空格、或者保留原有前缀。
-                        // 但**重复注入**这种情况一定不包含原串，会被抓住。
-                        if !got.contains(want) {
+                        // **多个候选值里只要有一个包含目标串就算成功。**
+                        //
+                        // 2026-12-11 实测：Messenger 的输入框是
+                        // `role="textbox"` 的 div，它的 `value` 是 undefined、
+                        // 内容在 textContent 里。而某些受控 input 反过来。
+                        //
+                        // 所以在 JS 里把两个都收集成候选数组，这里逐个判。
+                        // 只要有一个包含目标串 —— 就说明输入真的进去了。
+                        //
+                        // **仍然只做「包含」判断而不是严格相等**：
+                        // 输入框可能自带前缀（实测那是个终端式输入，
+                        // 内容会变成 `CORIE 顾问: $test`）。
+                        // 而**重复注入**（`ttustatustustatu`）一定不包含
+                        // 完整的目标串，会被抓住。
+                        let candidates: Vec<String> = v
+                            .get("candidates")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let hit = candidates.iter().any(|c| c.contains(want));
+                        if !hit {
                             return Err(anyhow!(
                                 "往 {selector} 输入的内容和预期不一致：\n\
                                  想输入：{want}\n\
-                                 实际是：{got}\n\
+                                 实际读到：{}\n\
                                  这种不一致通常是受控输入组件跟不上按键节奏造成的，\
-                                 会重复注入同一个字符。任务不能报成功。"
+                                 会重复注入同一个字符。任务不能报成功。",
+                                if candidates.is_empty() {
+                                    "（空）".to_string()
+                                } else {
+                                    candidates.join(" | ")
+                                }
                             ));
                         }
                     }
@@ -2374,7 +2422,7 @@ const IDEMPOTENT_ERRORS: [&str; 2] = [
     "module-not-found",
 ];
 
-const OBSERVE_FIELDS: [&str; 19] = [
+const OBSERVE_FIELDS: [&str; 20] = [
     "url",
     "flowStage",
     "helper",
@@ -2438,6 +2486,8 @@ const OBSERVE_FIELDS: [&str; 19] = [
     "minigame",
     // solver 自己的日志：分辨「没看到 DOM」「点了但时机不对」「卡在等关闭」。
     "solverLog",
+    // 页面上所有可输入元素（Messenger 的输入框没有 data-component-name）。
+    "inputs",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -2544,6 +2594,70 @@ fn observe_expr(field: &str) -> Option<&'static str> {
     // 按钮文字能看出游戏处于哪个阶段（「解密」/「连接中」）
     buttonText: btn ? (btn.textContent || '').trim().slice(0, 20) : ''
   });
+})()"#
+        }
+        // **页面上所有可输入的元素。**
+        //
+        // 2026-12-11 加。起因：Messenger 的对话输入框**没有**
+        // `data-component-name` —— 整个 `ui_components` 清单里
+        // 找不到它，只有 `Message` / `MessageContent` 那些展示用的组件。
+        //
+        // 而 `ui_type` 需要一个选择器。没有这个字段就只能靠猜，
+        // 猜错了会打到别的地方（比如搜索框）。
+        //
+        // 第一版只找 `input, textarea, [contenteditable]`，返回 0 条 ——
+        // 说明那个输入框三种都不是。所以第二版把判据放宽成
+        // 「**看起来能打字**」：tabindex >= 0、或者 role=textbox、
+        // 或者带 contenteditable 属性（值可能是任意字符串）。
+        //
+        // 输出：tag、类型、附近组件名、是否可见、以及一个能直接用的选择器。
+        "inputs" => {
+            r#"(() => {
+  const out = [];
+  const seen = new Set();
+  const add = (el) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    const r = el.getBoundingClientRect();
+    let sel = '';
+    if (el.id) {
+      sel = '#' + el.id;
+    } else {
+      const cls = (el.className || '').toString().trim().split(/\s+/).filter(Boolean).slice(0, 1);
+      const tag = el.tagName.toLowerCase();
+      sel = cls.length ? tag + '.' + cls[0] : tag;
+    }
+    const holder = el.closest('[data-component-name]');
+    out.push({
+      tag: el.tagName.toLowerCase(),
+      type: el.getAttribute('type') || '',
+      role: el.getAttribute('role') || '',
+      editable: el.getAttribute('contenteditable') || '',
+      tabindex: el.getAttribute('tabindex') || '',
+      placeholder: el.getAttribute('placeholder') || '',
+      nearText: holder ? holder.getAttribute('data-component-name') : '',
+      value: (el.value || el.textContent || '').slice(0, 40),
+      visible: r.width > 0 && r.height > 0,
+      size: Math.round(r.width) + 'x' + Math.round(r.height),
+      selector: sel,
+      className: (el.className || '').toString().slice(0, 80)
+    });
+  };
+
+  // 标准输入
+  document.querySelectorAll('input, textarea').forEach(add);
+  // contenteditable（值可能是 true / "" / plaintext-only）
+  document.querySelectorAll('[contenteditable]').forEach(add);
+  // 富文本编辑器常见的 role
+  document.querySelectorAll('[role="textbox"], [role="combobox"]').forEach(add);
+  // 兜底：可聚焦且不是按钮/链接的元素
+  document.querySelectorAll('[tabindex]').forEach((el) => {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'button' || tag === 'a') return;
+    add(el);
+  });
+
+  return JSON.stringify({ total: out.length, items: out });
 })()"#
         }
         "text" => "document.body ? document.body.innerText.slice(0,20000) : ''",
