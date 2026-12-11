@@ -1,0 +1,56 @@
+{
+  "note": "在主线服务器上下载指定的文件，下完回读确认。\n\n## 依据（2026-12-11 查到的官方攻略）\n\n拿到 RM7-E1L2CT 的访问权之后，主线要求在它的 FILES 里\n下载三个文件，然后打开它们、再去和 Aurana 交谈：\n\n  Email: From: Chris_Tong.txt\n  Component_board 71review.txt\n  Mantis_drone_r4RD(TONG).png\n\n这三个名字是固定的（不是随机的 generated 文件名），\n所以在文件清单里按 `name` 精确匹配就能找到。\n\n## 关键一：fileId 是随机的，文件名才是稳定的\n\n`file.download` 要的是 `fileId`，而那是每次会话都可能变的。\n\n`fill_args` 只查脚本参数，不查回执 —— 所以以前写 `${fileId}`\n根本填不进去，那一步会因为「参数不全」被**静默跳过**，\n而跳过不报错，任务照样报 done。又一个假成功。\n\n2026-12-11 补了 `lookup` 动作和「observed 合并进 args」：\n\n  lookup 按 name 查出 fileId，存成 ${fileId}\n  下一步 fill_args 就能取到了\n\n## 关键二：要先 set.endpoint\n\n`get.files` 读的是**当前 endpoint** 的文件。不先连上目标服务器，\n读回来的是别的服务器的清单 —— 而且不会报错，只会「找不到那个文件名」。\n\n## 步骤\n\n1. set.endpoint 到目标服务器\n2. get.files 拿清单\n3. lookup 按 fileName 查出 fileId\n4. file.download 下单\n5. 断言：下载回执的 data 非空\n\n## 参数\n\n  serverId  目标服务器，默认 RM7-E1L2CT\n  fileName  要下载的文件名，默认 Email: From: Chris_Tong.txt\n\n## 判据\n\n`COR3_AUTOJOB_SAI_FILE_DOWNLOAD` 的 `data` 非空才算下到。\n不靠「调用了」判。",
+
+  "defaults": {
+    "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0",
+    "fileName": "Email: From: Chris_Tong.txt"
+  },
+
+  "steps": [
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobSetEndpoint",
+      "args": ["${serverId}"],
+      "waitFor": "COR3_WS_ENDPOINT_RESULT",
+      "waitMs": 20000
+    },
+    { "do": "wait", "ms": 1500 },
+
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetFiles",
+      "args": ["${serverId}"],
+      "waitFor": "COR3_AUTOJOB_SAI_FILES",
+      "waitMs": 15000
+    },
+
+    { "do": "wait", "ms": 800 },
+
+    {
+      "do": "lookup",
+      "field": "COR3_AUTOJOB_SAI_FILES",
+      "path": "data.files",
+      "where": "name",
+      "equals": "${fileName}",
+      "take": "fileId",
+      "saveAs": "fileId"
+    },
+
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobFileDownload",
+      "args": ["${serverId}", "${fileId}"],
+      "waitFor": "COR3_AUTOJOB_SAI_FILE_DOWNLOAD",
+      "waitMs": 20000
+    },
+    { "do": "wait", "ms": 1500 },
+
+    {
+      "do": "assert",
+      "field": "COR3_AUTOJOB_SAI_FILE_DOWNLOAD",
+      "path": "data",
+      "notEmpty": true,
+      "why": "下载回执的 data 是空的，说明这个 fileId 没被接受 —— 文件没下到。注意 error 为 null 也可能是这种情况。"
+    }
+  ]
+}

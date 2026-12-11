@@ -307,6 +307,63 @@ pub enum Action {
     },
     /// 等待。
     Wait { ms: u64 },
+    /// **在回执里按某个字段的值查找，把结果记进 result。**
+    ///
+    /// ## 为什么需要它（2026-12-11 实测）
+    ///
+    /// 主线要在 `RM7-E1L2CT` 上下载三个文件。文件清单的回执长这样：
+    ///
+    /// ```text
+    /// {"files":[
+    ///   {"fileId":"f5_4182","name":"db_4182.bin",...},
+    ///   {"fileId":"019d6e10-...","name":"Email: From: Chris_Tong.txt",...},
+    ///   ...
+    /// ]}
+    /// ```
+    ///
+    /// 而 `file.download` 要的是 `fileId`。问题在于：
+    ///
+    /// - 文件名是**固定**的（攻略里写死的那三个）
+    /// - 文件 id 是**随机**的（每次会话可能不同）
+    /// - `fill_args` 只认脚本参数，不能从回执里取值
+    ///
+    /// 于是在脚本里写 `${fileId}` 填不进去，整步被跳过 ——
+    /// 而跳过不是错误，任务照样报 done。又一个假成功。
+    ///
+    /// 这个动作补上那一环：在 `field` 指的数组里，找 `where` 那个
+    /// 键等于 `equals` 的元素，取 `take` 那个键，存成 `saveAs`。
+    ///
+    /// ```json
+    /// { "do": "lookup",
+    ///   "field": "COR3_AUTOJOB_SAI_FILES",
+    ///   "path": "data.files",
+    ///   "where": "name",
+    ///   "equals": "Email: From: Chris_Tong.txt",
+    ///   "take": "fileId",
+    ///   "saveAs": "fileId" }
+    /// ```
+    ///
+    /// 之后 `helper_call` 的 args 里写 `${fileId}` 就能取到。
+    ///
+    /// 找不到就报错，不许悄悄放过 —— 放过的话后面那步会因为
+    /// 参数缺失被跳过，而跳过不报错。
+    Lookup {
+        /// 从哪个 result 键里找（是前面某个 `helper_call` 的 `waitFor`）。
+        field: String,
+        /// 在回执里往下钻的路径，点号分隔。空表示回执本身。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// 匹配哪个键。
+        #[serde(rename = "where")]
+        where_key: String,
+        /// 那个键要等于什么（字符串比较）。
+        equals: String,
+        /// 取命中元素的哪个键。
+        take: String,
+        /// 存成什么名字，供后续 `${name}` 使用。
+        #[serde(rename = "saveAs")]
+        save_as: String,
+    },
     /// **刷新当前页面。**
     ///
     /// ## 为什么需要它（2026-12-11 实测）
@@ -416,6 +473,7 @@ impl Action {
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
             Action::Wait { .. } => "wait",
+            Action::Lookup { .. } => "lookup",
             Action::ReloadPage { .. } => "reload_page",
             Action::Assert { .. } => "assert",
         }
@@ -621,6 +679,13 @@ impl Action {
             Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),
             Action::Wait { ms } => format!("wait:{ms}"),
+            Action::Lookup {
+                field,
+                where_key,
+                equals,
+                save_as,
+                ..
+            } => format!("lookup:{field}:{where_key}={equals}:->{save_as}"),
             Action::ReloadPage { .. } => "reload_page".to_string(),
             Action::Assert { field, path, .. } => {
                 format!("assert:{}:{}", field, path.clone().unwrap_or_default())

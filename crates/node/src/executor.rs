@@ -1673,8 +1673,37 @@ impl Executor {
                     args: cor3_common::args_snapshot(&args),
                 });
                 for (i, step) in steps.iter().enumerate() {
+                    // **`lookup` 存进 observed 的变量也要能填进 `${...}`。**
+                    //
+                    // 2026-12-11 实测的需求：主线下载文件的流程是
+                    // 「先 get.files 拿清单 → lookup 按文件名查出 fileId →
+                    //   file.download(serverId, fileId)」。
+                    //
+                    // 而 `fill_args` 只查 `args`（脚本 defaults + 调用方参数），
+                    // 不查 `observed`。于是 lookup 存下的 fileId 填不进去，
+                    // 那一步会因为「参数不全」被**静默跳过** —— 跳过不报错，
+                    // 任务照样报 done。那是这个项目反复踩的假成功。
+                    //
+                    // 所以每步之前把 `observed` 里的**标量**合并进 args：
+                    // 只合并字符串/数字/布尔，不合并对象和数组 ——
+                    // 后者塞进 args 会让 `args_snapshot` 撑大，
+                    // 而且脚本里真要引用整份回执的情况没有。
+                    //
+                    // 优先级：脚本参数 > observed。
+                    // 参数是调用方明确要的，observed 是推导出来的中间值。
+                    let mut fill: serde_json::Map<String, Value> = serde_json::Map::new();
+                    for (k, v) in observed.iter() {
+                        if matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                            fill.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Value::Object(m) = &args {
+                        for (k, v) in m {
+                            fill.insert(k.clone(), v.clone());
+                        }
+                    }
                     // 参数没给全的步骤直接跳过，脚本里不用写条件分支
-                    let Some(step) = cor3_common::fill_args(step, &args)
+                    let Some(step) = cor3_common::fill_args(step, &Value::Object(fill))
                         .with_context(|| format!("脚本 {name} 第 {i} 步的参数填不进去"))?
                     else {
                         books[slot].skipped += 1;
@@ -1736,6 +1765,127 @@ impl Executor {
                 let ms = (*ms).min(60_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(format!("wait {ms}ms"))
+            }
+            Action::Lookup {
+                field,
+                path,
+                where_key,
+                equals,
+                take,
+                save_as,
+            } => {
+                // **在回执里按值查找，把结果存进 result。**
+                //
+                // 2026-12-11 实测的需求：主线要在 RM7-E1L2CT 上下载三个文件，
+                // 文件名固定、fileId 随机。而 `file.download` 要的是 fileId。
+                //
+                // `fill_args` 只认脚本参数，不能从回执里取值 ——
+                // 于是 `${fileId}` 填不进去、整步被跳过，而**跳过不报错**，
+                // 任务照样报 done。又一个假成功。
+                //
+                // 这个动作补上那一环。
+                let Some(start) = observed.get(field.as_str()) else {
+                    return Err(anyhow!(
+                        "lookup 失败：result 里没有 `{field}`。\n\
+                         前面没有步骤真的收到这条回执 —— 检查那个 helper_call 的 waitFor 名字。"
+                    ));
+                };
+                let mut cur: Value = start.clone();
+
+                if let Some(p) = path.as_deref().filter(|p| !p.is_empty()) {
+                    for seg in p.split('.') {
+                        let next = match &cur {
+                            Value::Object(m) => m.get(seg).cloned(),
+                            Value::Array(a) => match seg.parse::<usize>() {
+                                Ok(i) => a.get(i).cloned(),
+                                Err(_) => a.last().and_then(|last| match last {
+                                    Value::Object(m) => m.get(seg).cloned(),
+                                    _ => None,
+                                }),
+                            },
+                            _ => None,
+                        };
+                        match next {
+                            Some(v) => cur = v,
+                            None => {
+                                return Err(anyhow!(
+                                    "lookup 失败：`{field}` 里没有路径 `{p}`（卡在 `{seg}`）"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let Some(items) = cur.as_array() else {
+                    return Err(anyhow!(
+                        "lookup 失败：`{field}`{} 不是数组，没法按 `{where_key}` 匹配。\n\
+                         实际类型：{}",
+                        path.as_deref()
+                            .filter(|p| !p.is_empty())
+                            .map(|p| format!(" 的 `{p}`"))
+                            .unwrap_or_default(),
+                        match &cur {
+                            Value::Null => "null",
+                            Value::Bool(_) => "bool",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Object(_) => "object",
+                            Value::Array(_) => "array",
+                        }
+                    ));
+                };
+
+                let hit = items.iter().find(|it| {
+                    it.get(where_key.as_str())
+                        .map(|v| match v {
+                            Value::String(s) => s == equals,
+                            other => &other.to_string() == equals,
+                        })
+                        .unwrap_or(false)
+                });
+
+                let Some(hit) = hit else {
+                    // **报错要列出候选值。**
+                    //
+                    // 只说「没找到」的话，改脚本的人不知道是名字打错了
+                    // 还是这个文件根本不在这台服务器上。
+                    let near: Vec<String> = items
+                        .iter()
+                        .filter_map(|it| it.get(where_key.as_str()))
+                        .filter_map(Value::as_str)
+                        .take(8)
+                        .map(str::to_string)
+                        .collect();
+                    return Err(anyhow!(
+                        "lookup 失败：在 {} 个元素里找不到 `{where_key}` == `{equals}`。\n\
+                         前几个候选：{}\n\
+                         如果这里没有你要的名字，说明它不在这台服务器上 ——\
+                         别改脚本去凑，先确认目标服务器对不对。",
+                        items.len(),
+                        near.join(" / ")
+                    ));
+                };
+
+                let Some(v) = hit.get(take.as_str()) else {
+                    return Err(anyhow!(
+                        "lookup 失败：命中的元素里没有 `{take}`。\n\
+                         命中元素：{}",
+                        serde_json::to_string(hit)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(400)
+                            .collect::<String>()
+                    ));
+                };
+
+                observed.insert(save_as.clone(), v.clone());
+                Ok(format!(
+                    "lookup {field}: {where_key}={equals} -> {save_as}={}",
+                    match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    }
+                ))
             }
             Action::ReloadPage { wait_ms } => {
                 // **刷新页面清掉卡死的浮层。**
