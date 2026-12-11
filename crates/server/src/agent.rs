@@ -230,6 +230,39 @@ pub fn classify_failure(text: &str) -> FailureKind {
         // 但**不能**当成功。归到这一类是因为处置方式相同：
         // 脚本要改，账号不用动。
         "断言失败",
+        // **`inside` 定位失败（2026-12-11 补）**
+        //
+        // 实测原文：
+        //   「滚动前定位失败：在含「Cypher+ v1.4」的容器里找不到
+        //     [data-component-name="LotCard"]：找不到含该文字的容器」
+        //
+        // 它原本落进 `Unknown`，不解封 —— 于是 seq1 买一次软件
+        // 就被 block 一次。
+        //
+        // 而这条与账号无关：目标商品不在当前市场页面上
+        // （可能售罄、可能翻到第二页、可能名字不一致）。
+        // 处置方式是改脚本或换时机，账号是好的。
+        "找不到含该文字的容器",
+        "容器里没有目标元素",
+        // 视口外：要滚动，脚本该加 ui_scroll_to
+        "元素中心点在视口之外",
+        // 被挡住：要先关挡路的窗口
+        "被「",
+        // **helper 参数个数不对（2026-12-11 补）**
+        //
+        // 实测原文：
+        //   「__cor3AutoJobGetMarketOptions 需要 1 个位置参数，
+        //     实际签名如下，但这里只给了 0 个」
+        //
+        // 这是 `check_helper_args` 的预检拦下来的 —— 它做得对，
+        // 但这条错误落进 `Unknown` 于是不解封，seq1 就那样被 block。
+        //
+        // 与账号无关：脚本调错了参数个数。
+        "需要 1 个位置参数",
+        "需要 2 个位置参数",
+        "需要 3 个位置参数",
+        "只给了 0 个",
+        "只给了 1 个",
     ] {
         if t.contains(ui) {
             return FailureKind::UiNotFound;
@@ -536,6 +569,16 @@ mod tests {
             "脚本 mainline-hack 第 16 步失败：断言失败：`COR3_AUTOJOB_SAI_LOGIN_STATUS` 的 `data.activeAccesses` 是空的（实际 []）。",
             // 参数缺失
             "脚本 foo 第 2 步的参数填不进去",
+            // `inside` 定位失败（买 Cypher+ 时实测原文）
+            "脚本 mainline-buy-software 第 9 步失败：滚动前定位失败：在含「Cypher+ v1.4」的容器里找不到 [data-component-name=\"LotCard\"]：找不到含该文字的容器",
+            // 视口外（买 Porter-lite 时实测原文）
+            "点击失败 [data-cor3-inside=\"__cor3_inside_1796963437869\"]：元素中心点在视口之外，真实鼠标点不到",
+            // 被挡住（买软件时实测原文）
+            "点击失败 [data-component-name=\"TabBarItem-NETWORK_MAP\"]：被「ItemSideoutOverlay」挡住。",
+            // helper 参数个数不对（查市场时实测原文）
+            "__cor3AutoJobGetMarketOptions 需要 1 个位置参数，实际签名如下，但这里只给了 0 个。再这样报错，只发一次 WS 消息然后默认什么都不做",
+            // 空 args 调用（另一种写法）
+            "__cor3AutoJobGetFiles 需要 1 个位置参数",
         ] {
             assert_eq!(
                 classify_failure(e),
