@@ -216,6 +216,7 @@ async fn main() -> Result<()> {
                         tasks = r.tasks,
                         ledger = r.ledger,
                         events = r.events,
+                        truncated = r.truncated,
                         keep_days,
                         keep_tasks,
                         "裁剪历史"

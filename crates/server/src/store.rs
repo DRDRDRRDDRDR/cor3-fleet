@@ -154,11 +154,17 @@ pub struct PruneReport {
     pub tasks: usize,
     pub ledger: usize,
     pub events: usize,
+    /// 被截断的超大 result 条数。
+    ///
+    /// 2026-12-11 加。`mainline-status` 的 result 里塞了整份服务器拓扑，
+    /// 单条 208KB，导致状态文件长到 33MB。截断后单独计数，
+    /// 否则日志里只会看到「tasks=0」而文件却小了，对不上。
+    pub truncated: usize,
 }
 
 impl PruneReport {
     pub fn is_empty(&self) -> bool {
-        self.tasks == 0 && self.ledger == 0 && self.events == 0
+        self.tasks == 0 && self.ledger == 0 && self.events == 0 && self.truncated == 0
     }
 }
 
@@ -1492,6 +1498,56 @@ impl Store {
 
         self.with(|db| {
             let mut report = PruneReport::default();
+
+            // **单条任务的结果太大时截断它。**
+            //
+            // 2026-12-11 实测：`cor3-state.json` 长到 33MB，
+            // 而 `tasks` 表 3018 条占了 32.9MB —— 平均每条 11KB，
+            // 最大的几条 `mainline-status` 各 208KB。
+            //
+            // 原因：`mainline-status` 的 result 里塞了整份服务器拓扑
+            // （`COR3_WS_MAP_DATA` 有十几个 server、几十条 connection，
+            // 每条都带完整的 color / icon / 描述）。它是有用的诊断数据，
+            // 但不该以这个体积永久留在状态文件里。
+            //
+            // 33MB × 每 400ms 全量落盘 = 每秒 80MB 的磁盘写入。
+            // 那会把整个系统的响应拖垮，6 小时无人值守根本撑不住。
+            //
+            // 处理方式：超过 `MAX_RESULT_BYTES` 的 result 换成一条
+            // **说明**，而不是整个丢掉 —— 丢掉的话事后查「那次任务
+            // 到底读到了什么」就永远没有答案了。
+            //
+            // 判据用序列化后的字节数，不是字段数：字段多不一定大，
+            // 而一个 `raw` 字符串可以几 MB。
+            const MAX_RESULT_BYTES: usize = 8 * 1024;
+            for t in db.tasks.values_mut() {
+                if t.result.is_null() {
+                    continue;
+                }
+                let size = serde_json::to_string(&t.result)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if size <= MAX_RESULT_BYTES {
+                    continue;
+                }
+                // 保留键名清单，让人知道原本有什么
+                let keys: Vec<String> = t
+                    .result
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                t.result = json!({
+                    "truncated": true,
+                    "reason": format!(
+                        "原 result 有 {size} 字节，超过 {MAX_RESULT_BYTES} 的上限，\
+                         已截断以免状态文件无限膨胀"
+                    ),
+                    "originalKeys": keys,
+                    // 错误信息永远要留 —— 它是最小、也最有用的一段
+                    "error": t.result.get("error").cloned().unwrap_or(Value::Null),
+                });
+                report.truncated += 1;
+            }
 
             // 每个账号最后一条已结束任务：锁死
             let mut newest: HashMap<String, (i64, String)> = HashMap::new();
@@ -3644,6 +3700,133 @@ mod tests {
         assert_eq!(
             live.state, "running",
             "running 必须原样保留 —— 作废它等于制造孤儿回执。"
+        );
+    }
+
+    /// **超大 result 必须被截断，但错误信息要留。**
+    ///
+    /// ## 这条守的是哪次磁盘拖垮（2026-12-11 实测）
+    ///
+    /// `cor3-state.json` 长到 **33MB**，而 `tasks` 表 3018 条占 32.9MB ——
+    /// 平均每条 11KB，最大的几条 `mainline-status` 各 **208KB**。
+    ///
+    /// 原因：`mainline-status` 的 result 里塞了整份服务器拓扑
+    /// （`COR3_WS_MAP_DATA` 十几个 server、几十条 connection，
+    /// 每条都带完整的 color / icon / 描述）。
+    ///
+    /// 后果：33MB × 每 400ms 全量落盘 = 每秒 80MB 磁盘写入。
+    /// 6 小时无人值守根本撑不住。
+    ///
+    /// ## 为什么截断后要留错误和键名
+    ///
+    /// 整个丢掉的话，事后查「那次任务到底读到了什么」就永远没有答案了。
+    /// 而 `error` 是最小也最有用的一段 —— 它是排查的起点。
+    #[test]
+    fn oversized_results_are_truncated_but_keep_the_error() {
+        let s = tmp_store("prune-truncate");
+        let now = 1_700_000_000;
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        // 造一条 20KB 的 result（超过 8KB 上限）
+        let blob = "x".repeat(20_000);
+        let task = Task {
+            id: "fat-1".into(),
+            request_key: "seq1/fat-1".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Mainline,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        s.enqueue(task, now);
+        s.set_task_state("fat-1", "running");
+        s.finish_task(
+            "fat-1",
+            TaskState::Failed,
+            json!({
+                "COR3_WS_MAP_DATA": {"blob": blob},
+                "error": "sai-hack-impossible：算力不够",
+            }),
+            vec![],
+            now,
+        );
+
+        let before = s
+            .tasks()
+            .into_iter()
+            .find(|t| t.task.id == "fat-1")
+            .expect("任务还在")
+            .result
+            .to_string()
+            .len();
+        assert!(
+            before > 10_000,
+            "前提：造出来的 result 确实很大（{before}）"
+        );
+
+        let r = s.prune(now + 1, 14, 3000);
+        assert_eq!(r.truncated, 1, "应该截断 1 条");
+
+        let after = s
+            .tasks()
+            .into_iter()
+            .find(|t| t.task.id == "fat-1")
+            .expect("任务还在")
+            .result;
+
+        assert_eq!(
+            after.get("truncated").and_then(Value::as_bool),
+            Some(true),
+            "要明确标出被截断了。不标的话，看到空 result 会以为是任务没读到东西。"
+        );
+        assert_eq!(
+            after.get("error").and_then(Value::as_str),
+            Some("sai-hack-impossible：算力不够"),
+            "**错误信息必须留下。**\n\
+             它是最小也最有用的一段 —— 截断的目的是省空间，\n\
+             不是让人事后查不出为什么失败。"
+        );
+        assert!(
+            after.get("originalKeys").is_some(),
+            "要留键名清单，让人知道原本有什么。\n\
+             整个丢掉的话，事后查「那次到底读到了什么」永远没有答案。"
+        );
+        assert!(
+            after.to_string().len() < 2_000,
+            "截断后要真的小（实际 {} 字节）",
+            after.to_string().len()
+        );
+    }
+
+    /// 小的 result 不许动。
+    #[test]
+    fn small_results_are_left_alone() {
+        let s = tmp_store("prune-keep-small");
+        let now = 1_700_000_000;
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        run_task(
+            &s,
+            "small-1",
+            "seq1",
+            json!({"progress": 183, "credits": 20774}),
+            TaskState::Done,
+            now,
+        );
+
+        let r = s.prune(now + 1, 14, 3000);
+        assert_eq!(r.truncated, 0, "小 result 不该被截断");
+
+        let after = s
+            .tasks()
+            .into_iter()
+            .find(|t| t.task.id == "small-1")
+            .expect("任务还在")
+            .result;
+        assert_eq!(
+            after.get("progress").and_then(Value::as_i64),
+            Some(183),
+            "原内容要原样保留"
         );
     }
 
