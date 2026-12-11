@@ -595,14 +595,153 @@ pub(crate) fn sanitize_expect(raw: &Value) -> Option<Value> {
     }
 }
 
+/// 把模型输出削成「一段能解析的 JSON」。
+///
+/// ## 为什么用「试解析 + 逐步放宽」而不是一套固定规则
+///
+/// 模型的输出形态会变：有时带代码围栏、有时带 `<result>` 标签、
+/// 有时前后各写一段解释。**先写死一套剥离规则，规则没覆盖到的新形态
+/// 就会让整次调用白花**（额度 400 里的一次）。
+///
+/// 而 2026-12-11 实测的那种形态特别刁：`</result>` 出现在
+/// JSON **之后**，前面什么都没有：
+///
+/// ```text
+/// "}</result>
+/// 花括号：16 个 { / 16 个 }
+/// ```
+///
+/// 报错 `trailing characters at line 1 column 3336` ——
+/// JSON 本身完全正确，只是后面跟着尾巴。
+///
+/// ## 顺序
+///
+/// 1. 原样试一次（最常见，也最便宜）
+/// 2. 剥代码围栏
+/// 3. 剥两端标签
+/// 4. 取第一个 `{` 到最后一个 `}`
+/// 5. 组合 2+3+4
+///
+/// 每一层只在**上一层失败时**才试 —— 不预先猜。
 fn strip_fences(s: &str) -> String {
-    let t = s.trim();
-    let t = t
-        .strip_prefix("```json")
-        .or_else(|| t.strip_prefix("```"))
-        .unwrap_or(t);
-    let t = t.strip_suffix("```").unwrap_or(t);
-    t.trim().to_string()
+    fn ok(t: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(t.trim()).is_ok()
+    }
+
+    let raw = s.trim();
+    if ok(raw) {
+        return raw.to_string();
+    }
+
+    // 剥代码围栏
+    let unfenced = {
+        let t = raw
+            .strip_prefix("```json")
+            .or_else(|| raw.strip_prefix("```"))
+            .unwrap_or(raw);
+        t.strip_suffix("```").unwrap_or(t).trim().to_string()
+    };
+    if ok(&unfenced) {
+        return unfenced;
+    }
+
+    // 剥两端标签。
+    //
+    // 判据是「标签必须把 JSON 包在中间」：`<result>{...}</result>`。
+    // 只有 JSON **之后**有标签时（实测那种），这一层不生效 ——
+    // 那种交给下一层按花括号切。
+    let untagged = {
+        let t = unfenced.as_str();
+        match (t.find('>'), t.rfind('<')) {
+            (Some(open), Some(close)) if open < close => {
+                let inner = t[open + 1..close].trim();
+                if inner.contains('{') && ok(inner) {
+                    inner.to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+            _ => t.to_string(),
+        }
+    };
+    if ok(&untagged) {
+        return untagged;
+    }
+
+    // 取第一个 `{` 到与它配对的那个 `}`。
+    //
+    // **不能简单取「最后一个 `}`」。**
+    //
+    // 2026-12-11 实测的原文：
+    //
+    //   {"decisions":[],"notes":"ok"}</result>
+    //   花括号：2 个 { / 2 个 }
+    //
+    // 那段说明里本身就有 `{` 和 `}` —— 取最后一个 `}` 会把说明也包进来，
+    // 解析报 `Extra data: line 1 column 30`。
+    //
+    // 正确做法：从第一个 `{` 开始扫，按括号深度配对，深度归零就停。
+    // 同时要跳过字符串里的括号（`"reason": "a } b"` 是完全合法的 JSON）。
+    let braced = take_first_json_object(&untagged);
+    if ok(&braced) {
+        return braced;
+    }
+
+    // 都不行就把最宽松的那份交出去 —— 让调用方的报错带上真实内容，
+    // 而不是给一个「什么都没做」的空串。
+    braced
+}
+
+/// 从字符串里取出**第一个括号配对完整的 JSON 对象**。
+///
+/// 扫描时跟踪两件事：
+///   1. 括号深度
+///   2. 是否在字符串内部（`"` 之间，考虑 `\"` 转义）
+///
+/// 字符串内部的 `{` / `}` 不算深度 —— 否则 `"key": "a } b"` 会让
+/// 深度提前归零，切出来的对象缺一半。
+///
+/// 括号不配对时返回剩下的全部（让调用方拿真实内容去报错，
+/// 而不是给个空串）。
+fn take_first_json_object(s: &str) -> String {
+    let start = match s.find('{') {
+        Some(i) => i,
+        None => return s.trim().to_string(),
+    };
+
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return s[start..=i].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 没配对上：把从 `{` 到结尾都交出去
+    s[start..].trim().to_string()
 }
 
 #[cfg(test)]
@@ -616,6 +755,105 @@ mod tests {
         assert_eq!(out.decisions.len(), 1);
         assert_eq!(out.decisions[0].account, "seq6");
         assert_eq!(out.decisions[0].actions[0].name(), "playbook");
+    }
+
+    /// **模型把上游的 XML 标签一起吐出来时也要能解析。**
+    ///
+    /// 2026-12-11 实测的错误原文：
+    ///
+    /// ```text
+    /// 总管输出不是合法的 JSON。
+    /// 结尾是：…4/seq5/seq6 的节点近期多次「排队超时」…
+    /// "}</result>
+    /// 花括号：16 个 { / 16 个 }
+    /// ```
+    ///
+    /// 报错是 `trailing characters at line 1 column 3336` ——
+    /// JSON 本身完全正确，只是后面跟着 `</result>` 和一段说明。
+    ///
+    /// 模型不知道自己被包在哪个标签里，那是上游的事，但它会模仿。
+    /// 这条不处理的话，那一次总管调用就白花了（额度 400 里的一次）。
+    #[test]
+    fn parses_json_wrapped_in_result_tags() {
+        let raw = "{\"decisions\":[],\"notes\":\"ok\"}</result>\n花括号：2 个 { / 2 个 }";
+        let out: PlannerOut =
+            serde_json::from_str(&strip_fences(raw)).expect("外层标签和尾部说明必须被削掉");
+        assert_eq!(out.notes, "ok");
+    }
+
+    /// JSON 前后各有一段解释时也要能解析。
+    #[test]
+    fn parses_json_with_surrounding_prose() {
+        let raw = "好的，我的判断如下：\n{\"decisions\":[],\"notes\":\"n\"}\n以上就是本轮的决定。";
+        let out: PlannerOut = serde_json::from_str(&strip_fences(raw)).expect("前后废话必须被削掉");
+        assert_eq!(out.notes, "n");
+    }
+
+    /// **字符串里的 `<` 不许被当成标签切掉。**
+    ///
+    /// 这条守的是第 2 层处理的边界：`"reason": "a < b"` 是完全合法的
+    /// JSON。如果无脑取 `find('<')`，会把字符串切断、整个 JSON 毁掉。
+    ///
+    /// 判据是「标签必须在两端」—— 中间的 `<` 不动。
+    #[test]
+    fn does_not_mistake_less_than_in_string_for_a_tag() {
+        let raw = r#"{"decisions":[],"notes":"a < b 且 c > d"}"#;
+        let out: PlannerOut =
+            serde_json::from_str(&strip_fences(raw)).expect("字符串里的尖括号不许被当成标签");
+        assert_eq!(out.notes, "a < b 且 c > d");
+    }
+
+    /// **说明文字里的花括号不许被算进 JSON。**
+    ///
+    /// 这是 2026-12-11 实测那次真正卡住的地方。原文结尾：
+    ///
+    /// ```text
+    /// {"decisions":[],"notes":"ok"}</result>
+    /// 花括号：2 个 { / 2 个 }
+    /// ```
+    ///
+    /// 那段说明**本身就含 `{` 和 `}`**。所以「取最后一个 `}`」
+    /// 会把说明也包进来，解析报 `Extra data: line 1 column 30`。
+    ///
+    /// 正确做法是按括号深度配对，深度归零就停。
+    #[test]
+    fn ignores_braces_in_trailing_prose() {
+        let raw = "{\"decisions\":[],\"notes\":\"ok\"}</result>\n花括号：2 个 { / 2 个 }";
+        let out: PlannerOut =
+            serde_json::from_str(&strip_fences(raw)).expect("说明文字里的花括号不许干扰");
+        assert_eq!(out.notes, "ok");
+    }
+
+    /// **字符串里的花括号不许影响配对。**
+    ///
+    /// `"reason": "a } b"` 是完全合法的 JSON。如果扫描时不看字符串状态，
+    /// 那个 `}` 会让深度提前归零，切出来的对象缺一半。
+    #[test]
+    fn braces_inside_strings_do_not_close_the_object() {
+        let raw = r#"{"decisions":[],"notes":"a } b { c"}"#;
+        let out: PlannerOut =
+            serde_json::from_str(&strip_fences(raw)).expect("字符串里的花括号不许影响配对");
+        assert_eq!(out.notes, "a } b { c");
+    }
+
+    /// 转义引号也不许把字符串状态搞乱。
+    #[test]
+    fn escaped_quotes_do_not_break_scanning() {
+        let raw = r#"{"decisions":[],"notes":"引号 \" 和花括号 } 都在字符串里"}"#;
+        let out: PlannerOut = serde_json::from_str(&strip_fences(raw)).expect("转义引号要正确处理");
+        assert!(out.notes.contains("花括号"));
+    }
+
+    /// 嵌套对象不许被截断。
+    ///
+    /// 取第一个 `}` 会把 `decisions` 数组里的对象切断 ——
+    /// `PlannerOut` 永远有嵌套，所以只能取最后一个 `}`。
+    #[test]
+    fn keeps_nested_objects_intact() {
+        let raw = r#"{"decisions":[{"account":"seq1","kind":"daily","actions":[{"do":"wait","ms":100}]}],"notes":"x"}"#;
+        let out: PlannerOut = serde_json::from_str(&strip_fences(raw)).expect("嵌套结构必须完整");
+        assert_eq!(out.decisions.len(), 1);
+        assert_eq!(out.decisions[0].actions.len(), 1);
     }
 
     #[test]
