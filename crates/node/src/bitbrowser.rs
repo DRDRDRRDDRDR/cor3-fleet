@@ -18,7 +18,13 @@ use serde_json::{json, Value};
 pub struct BitBrowser {
     base: String,
     key: String,
+    /// 重操作用（`browser-open` 要启动 Chromium，给 120 秒）。
     http: reqwest::Client,
+    /// 探活用（端口查询、/json/list 这种只读轻请求，给 20 秒）。
+    ///
+    /// 分开的理由见 `new()` 里的注释：一个超时值同时满足
+    /// 「启动浏览器」和「快速探活」是不可能的。
+    http_fast: reqwest::Client,
     /// 指纹浏览器本机接口限制每秒 5 个请求，这里串行化并保持最小间隔。
     gate: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
@@ -28,7 +34,23 @@ impl BitBrowser {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
             key: key.into(),
+            // **两个 client，超时常数分开定。**
+            //
+            // 2026-12-11 实测的教训：原来只有一个 20 秒的 client，
+            // 而 `browser-open` 要启动整个 Chromium 实例 ——
+            // 冷启动 + 加载扩展经常超过 20 秒，于是报
+            // `error decoding response body: operation timed out`，
+            // 而环境其实正在启动。长流程脚本（买软件 15 步）也栽在这上面。
+            //
+            // 反过来，端口查询那种只读轻请求如果也给 120 秒，
+            // 出故障时要干等两分钟才知道「连不上」—— 排查被拖死。
+            //
+            // 所以分开：重操作用长超时，探活用短超时。
             http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .expect("http client"),
+            http_fast: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("http client"),
@@ -186,7 +208,12 @@ impl BitBrowser {
     /// 环境的全部调试目标（页面、扩展的 service worker 都在里面）。
     pub async fn targets(&self, env_id: &str) -> Result<Vec<Value>> {
         let port = self.port_of(env_id).await?;
-        let list: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/list"))
+        // 用 fast client（20 秒）而不是 `reqwest::get` 的默认值 ——
+        // 默认没有超时，CDP 端口不通时会一直挂着，把整个任务拖死。
+        let list: Value = self
+            .http_fast
+            .get(format!("http://127.0.0.1:{port}/json/list"))
+            .send()
             .await?
             .json()
             .await?;

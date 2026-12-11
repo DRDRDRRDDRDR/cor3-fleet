@@ -767,10 +767,135 @@ impl Executor {
                 text,
                 count,
                 verify,
+                inside,
             } => {
                 // `count` 默认 1。上限 3 —— 再多就不是双击而是连点器，那是 G7 该管的。
                 let times = count.unwrap_or(1).clamp(1, 3);
-                if let Some(sel) = selector {
+
+                // **`inside`：先按文字收窄到某个容器，再在它内部找目标。**
+                //
+                // 2026-12-11 实测的需求：市场里 7 张商品卡片的购物车按钮
+                // 共用同一个选择器 `[data-component-name="LotCardCartButton"]`。
+                // 直接 `querySelector` 永远返回第一个（PSU 的），
+                // 而点错商品的代价是**真的花钱** —— 买回一件用不上的硬件，
+                // 余额少了、主线还卡着。
+                //
+                // 做法：用 JS 找到「innerText 含这段文字的最小容器」，
+                // 再在它内部 `querySelector`。找到后打一个唯一标记，
+                // 让后面的命中测试与点击都指向它。
+                //
+                // 找不到容器或容器里没有目标 —— 都算失败，不猜。
+                // 这一步的原则是：宁可报错，也不能点错东西。
+                let sel: String = match (inside.as_deref(), selector.clone()) {
+                    (None, Some(s)) => s,
+                    (Some(marker), Some(s)) => {
+                        let js = format!(
+                            r#"(() => {{
+  const want = {marker};
+  // 找「含这段文字的最内层容器」：文本包含它、且**内部确实有目标元素**。
+  //
+  // 2026-12-11 实测两次踩同一个坑：
+  //
+  //  1. 第一次只挑「子元素最少」的容器 —— 选到了标题那一小段 div，
+  //     它当然不含按钮，于是报「容器里没有目标元素」。
+  //  2. 第二次改成「子元素最多」—— 选到了整个市场容器，
+  //     里面第一个 `LotCardCartButton` 是 Access 区那张卡片的，
+  //     于是点了 RM7-E1SCP 的购物车（575 CR 的访问权）。
+  //
+  // 两次都是「容器选错」而不是「按钮不存在」。
+  //
+  // 现在的判据：**必须同时满足「含这段文字」和「内部有目标元素」**，
+  // 然后在这些候选里取**子元素最少**的 —— 那才是「包含这段文字的最小卡片」。
+  const all = [...document.querySelectorAll('div,section,article,li')];
+  const hits = all
+    .filter(n => (n.innerText || '').includes(want))
+    .filter(n => n.querySelector({sel}));
+  if (!hits.length) return JSON.stringify({{ok:false, why:'找不到既含该文字又有目标元素的容器'}});
+  hits.sort((a,b) => a.childElementCount - b.childElementCount);
+  const box = hits[0];
+  const target = box.querySelector({sel});
+  if (!target) {{
+    // **诊断信息要能直接指向下一步。**
+    //
+    // 只说「容器里没有目标元素」的话，改脚本的人不知道是
+    // 「这个容器根本不是那张卡片」还是「卡片里按钮换名字了」。
+    //
+    // 2026-12-11 实测就卡在这里：`Porter-lite r4` 这张卡片里
+    // 找不到 `LotCardCartButton` —— 而市场里明明有 7 个那个组件。
+    // 真相是「含这段文字的最内层容器」选到了一个更小的 div
+    // （只有标题那一段），它当然不含按钮。
+    //
+    // 所以把候选容器的规模、以及它内部有哪些 data-component-name 都吐出来。
+    const kids = [...box.querySelectorAll('[data-component-name]')]
+      .map(n => n.getAttribute('data-component-name')).slice(0, 8);
+    return JSON.stringify({{
+      ok: false,
+      why: '容器里没有目标元素',
+      boxSize: box.childElementCount,
+      boxText: (box.innerText || '').slice(0, 60),
+      kids
+    }});
+  }}
+  const mark = '__cor3_inside_' + Date.now();
+  target.setAttribute('data-cor3-inside', mark);
+  return JSON.stringify({{ok:true, mark}});
+}})()"#,
+                            marker = serde_json::to_string(marker)?,
+                            sel = serde_json::to_string(&s)?
+                        );
+                        let r = cdp.eval(&js).await?;
+                        // **JS 返回的是 JSON 字符串，要再解析一层。**
+                        //
+                        // 2026-12-11 踩到：`JSON.stringify(...)` 的返回值是
+                        // 一个字符串，`cdp.eval` 原样给你。直接 `r.get("ok")`
+                        // 永远拿不到 —— 于是报错显示「为什么：未知」，
+                        // 把「容器里没有目标元素」这条关键信息吞掉了。
+                        //
+                        // 这个坑和 `parse_step_output` 那边是同一类：
+                        // JS 里为了方便读，习惯 `JSON.stringify` 返回；
+                        // Rust 侧必须再 `from_str` 一次。
+                        let r = match r.as_str() {
+                            Some(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                            None => r.clone(),
+                        };
+                        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let why = r.get("why").and_then(Value::as_str).unwrap_or("未知");
+                            // 把诊断细节一起带出来 —— 改脚本的人需要知道
+                            // 选到的是个什么容器、它里面有哪些组件。
+                            let extra = if r.get("kids").is_some() {
+                                format!(
+                                    "\n选到的容器：子元素 {} 个，文本「{}」，内含组件：{}",
+                                    r.get("boxSize").and_then(Value::as_u64).unwrap_or(0),
+                                    r.get("boxText").and_then(Value::as_str).unwrap_or(""),
+                                    r.get("kids")
+                                        .and_then(Value::as_array)
+                                        .map(|a| a
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", "))
+                                        .unwrap_or_default()
+                                )
+                            } else {
+                                String::new()
+                            };
+                            return Err(anyhow!(
+                                "在含「{marker}」的容器里找不到 {s}：{why}{extra}\n\
+                                 这一步不能猜 —— 猜错就是点到别的商品、真的花钱。"
+                            ));
+                        }
+                        let mark = r.get("mark").and_then(Value::as_str).unwrap_or("");
+                        format!("[data-cor3-inside=\"{mark}\"]")
+                    }
+                    (Some(marker), None) => {
+                        return Err(anyhow!(
+                            "`inside` 要与 `selector` 一起用（inside=\"{marker}\" 但没给 selector）"
+                        ));
+                    }
+                    (None, None) => String::new(),
+                };
+
+                if !sel.is_empty() {
                     // ## 为什么这一步要分三拍
                     //
                     // 2026-12-09 实测的根因：原来的做法是给元素自身
@@ -788,7 +913,7 @@ impl Executor {
                     //   3. 没被挡住才用 `Input.dispatchMouseEvent` 真实鼠标事件。
                     //
                     // 真实鼠标事件走命中测试，和用户手点一致。
-                    let hit = cdp.eval(&crate::cdp::element_hit_test_js(sel)).await?;
+                    let hit = cdp.eval(&crate::cdp::element_hit_test_js(&sel)).await?;
                     if hit.get("found").and_then(Value::as_bool) != Some(true) {
                         return Err(anyhow!(
                             "点击失败 {sel}：页面上找不到这个元素。\
@@ -2414,8 +2539,17 @@ mod tests {
         // 2026-12-09：查询动作挪进了 `cdp::element_hit_test_js`（先查元素、
         // 算坐标、验遮挡，一步做完），所以 `querySelector` 不在分支体内了。
         // 断言改成「分支用了那个 helper，且 helper 里真的有 querySelector」。
+        //
+        // 2026-12-11 两次踩同一个坑：先是 3000 字符不够，改成 6000 还是不够 ——
+        // 加 `inside` 之后那个分支长了很多（找容器 + 打标记 + 两个失败分支 + 诊断）。
+        //
+        // 固定窗口天生会随代码增长而失效。改成**按分支边界找**：
+        // 从 `Action::UiClick {` 到下一个同级 `Action::` 分支为止。
+        // 这样无论分支多长都正确。
         let click_at = src.find("Action::UiClick {").expect("找不到 UiClick 分支");
-        let click_body = &src[click_at..(click_at + 3000).min(src.len())];
+        let tail = &src[click_at..];
+        let end = tail.find("\n            Action::").unwrap_or(tail.len());
+        let click_body = &tail[..end];
         assert!(
             click_body.contains("element_hit_test_js"),
             "ui_click 必须用 element_hit_test_js 定位并验遮挡 —— \
@@ -2510,12 +2644,14 @@ mod tests {
             text: None,
             count: None,
             verify: None,
+            inside: None,
         };
         let double = cor3_common::Action::UiClick {
             selector: Some("#a".into()),
             text: None,
             count: Some(2),
             verify: None,
+            inside: None,
         };
         assert_ne!(
             single.signature(),

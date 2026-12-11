@@ -1,0 +1,72 @@
+{
+  "note": "在市场买一件指定名字的软件，买完回读 loadout 确认到手。\n\n## 为什么需要它（2026-12-11）\n\nseq1 / seq3 / seq6 的 `ownedSoftware` 是空的 —— 一件软件都没有，\n所以 `hackTools` 空、打不开任何受保护服务器（防御率 7）。\n\n而扩展**没有买软件的 WS 接口**：\n\n  市场只支持 get.options / get.lots / get.jobs / sell.items / job.*\n  唯一能买的是 `__cor3PurchaseSpecialist`（买专家，不是买软件）\n\n所以买软件只能点界面。\n\n## 关键一：7 张卡片的按钮同名\n\n市场里 PSU / GPU / CPU / Porter-lite / Seeker / RE-nova / D-Badger\n七张卡片的购物车按钮**共用同一个选择器**：\n\n  [data-component-name=\"LotCardCartButton\"]\n\n直接点会点到第一个 —— **那是真的花钱买错东西**。\n\n所以用 `inside`：按卡片文字（如 `Porter-lite r4`）收窄到那张卡片。\n\n## 关键二：点购物车只是第一步，还要确认\n\n2026-12-11 实测：点购物车会弹出「购买物品」确认框\n（右上角一个新窗口，显示商品名 / 全部属性 / 价格 / 剩余数量），\n底部有「取消」「购买」两个按钮。**必须再点「购买」才真正成交。**\n\n第一次跑的时候只点了购物车就看到 done，而 `ownedSoftware` 还是空的、\n余额一分没变 —— 典型的「点了但没成交」。\n\n## 步骤\n\n1. 关掉所有窗口回到桌面\n2. 开 Network Map\n3. 点左下「市场」（ActionsRow 里的按钮，按容器点）\n4. 等市场加载（异步，卡片要等）\n5. 在含 `${itemName}` 的卡片里点购物车按钮\n6. 等确认框出现\n7. 点「购买」\n8. 等结算，截图\n\n## 买完之后\n\n这份脚本只负责「下单」。买到了没有，靠调用方下一步读 loadout 判：\n`ownedSoftware` 里出现这个名字才算数。\n**不靠「点击成功」判** —— 那正是这个项目反复踩的假成功。\n\n## 参数\n\n  itemName  要买的商品名（必须与界面上显示的完全一致，如 `Porter-lite r4`）",
+  "steps": [
+    {
+      "do": "back"
+    },
+    {
+      "do": "wait",
+      "ms": 1000
+    },
+    {
+      "do": "app_close_all"
+    },
+    {
+      "do": "wait",
+      "ms": 1200
+    },
+    {
+      "do": "ui_click",
+      "selector": "[data-component-name=\"TabBarItem-NETWORK_MAP\"]",
+      "verify": "[data-component-name=\"Application-NETWORK_MAP\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 3000
+    },
+    {
+      "do": "ui_click",
+      "selector": "[data-component-name=\"ActionsRow\"] > *",
+      "verify": "[data-component-name=\"Application-MARKET\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 6000
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "components"
+      ]
+    },
+    {
+      "do": "ui_click",
+      "inside": "${itemName}",
+      "selector": "[data-component-name=\"LotCardCartButton\"]"
+    },
+    {
+      "do": "wait",
+      "ms": 3000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "确认框-${itemName}"
+    },
+    {
+      "do": "ui_click",
+      "text": "购买",
+      "verify": "text:${itemName}"
+    },
+    {
+      "do": "wait",
+      "ms": 4000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "已买-${itemName}"
+    }
+  ],
+  "defaults": {
+    "itemName": "Porter-lite r4"
+  }
+}

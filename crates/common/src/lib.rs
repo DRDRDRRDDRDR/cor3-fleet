@@ -156,6 +156,35 @@ pub enum Action {
         /// 但主线脚本一律应该给。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verify: Option<String>,
+        /// 只在含某段文字的容器**里面**找目标。
+        ///
+        /// ## 为什么需要它（2026-12-11 实测）
+        ///
+        /// 市场里所有商品卡片的按钮**同名同选择器**：
+        /// `[data-component-name="LotCardCartButton"]` 有 7 个（PSU、GPU、
+        /// CPU、Porter-lite、Seeker、RE-nova、D-Badger 各一个）。
+        ///
+        /// 想买「Porter-lite r4」就必须说清「**那张卡片**里的购物车按钮」，
+        /// 否则 `querySelector` 永远返回第一个 —— 那是 PSU 的按钮。
+        ///
+        /// 而在游戏里点错商品的代价是**真的花钱**：买回来一件用不上的硬件，
+        /// 余额少了、主线还卡着。
+        ///
+        /// ## 写法
+        ///
+        /// ```json
+        /// {"do":"ui_click",
+        ///  "inside":"Porter-lite r4",
+        ///  "selector":"[data-component-name=\"LotCardCartButton\"]"}
+        /// ```
+        ///
+        /// 意思：先找 innerText 里含 `Porter-lite r4` 的最小容器，
+        /// 再在它内部找那个按钮。找不到容器或找不到按钮都算失败。
+        ///
+        /// 与 `text` 的区别：`text` 是「点这段文字本身」，
+        /// `inside` 是「含这段文字的容器里的某个元素」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inside: Option<String>,
     },
     /// 在输入框里输入文字。先聚焦，再逐字符发送按键。
     UiType { selector: String, text: String },
@@ -448,12 +477,17 @@ impl Action {
                 text,
                 count,
                 verify,
+                inside,
             } => format!(
-                "ui_click:{}:{}:x{}:v{}",
+                // 签名里也要带 `inside`：不然「同一选择器、不同容器」会被
+                // G6「同一动作重复」当成同一个动作 —— 而买 PSU 的按钮和
+                // 买 Porter-lite 的按钮在语义上完全不同。
+                "ui_click:{}:{}:x{}:v{}:in{}",
                 selector.clone().unwrap_or_default(),
                 text.clone().unwrap_or_default(),
                 count.unwrap_or(1),
-                verify.clone().unwrap_or_default()
+                verify.clone().unwrap_or_default(),
+                inside.clone().unwrap_or_default()
             ),
             Action::UiType { selector, text } => {
                 format!(
