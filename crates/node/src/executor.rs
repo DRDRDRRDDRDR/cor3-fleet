@@ -1448,6 +1448,34 @@ impl Executor {
                 //
                 // 做法：**先装监听器，再调用**。顺序反了会漏掉立即回执。
                 if let Some(kind) = wait_for.as_deref() {
+                    // **`waitFor` 支持多个类型，用 `|` 分隔，任一命中就算到手。**
+                    //
+                    // 2026-12-11 实测的需求：`mainline-hack` 只等
+                    // `COR3_AUTOJOB_SAI_HACK_START`，而截图证明小游戏真的起来了
+                    // （「简单解密 / 连接中」窗口），回执却没等到 —— 因为
+                    // 游戏有时走 `COR3_AUTOJOB_MINIGAME_START` 那条分支。
+                    //
+                    // 扩展自己的参考实现就是这么判的（content-early.js 3394-3434）：
+                    //
+                    //   if (type === "COR3_AUTOJOB_SAI_HACK_START") { ... }
+                    //   if (type === "COR3_AUTOJOB_MINIGAME_START")  { ... }
+                    //   if (type === "COR3_AUTOJOB_MINIGAME_LOCKED") { ... }
+                    //
+                    // 三条都是「hack.start 已经生效」的合法回执，只认第一条
+                    // 就会在第二条路径上白等 35 秒然后报失败 —— 而游戏里
+                    // 小游戏正在正常运行。
+                    //
+                    // 判据：任一类型命中即返回，返回体里带 `type` 字段，
+                    // 脚本下一步据此分辨是哪条分支。
+                    let kinds: Vec<&str> = kind
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if kinds.is_empty() {
+                        return Err(anyhow!("`waitFor` 是空的"));
+                    }
+
                     // 监听器把回执写进 **`window.__cor3FleetWait.got`**，
                     // 不能写进局部变量 `rec`。
                     //
@@ -1468,9 +1496,11 @@ impl Executor {
     try {{ window.removeEventListener('message', window.__cor3FleetWait.h); }} catch (e) {{}}
     window.__cor3FleetWait = null;
   }}
-  const box = {{ type: {t}, got: null }};
+  const kinds = {t};
+  const box = {{ kinds, got: null }};
   const h = (evt) => {{
-    if (!evt || !evt.data || evt.data.type !== {t}) return;
+    if (!evt || !evt.data) return;
+    if (kinds.indexOf(evt.data.type) === -1) return;
     box.got = evt.data;
   }};
   window.addEventListener('message', h);
@@ -1478,7 +1508,7 @@ impl Executor {
   window.__cor3FleetWait.h = h;
   return true;
 }})()"#,
-                        t = serde_json::to_string(kind)?
+                        t = serde_json::to_string(&kinds)?
                     );
                     cdp.eval(&arm).await?;
                 }
@@ -1687,6 +1717,130 @@ impl Executor {
                 let ms = (*ms).min(60_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(format!("wait {ms}ms"))
+            }
+            Action::Assert {
+                field,
+                path,
+                not_empty,
+                equals,
+                why,
+            } => {
+                // **把「什么算成功」写进脚本。**
+                //
+                // 2026-12-11 实测的假成功：`mainline-hack` 走完所有步骤报 done，
+                // 而 `activeAccess` 是 `none`、小游戏卡在「连接中 0%」——
+                // 入侵根本没成功。
+                //
+                // 结构性原因：剧本引擎只是「按顺序执行，全执行完就成功」。
+                // 它不知道什么算成功。所以任何脚本只要不发错就能报 done。
+                //
+                // 这个动作让脚本自己声明判据。查的是 `observed`（前面步骤
+                // 真实回执的累积），不是页面此刻的样子 —— 后者会被时序骗。
+                let Some(start) = observed.get(field.as_str()) else {
+                    return Err(anyhow!(
+                        "断言失败：result 里没有 `{field}`。\n\
+                         这说明前面**没有**任何步骤真的收到了这条回执 ——\
+                         不是「收到了但是空」。\n\
+                         检查那个 helper_call 的 `waitFor` 名字对不对。\n\
+                         断言目的：{why}"
+                    ));
+                };
+                let mut cur: Value = start.clone();
+
+                // 往下钻路径。空路径 = 看回执本身。
+                if let Some(p) = path.as_deref().filter(|p| !p.is_empty()) {
+                    for seg in p.split('.') {
+                        // 匹配 `&cur` 而不是 `cur` —— 否则 `Value::Object(m)`
+                        // 会把 `cur` 整个移走，后面 dump 时就没得用了。
+                        //
+                        // **数组遇到非数字路径段时，自动取最后一个元素。**
+                        //
+                        // 2026-12-11 实测：`mainline-hack` 连着读三次
+                        // `get.login.status`，`collect_reading` 会把同名回执
+                        // 累积成数组（那是给「hack 前后对比」用的，设计如此）。
+                        //
+                        // 于是 result 里是 `[{...}, {...}, {...}]`，
+                        // 而断言写的 `data.activeAccesses` 在数组上走不通 ——
+                        // 报「走不通的那一段是 data」。
+                        //
+                        // 语义上，多次读数里**最后一份才是当前状态**：
+                        // 前两次可能是「还没拿到 access」，第三次拿到了。
+                        // 断言应该看最后一份，否则永远在判过时的数据。
+                        //
+                        // 显式写数字索引（`0.data.x`）仍然可用 —— 那时走
+                        // 数字分支，不被这里影响。
+                        let next = match &cur {
+                            Value::Object(m) => m.get(seg).cloned(),
+                            Value::Array(a) => match seg.parse::<usize>() {
+                                Ok(i) => a.get(i).cloned(),
+                                Err(_) => a.last().and_then(|last| match last {
+                                    Value::Object(m) => m.get(seg).cloned(),
+                                    _ => None,
+                                }),
+                            },
+                            _ => None,
+                        };
+                        match next {
+                            Some(v) => cur = v,
+                            None => {
+                                let dump = serde_json::to_string(&cur)
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(400)
+                                    .collect::<String>();
+                                return Err(anyhow!(
+                                    "断言失败：`{field}` 里没有路径 `{p}`\
+                                     （走不通的那一段是 `{seg}`）。\n\
+                                     回执实际内容：{dump}\n\
+                                     断言目的：{why}"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if *not_empty {
+                    let empty = match &cur {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        Value::Array(a) => a.is_empty(),
+                        Value::Object(m) => m.is_empty(),
+                        _ => false,
+                    };
+                    if empty {
+                        return Err(anyhow!(
+                            "断言失败：`{field}`{}是空的（实际 {}）。\n\
+                             {why}",
+                            path.as_deref()
+                                .filter(|p| !p.is_empty())
+                                .map(|p| format!(" 的 `{p}` "))
+                                .unwrap_or_else(|| " ".into()),
+                            serde_json::to_string(&cur).unwrap_or_default()
+                        ));
+                    }
+                }
+
+                if let Some(want) = equals {
+                    // 统一按字符串比：回执里的值可能是数字、布尔、字符串，
+                    // 脚本里写的一定是字符串。直接比 `Value` 会因为
+                    // `8` 和 `"8"` 不相等而误报。
+                    let got = match &cur {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    if &got != want {
+                        return Err(anyhow!(
+                            "断言失败：`{field}`{}实际是 `{got}`，期望 `{want}`。\n\
+                             {why}",
+                            path.as_deref()
+                                .filter(|p| !p.is_empty())
+                                .map(|p| format!(" 的 `{p}` "))
+                                .unwrap_or_else(|| " ".into())
+                        ));
+                    }
+                }
+
+                Ok(format!("assert {field} 通过"))
             }
         }
     }
@@ -1926,7 +2080,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 16] = [
+const OBSERVE_FIELDS: [&str; 18] = [
     "url",
     "flowStage",
     "helper",
@@ -1984,6 +2138,10 @@ const OBSERVE_FIELDS: [&str; 16] = [
     // 市场卡片结构诊断：LotCard 与 LotCardCartButton 的嵌套关系。
     // 只在买软件排错时用，正常跑不需要。
     "lots",
+    // solver 注入状态：区分「没注入」和「注入了但选择器对不上」。
+    "solvers",
+    // 当前解密小游戏的名字、进度、按钮状态。
+    "minigame",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1995,6 +2153,70 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // 详见 OBSERVE_FIELDS 里 flowStage 的注释。
         "flowStage" => "localStorage.getItem('system-flow-progress') || ''",
         "helper" => "Object.keys(window).filter(k=>k.startsWith('__cor3')).length",
+        // **三个 solver 的注入状态。**
+        //
+        // 2026-12-11 加。起因：`hack.start` 之后小游戏窗口确实出现了
+        // （截图里「简单解密 / 连接中」），但 DECRYPTION 一直 0%，
+        // 而 `activeAccess` 始终是 `none` —— 没有任何 solver 在工作。
+        //
+        // 「窗口在跑但进度不动」这个现象有两种完全不同的原因：
+        //
+        //   1. solver 没注入（content.js 的 message 监听器没收到、
+        //      或 chrome.storage 权限不足导致注入失败）
+        //   2. solver 注入了但选择器对不上（游戏改了组件名）
+        //
+        // 只看进度是分不出来的。这个字段一次说清是哪种。
+        //
+        // 三个 flag 都由对应 solver 自己写在窗口上，见：
+        //   simple-decrypt-solver.js:13  window.__simpleDecryptSolverActive
+        //   ice-wall-solver.js          window.__iceWallSolverActive
+        //   decrypt-solver.js           window.__decryptSolverActive
+        "solvers" => {
+            r#"JSON.stringify({
+  simpleDecrypt: !!window.__simpleDecryptSolverActive,
+  iceWall: !!window.__iceWallSolverActive,
+  decrypt: !!window.__decryptSolverActive,
+  abort: {
+    simpleDecrypt: !!window.__simpleDecryptSolverAbort,
+    iceWall: !!window.__iceWallSolverAbort,
+    decrypt: !!window.__decryptSolverAbort
+  }
+})"#
+        }
+        // 当前开着的解密类小游戏，以及它的进度。
+        //
+        // 「小游戏在不在」和「进度多少」是两个独立事实：
+        // 在但 0% 说明 solver 没动它，那和「小游戏没起来」是两回事。
+        "minigame" => {
+            r#"(() => {
+  const pick = (names) => {
+    for (const n of names) {
+      const el = document.querySelector('[data-component-name="' + n + '"]');
+      if (el) return el;
+    }
+    return null;
+  };
+  const app = pick(['SimpleDecryptApplication', 'IceWallApplication', 'DecryptApplication']);
+  if (!app) return JSON.stringify({ present: false });
+  // 进度：从页脚标签里抠百分比。三个游戏都用同一个样式组件。
+  const label = document.querySelector('[data-sentry-element="FooterCenterLabelStyled"]');
+  const txt = label ? (label.textContent || '') : '';
+  const m = txt.match(/(\d+)\s*%/);
+  // 按钮：solver 靠它启动。找不到就说明 solver 也没法动。
+  const btn = document.querySelector(
+    '[data-sentry-element="DecryptButtonStyled"], button.go1966296074'
+  );
+  return JSON.stringify({
+    present: true,
+    name: app.getAttribute('data-component-name'),
+    percent: m ? parseInt(m[1], 10) : null,
+    label: txt.slice(0, 40),
+    buttonFound: !!btn,
+    // 按钮文字能看出游戏处于哪个阶段（「解密」/「连接中」）
+    buttonText: btn ? (btn.textContent || '').trim().slice(0, 20) : ''
+  });
+})()"#
+        }
         "text" => "document.body ? document.body.innerText.slice(0,20000) : ''",
         // 页面上所有和 cor3 有关的全局名字，用来核对脚本里的函数名是否有对得上的
         "functions" => r#"JSON.stringify(Object.keys(window).filter(k => /cor3/i.test(k)).sort())"#,

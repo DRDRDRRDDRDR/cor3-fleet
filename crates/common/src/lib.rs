@@ -307,6 +307,59 @@ pub enum Action {
     },
     /// 等待。
     Wait { ms: u64 },
+    /// **断言：把「什么才算成功」写进脚本里。**
+    ///
+    /// ## 为什么需要它（2026-12-11 实测的假成功）
+    ///
+    /// `mainline-hack` 跑完所有步骤后报 `done`。而同一时刻读回来的
+    /// `activeAccess` 是 `none`、小游戏还卡在「连接中 0%」——
+    /// **主线的入侵根本没成功。**
+    ///
+    /// 结构性原因：剧本引擎只是「按顺序执行步骤，全执行完就成功」。
+    /// 它不知道什么算成功。所以任何脚本只要不发错就能报 done，
+    /// 而「发错」和「做完」之间隔着整个游戏逻辑。
+    ///
+    /// 这个动作把判据交给写脚本的人：
+    ///
+    /// ```json
+    /// { "do": "assert", "field": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+    ///   "path": "data.activeAccesses", "notEmpty": true,
+    ///   "why": "没有 activeAccesses 就说明没拿到访问权" }
+    /// ```
+    ///
+    /// 不满足就抛错、任务记 failed —— 而不是 done。
+    ///
+    /// ## 为什么查的是 `result` 而不是页面
+    ///
+    /// `result` 是前面步骤真实回执的累积。断言它，等于断言
+    /// 「我们真的收到了这些东西」，而不是「页面此刻长什么样」。
+    /// 后者会被时序骗（截图那一秒恰好对，下一秒就变）。
+    Assert {
+        /// 要断言的 result 键名（前面某个 `helper_call` 的 `waitFor` 回执）。
+        field: String,
+        /// 在回执里往下钻的路径，点号分隔。空表示看回执本身。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// 断言这个路径存在且非空（数组非空、对象非空、字符串非空、数字非零）。
+        //
+        // 显式 `rename`：枚举上的 `rename_all = "snake_case"` 会把这个字段
+        // 序列化成 `not_empty`，而剧本里按项目惯例写的是 `notEmpty`
+        // （和 `waitFor` / `allowError` / `inside` 一致）。
+        // 2026-12-11 实测：不写这个 rename 时剧本里的 `notEmpty: true`
+        // 被静默当成未知字段丢掉，于是断言变成空转 —— 而校验器正好抓住它。
+        #[serde(
+            default,
+            rename = "notEmpty",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        not_empty: bool,
+        /// 断言等于这个值（字符串比较）。
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "equals")]
+        equals: Option<String>,
+        /// 失败时给的理由 —— 必须写清代价，否则改脚本的人不知道该查什么。
+        #[serde(default)]
+        why: String,
+    },
 }
 
 impl Action {
@@ -329,6 +382,7 @@ impl Action {
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
             Action::Wait { .. } => "wait",
+            Action::Assert { .. } => "assert",
         }
     }
 
@@ -532,6 +586,9 @@ impl Action {
             Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),
             Action::Wait { ms } => format!("wait:{ms}"),
+            Action::Assert { field, path, .. } => {
+                format!("assert:{}:{}", field, path.clone().unwrap_or_default())
+            }
         }
     }
 }
@@ -1043,6 +1100,35 @@ pub fn check_action(action: &Action, policy: &GuardPolicy) -> Result<(), String>
                  这是封闭清单：放开任意 type 等于给脚本一个能触发扩展任何内部逻辑的口子。",
                 Action::POST_MESSAGE_TYPES.join(" / ")
             ));
+        }
+        // **`assert` 必须真的断言点什么。**
+        //
+        // 2026-12-11 加。理由是这条动作的存在意义就是「防假成功」，
+        // 而一个既没 `notEmpty` 也没 `equals` 的断言什么都不会检查 ——
+        // 它会让剧本看起来「有验证」，实际和没写一样。
+        //
+        // 这类空转比没写更糟：读剧本的人以为这条已经验过了。
+        Action::Assert {
+            not_empty,
+            equals,
+            why,
+            field,
+            ..
+        } => {
+            if !*not_empty && equals.is_none() {
+                return Err(format!(
+                    "`assert {field}` 既没有 `notEmpty` 也没有 `equals` —— \
+                     它不会检查任何东西。\n\
+                     空转的断言比没有断言更糟：读剧本的人会以为这条验过了。"
+                ));
+            }
+            if why.trim().is_empty() {
+                return Err(format!(
+                    "`assert {field}` 缺 `why`。\n\
+                     断言失败时那条报错是**唯一**的线索，不写代价的话\
+                     改脚本的人不知道这步卡住意味着什么。"
+                ));
+            }
         }
         _ => {}
     }

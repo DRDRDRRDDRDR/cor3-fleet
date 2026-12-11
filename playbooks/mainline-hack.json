@@ -1,53 +1,108 @@
 {
-  "note": "在目标服务器上完成一次完整入侵（hack）并拿到访问权。\n\n## 依据\n\n扩展 `auto-job-solver.js` 2089-2255 行的真实入侵流程：\n\n```\nensureDecryptSolverEnabled()\nensureIceWallSolverEnabled()\nensureSimpleDecryptSolverEnabled()\nawait delay(300)\nsendCmd(\"hack.start\", { serverId })\n// 等 HACK_START / MINIGAME_START / MINIGAME_LOCKED\n// solver 自动解小游戏\n// 然后轮询 get.login.status 最多 5 次，直到 activeAccesses 非空\n// 有了 access 再 login.with-access\n```\n\n三个关键点，缺一步就会假成功：\n\n1. **三个 solver 必须先开**。不然 `hack.start` 弹出的 ICE WALL /\n   简单解密没人解，卡在「等待安全通道_」或「连接中」。\n2. **`hack.start` 的回执只说明小游戏开始了**，不说明破解成功。\n   真正的成功判据是 `activeAccesses` 出现内容。\n3. **要轮询**。成功后 access 不是立刻出现，扩展自己重试 5 次、\n   每次隔 5 秒。一次就判会误报失败。\n\n## 前置条件\n\n- 目标服务器对当前 endpoint 可达\n- `hackTools` 非空且 `hackPower >= serverDefenceRate`\n  （用 `mainline-loadout-hack` 换装；seq5 实测 Porter-lite = 12，\n   目标是防御率 7 的服务器，够）\n\n## 参数（都有默认值，见 defaults）\n\n  serverId  要入侵的服务器\n  viaId     中转节点（先 set.endpoint 到这里再 hack）\n\n## 为什么最后连读三次 login status\n\n扩展要重试 5 次、每次 5 秒 —— 一次判不出来。\n这里读三次（中间隔 6 秒）是那个节奏的简化版：\n第一次可能还没有 access，第三次通常就有了。\n三次都没有就报失败，把三次的回执都留在 result 里供人判断。",
-
+  "note": "在目标服务器上完成一次完整入侵（hack）并拿到访问权。\n\n## 依据\n\n扩展 `auto-job-solver.js` 2089-2255 行的真实入侵流程：\n\n```\nensureDecryptSolverEnabled()\nensureIceWallSolverEnabled()\nensureSimpleDecryptSolverEnabled()\nawait delay(300)\nsendCmd(\"hack.start\", { serverId })\n// 等 HACK_START / MINIGAME_START / MINIGAME_LOCKED\n// solver 自动解小游戏\n// 然后轮询 get.login.status 最多 5 次，直到 activeAccesses 非空\n// 有了 access 再 login.with-access\n```\n\n## 2026-12-11 实测：hack.start 的回执有三条分支\n\n扩展自己的参考实现（content-early.js 3394-3434）同时监听三个类型：\n\n  COR3_AUTOJOB_SAI_HACK_START     直接成功，或小游戏开始\n  COR3_AUTOJOB_MINIGAME_START     小游戏真的起来了\n  COR3_AUTOJOB_MINIGAME_LOCKED    小游戏被锁（配额用完）\n\n只等第一条时，走第二条路径会白等 35 秒然后报失败 ——\n而游戏里小游戏正在正常运行。判据是「小游戏窗口出现了」，\n所以三条都算「hack.start 已生效」。\n\nwaitFor 现在支持 A|B|C 形式，任一命中即返回，\n返回体里带 \type 字段，脚本下一步能分辨是哪条分支。\n\n三个关键点，缺一步就会假成功：\n\n1. **三个 solver 必须先开**。不然 `hack.start` 弹出的 ICE WALL /\n   简单解密没人解，卡在「等待安全通道_」或「连接中」。\n2. **`hack.start` 的回执只说明小游戏开始了**，不说明破解成功。\n   真正的成功判据是 `activeAccesses` 出现内容。\n3. **要轮询**。成功后 access 不是立刻出现，扩展自己重试 5 次、\n   每次隔 5 秒。一次就判会误报失败。\n\n## 前置条件\n\n- 目标服务器对当前 endpoint 可达\n- `hackTools` 非空且 `hackPower >= serverDefenceRate`\n  （用 `mainline-loadout-hack` 换装；seq5 实测 Porter-lite = 12，\n   目标是防御率 7 的服务器，够）\n\n## 参数（都有默认值，见 defaults）\n\n  serverId  要入侵的服务器\n  viaId     中转节点（先 set.endpoint 到这里再 hack）\n\n## 为什么最后连读三次 login status\n\n扩展要重试 5 次、每次 5 秒 —— 一次判不出来。\n这里读三次（中间隔 6 秒）是那个节奏的简化版：\n第一次可能还没有 access，第三次通常就有了。\n三次都没有就报失败，把三次的回执都留在 result 里供人判断。\n\n## 2026-12-11 补：必须断言「真的拿到访问权」\n\n原来这份脚本最后只是 observe_page，跑完就报 done。\n实测结果是：任务 state=done，而同一时刻读回来的 \u0007ctiveAccess 全是 \none，\n小游戏还卡在「连接中 0%」—— 入侵根本没成功。\n\n判定 done 和「真的拿到 access」是两件完全不同的事：\n前者只说明「所有步骤都执行了、没有报错」。\n后者只有读 \u0007ctiveAccesses 才知道。\n\n所以最后一步必须是 \u0007ssert，判 data.activeAccesses 非空。\n不满足就记 failed —— 让总管知道这条路没通，而不是以为推过去了。\n",
   "defaults": {
     "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0",
     "viaId": "019d1b0a-13a9-77dd-b41f-374ee144bd07"
   },
-
   "steps": [
-    { "do": "helper_call",
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobSetEndpoint",
-      "args": ["${viaId}"],
+      "args": [
+        "${viaId}"
+      ],
       "waitFor": "COR3_WS_ENDPOINT_RESULT",
-      "waitMs": 20000 },
-    { "do": "wait", "ms": 1500 },
-
-    { "do": "post_message", "type": "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER" },
-    { "do": "post_message", "type": "COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER" },
-    { "do": "post_message", "type": "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER" },
-    { "do": "wait", "ms": 1500 },
-
-    { "do": "helper_call",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobHackStart",
-      "args": ["${serverId}"],
-      "waitFor": "COR3_AUTOJOB_SAI_HACK_START",
-      "waitMs": 35000 },
-    { "do": "observe_shot", "tag": "hack已开始" },
-
-    { "do": "wait", "ms": 8000 },
-    { "do": "helper_call",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_HACK_START|COR3_AUTOJOB_MINIGAME_START|COR3_AUTOJOB_MINIGAME_LOCKED",
+      "waitMs": 35000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "hack已开始"
+    },
+    {
+      "do": "wait",
+      "ms": 8000
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobGetLoginStatus",
-      "args": ["${serverId}"],
+      "args": [
+        "${serverId}"
+      ],
       "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
-      "waitMs": 12000 },
-
-    { "do": "wait", "ms": 8000 },
-    { "do": "helper_call",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 8000
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobGetLoginStatus",
-      "args": ["${serverId}"],
+      "args": [
+        "${serverId}"
+      ],
       "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
-      "waitMs": 12000 },
-
-    { "do": "wait", "ms": 8000 },
-    { "do": "helper_call",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 8000
+    },
+    {
+      "do": "helper_call",
       "fn": "__cor3AutoJobGetLoginStatus",
-      "args": ["${serverId}"],
+      "args": [
+        "${serverId}"
+      ],
       "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
-      "waitMs": 12000 },
-
-    { "do": "observe_shot", "tag": "hack三轮后" },
-    { "do": "observe_page", "fields": ["probe", "text"] }
+      "waitMs": 12000
+    },
+    {
+      "do": "observe_shot",
+      "tag": "hack三轮后"
+    },
+    {
+      "do": "observe_page",
+      "fields": [
+        "probe",
+        "text"
+      ]
+    },
+    {
+      "do": "assert",
+      "field": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "path": "data.activeAccesses",
+      "notEmpty": true,
+      "why": "没有 activeAccesses 就说明没拿到访问权 —— 主线推进不了。注意回执里 activeAccess 是 none 时也可能有空的 activeAccesses 数组，两者都要判：只看 activeAccess 会漏掉「数组里有一条但类型未知」。"
+    }
   ]
 }
