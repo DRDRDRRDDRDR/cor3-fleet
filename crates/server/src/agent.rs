@@ -209,6 +209,27 @@ pub fn classify_failure(text: &str) -> FailureKind {
         // 退不回桌面：页面停在了别的路由上
         "退回桌面失败",
         "桌面没回来",
+        // **`lookup` 找不到目标（2026-12-11 补）**
+        //
+        // 实测的失败文本：
+        //   「lookup 失败：在 27 个元素里找不到 `name` ==
+        //     `Component_board 71review.txt`」
+        //
+        // 这条原本落进 `Unknown`，于是每跑一次主线 seq1 就被推进 blocked，
+        // 要人工去解。而它根本与账号无关 —— 是**脚本里的名字写错了**
+        // （攻略给的名字和游戏里的实际名字不一致）。
+        //
+        // 这类「脚本参数对不上游戏实际」的失败必然会在写新脚本时反复出现，
+        // 每次都人工解封是不可接受的。
+        "lookup 失败",
+        // 参数填不进去：`${xxx}` 在 args 里找不到
+        "参数填不进去",
+        // 断言不通过：脚本声明了「什么算成功」，这次没达成
+        //
+        // 它对账号无害（账号好好地跑完了整个流程），
+        // 但**不能**当成功。归到这一类是因为处置方式相同：
+        // 脚本要改，账号不用动。
+        "断言失败",
     ] {
         if t.contains(ui) {
             return FailureKind::UiNotFound;
@@ -480,6 +501,46 @@ mod tests {
                 classify_failure(e),
                 FailureKind::UiNotFound,
                 "应当判为界面问题：{e}"
+            );
+        }
+    }
+
+    /// **`lookup` / 断言 / 参数填不进去 —— 都是脚本层，账号是好的。**
+    ///
+    /// ## 这条守的是哪次反复卡死（2026-12-11 实测）
+    ///
+    /// 主线下载文件时，`lookup` 报：
+    ///
+    /// > lookup 失败：在 27 个元素里找不到 `name` ==
+    /// > `Component_board 71review.txt`。前几个候选：...
+    ///
+    /// 根因是**攻略给的文件名和游戏里的不一样**（实际叫
+    /// `Component_board_tx-71tong.txt`）。脚本里的名字写错了，
+    /// 账号完全没问题。
+    ///
+    /// 但这条原本落进 `Unknown`，而 `Unknown` 不解封 ——
+    /// 于是每跑一次主线，seq1 就被推进 blocked，要人工去解。
+    /// 这一轮里它被 block 了两次。
+    ///
+    /// 而「脚本参数对不上游戏实际」这种事**必然会在写新脚本时反复出现**，
+    /// 每次都人工解封不可接受。
+    ///
+    /// `断言失败` 同理：账号好好地跑完了整个流程，只是某条判据没达成。
+    /// 它**不能**当成功，但处置方式是改脚本，不是动账号。
+    #[test]
+    fn script_param_failures_are_script_problems() {
+        for e in [
+            // 实测原文
+            "脚本 mainline-download-file 第 4 步失败：lookup 失败：在 27 个元素里找不到 `name` == `Component_board 71review.txt`。\n前几个候选：db_4182.bin / Email: From: Chris_Tong.txt",
+            // 断言不通过（hack3/hack4/hack5 三次实测原文）
+            "脚本 mainline-hack 第 16 步失败：断言失败：`COR3_AUTOJOB_SAI_LOGIN_STATUS` 的 `data.activeAccesses` 是空的（实际 []）。",
+            // 参数缺失
+            "脚本 foo 第 2 步的参数填不进去",
+        ] {
+            assert_eq!(
+                classify_failure(e),
+                FailureKind::UiNotFound,
+                "应当判为脚本问题（可自动解封，账号是好的）：{e}"
             );
         }
     }

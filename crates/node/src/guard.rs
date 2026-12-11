@@ -267,6 +267,7 @@ mod tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         assert_eq!(g.check(&click, true).unwrap_err().rule, "G4");
         // 观察动作在冻结时仍允许
@@ -311,6 +312,7 @@ mod tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         assert!(g2.check(&c, false).is_ok());
         assert_eq!(g2.check(&c, false).unwrap_err().rule, "G7");
@@ -412,6 +414,7 @@ mod g10_tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         assert_eq!(g.check(&bad, false).unwrap_err().rule, "G10");
         let ok = Action::UiClick {
@@ -420,6 +423,7 @@ mod g10_tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         assert!(g.check(&ok, false).is_ok());
     }
@@ -576,6 +580,7 @@ mod g10_tests {
                 count: None,
                 verify: None,
                 inside: None,
+                optional: false,
             },
             Action::UiType {
                 selector: "#a".into(),
@@ -670,6 +675,7 @@ mod g10_tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         assert!(g.check(&c, false).is_ok(), "第 1 次点击应允许");
 
@@ -747,6 +753,7 @@ mod g10_tests {
                     count: None,
                     verify: None,
                     inside: None,
+                    optional: false,
                 },
                 true,
             ),

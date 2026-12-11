@@ -768,6 +768,7 @@ impl Executor {
                 count,
                 verify,
                 inside,
+                optional,
             } => {
                 // `count` 默认 1。上限 3 —— 再多就不是双击而是连点器，那是 G7 该管的。
                 let times = count.unwrap_or(1).clamp(1, 3);
@@ -927,8 +928,33 @@ impl Executor {
                     //   3. 没被挡住才用 `Input.dispatchMouseEvent` 真实鼠标事件。
                     //
                     // 真实鼠标事件走命中测试，和用户手点一致。
+                    // **`optional`：目标不存在时跳过，不算失败。**
+                    //
+                    // 2026-12-11 实测的需求：扩展的 simple-decrypt-solver
+                    // 有个死锁 —— 它在游戏还处于「连接中」时就去点解密按钮
+                    // （点不动），轮询 2 分钟超时后进入「等游戏从 DOM 消失」
+                    // 的循环，永久卡在那里不再重试。
+                    //
+                    // 日志证据：
+                    //   Decrypt progress: 0%
+                    //   Simple Decrypt timed out after 2 minutes
+                    //   Waiting for Simple Decrypt game to close...
+                    //
+                    // 所以编排层要补一次点击。但这一步不能无条件执行：
+                    // 小游戏已经完成时按钮上写的是「完成」，找不到「解密」。
+                    // 那时报错会让整条流程白跑，而状态完全正常。
+                    //
+                    // **只放宽「找不到目标」，不放宽「点了但界面没动」** ——
+                    // 后者是真问题，必须报。
                     let hit = cdp.eval(&crate::cdp::element_hit_test_js(&sel)).await?;
-                    if hit.get("found").and_then(Value::as_bool) != Some(true) {
+                    let not_found = hit.get("found").and_then(Value::as_bool) != Some(true);
+                    if not_found && *optional {
+                        tracing::info!(sel, "optional 目标不存在，跳过（不算失败）");
+                        let s = format!("ui_click {sel}：目标不存在，optional 已跳过");
+                        guard.note_output(&s);
+                        return Ok(s);
+                    }
+                    if not_found {
                         return Err(anyhow!(
                             "点击失败 {sel}：页面上找不到这个元素。\
                              用 {{\"do\":\"observe_page\",\"fields\":[\"ui_components\"]}} 拉真实清单再改脚本"
@@ -1035,6 +1061,17 @@ impl Executor {
                     // 浏览器只会当成两次单击（文件夹被选中、界面不动）。
                     let r = cdp.eval(&click_by_text_count_js(t, times)).await?;
                     if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        // **`optional`：按文字找不到时跳过，不算失败。**
+                        //
+                        // 2026-12-11 实测的需求：补点小游戏的「解密」按钮。
+                        // 小游戏已经完成时按钮上写的是「完成」，
+                        // 那时找不到「解密」是**正常状态**，不是故障。
+                        //
+                        // 报错会让整条流程白跑 —— 而 state 完全正常。
+                        if *optional {
+                            tracing::info!(text = t, "optional 目标文字不存在，跳过（不算失败）");
+                            return Ok(format!("click text {t}：不存在，optional 已跳过"));
+                        }
                         return Err(anyhow!("点击失败：{}", r));
                     }
                     Ok(format!("click text {t} x{times}"))
@@ -2337,7 +2374,7 @@ const IDEMPOTENT_ERRORS: [&str; 2] = [
     "module-not-found",
 ];
 
-const OBSERVE_FIELDS: [&str; 18] = [
+const OBSERVE_FIELDS: [&str; 19] = [
     "url",
     "flowStage",
     "helper",
@@ -2399,6 +2436,8 @@ const OBSERVE_FIELDS: [&str; 18] = [
     "solvers",
     // 当前解密小游戏的名字、进度、按钮状态。
     "minigame",
+    // solver 自己的日志：分辨「没看到 DOM」「点了但时机不对」「卡在等关闭」。
+    "solverLog",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -2440,8 +2479,41 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   }
 })"#
         }
-        // 当前开着的解密类小游戏，以及它的进度。
+        // **solver 自己的日志。**
         //
+        // 2026-12-11 加。起因：`SimpleDecryptApplication` 在 DOM 里、
+        // 按钮写着「解密」（可点）、solver 也注入着（simpleDecrypt: true），
+        // 但进度一直 0%。三种可能分不出来：
+        //
+        //   a. watcher 根本没看到这个 DOM（选择器不对）
+        //   b. watcher 看到了、点了，但点击时机不对（按钮当时是「连接中」）
+        //   c. solver 点完之后卡在「等待游戏关闭」的循环里，不再重试
+        //
+        // `console-logger.js` 在 MAIN world 把日志存进
+        // `window.__cor3ConsoleLogs`，读它就能分辨。
+        //
+        // 只取最后 40 条里跟 solver 有关的 —— 全量会有几千条，
+        // 而回执要进 result 落盘。
+        "solverLog" => {
+            r#"(() => {
+  const all = window.__cor3ConsoleLogs;
+  if (!Array.isArray(all)) return JSON.stringify({ available: false });
+  // 日志条目形状不确定，兼容 {msg} / {text} / {message} / 纯字符串
+  const text = (e) => {
+    if (typeof e === 'string') return e;
+    return String(e && (e.msg || e.text || e.message || e.args || ''));
+  };
+  const tail = all.slice(-400).map(text);
+  const hit = tail.filter(s => /solver|Decrypt|minigame|COR3 Helper/i.test(s));
+  return JSON.stringify({
+    available: true,
+    total: all.length,
+    // 只给最后 25 条，够看出卡在哪
+    lines: hit.slice(-25)
+  });
+})()"#
+        }
+        // 当前开着的解密类小游戏，以及它的进度。
         // 「小游戏在不在」和「进度多少」是两个独立事实：
         // 在但 0% 说明 solver 没动它，那和「小游戏没起来」是两回事。
         "minigame" => {
@@ -3303,6 +3375,7 @@ mod tests {
             count: None,
             verify: None,
             inside: None,
+            optional: false,
         };
         let double = cor3_common::Action::UiClick {
             selector: Some("#a".into()),
@@ -3310,6 +3383,7 @@ mod tests {
             count: Some(2),
             verify: None,
             inside: None,
+            optional: false,
         };
         assert_ne!(
             single.signature(),

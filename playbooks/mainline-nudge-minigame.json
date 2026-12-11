@@ -1,0 +1,15 @@
+{
+  "note": "把小游戏从「卡住」推到「完成」。\n\n## 为什么需要它（2026-12-11 实测到根因，日志证据完整）\n\n扩展的 `simple-decrypt-solver.js` 有个死锁。它的 `watchForSimpleDecrypt`\n只要看到 `SimpleDecryptApplication` 出现在 DOM 里就立刻调\n`solveSimpleDecrypt()` —— 而那时游戏可能还在「连接中」阶段，\n按钮点不动。\n\n日志原文（从页面的 `__cor3ConsoleLogs` 里读出来的）：\n\n  Decrypt progress: 0%                          ← 它点了，没生效\n  Simple Decrypt timed out after 2 minutes      ← 等了 2 分钟\n  Waiting for Simple Decrypt game to close...   ← 永久卡在这里\n  Keeping service worker alive!                 ← 之后全是心跳\n\n`solveSimpleDecrypt` 点一下、轮询到 `MAX_WAIT`（120 秒）、退出。\n然后代码进入「等游戏从 DOM 消失」的 while 循环 ——\n**没解密成功，游戏就不会消失，于是永久卡在那儿，不再重试点击。**\n\n等按钮终于变成可点的「解密」时，solver 已经不再看它了。\n\n## 所以判据不是「solver 在不在」，是「进度有没有动」\n\nsolver 注入着（`simpleDecrypt: true`）、`abort` 也是 `false`，\n看起来一切正常。但进度是 0%。只看 flag 会得出\n「solver 在工作」的错误结论 —— 而它什么都没做。\n\n这就是为什么 `observe_page` 加了 `solvers` / `minigame` / `solverLog`\n三个字段：flag 骗人，进度和日志不会。\n\n## 这份脚本做什么\n\n1. 读 `minigame` 状态（确认它还在、进度多少）\n2. 点「解密」（`optional: true` —— 已经完成时找不到这个按钮就跳过）\n3. 等 8 秒\n4. 再读一次\n\n## 为什么点「解密」这两个字，不按选择器\n\n按钮的选择器是 `[data-sentry-element=\"DecryptButtonStyled\"]`\n或 `button.go1966296074` —— 后者带构建哈希后缀，可能随版本变。\n\n而按钮上显示的「解密」是**玩家能看到的东西**，比类名稳定。\n\n## 为什么 `optional: true` 是必须的\n\n小游戏已经完成时按钮写的是「完成」。那时找不到「解密」\n是**正常状态**。不加 `optional` 就会报错，而整条流程白跑。\n\n但 `optional` 只放宽「找不到目标」这一种失败 ——\n「点了但界面没动」仍然报错，那是真问题。\n\n## 幂等\n\n可以重复跑：已经完成时第 2 步跳过，第 4 步读到的还是「不在」。",
+
+  "steps": [
+    { "do": "observe_page", "fields": ["minigame"] },
+
+    { "do": "ui_click",
+      "text": "解密",
+      "optional": true },
+    { "do": "wait", "ms": 8000 },
+
+    { "do": "observe_page", "fields": ["minigame"] },
+    { "do": "observe_shot", "tag": "推完小游戏" }
+  ]
+}

@@ -1,0 +1,208 @@
+{
+  "note": "主线的「拿访问权 + 下载三个文件」完整流程，一条命令做完。\n\n## 依据（2026-12-11 查到的官方攻略 + 实测修正）\n\nAct 3 的 REPNODE M7 段，流程是：\n\n  1. 装 Porter-lite r4（够 hackPower 打 CEDRT private）\n  2. 在 Network Map 里连到 RM7-E1L2CT 并 hack 进去，拿到 regular 访问权\n  3. 在它的 FILES 里下载三个文件\n  4. 打开它们、再去和 Aurana 交谈\n\n这份脚本做第 2、3 步。第 1 步用 mainline-buy-software 加\nmainline-loadout-hack，第 4 步要和人对话，暂时不做。\n\n## 为什么要单独补点一次「解密」\n\n2026-12-11 实测到根因：扩展的 simple-decrypt-solver 有个死锁。\n它在游戏还处于「连接中」时就去点解密按钮（点不动），\n轮询 2 分钟超时后进入「等游戏从 DOM 消失」的循环，永久卡住不再重试。\n\n日志证据：\n  Decrypt progress: 0%\n  Simple Decrypt timed out after 2 minutes\n  Waiting for Simple Decrypt game to close...\n\n所以断言访问权之前先补点一次。optional: true 保证\n「小游戏已经完成、按钮写着完成」时跳过而不是报错。\n\n## 为什么步骤全展开、不套脚本\n\n执行器有硬约束：**脚本不许套脚本**（没有递归上限）。\n所以这份脚本把 mainline-hack 和三次下载都展开写进来。\n\n代价是改一处要改两遍。收益是不会因为嵌套而炸栈，\n而且失败时能直接看出卡在第几步。\n\n## 实测修正：攻略里的文件名是错的\n\n攻略写：\n\n  Component_board 71review.txt\n  Mantis_drone_r4RD(TONG).png\n\n游戏里实际是：\n\n  Component_board_tx-71tong.txt\n  Mantis_drone_R4RD(TONG).png\n\n一处拼写完全不同，一处只有大小写（r4RD vs R4RD）。\n\n所以这份脚本用的是**实测名字**，不是攻略名字。\n这也是为什么 lookup 找不到时要列出候选值 —— 那次就是靠候选值\n才定位到这处不一致的。\n\n## 幂等\n\nhack.start 对已经有访问权的服务器会回 sai-hack-already-granted，\n那不算错误（目标已达成），幂等清单里已登记。\nfile.download 对已经下过的文件会正常再下一次，无害。\n\n所以这份脚本可以重复跑：第一次打通，后面几次都是空转。\n\n## 参数\n\n  serverId   目标服务器，默认 RM7-E1L2CT\n  viaId      中转节点，默认 RM7-E1L5\n  fileA/B/C  三个文件名（实测值）",
+  "defaults": {
+    "serverId": "019d53aa-5101-7f08-b3dd-378b0ddcf7d0",
+    "viaId": "019d1b0a-13a9-77dd-b41f-374ee144bd07",
+    "fileA": "Email: From: Chris_Tong.txt",
+    "fileB": "Component_board_tx-71tong.txt",
+    "fileC": "Mantis_drone_R4RD(TONG).png"
+  },
+  "steps": [
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobSetEndpoint",
+      "args": [
+        "${viaId}"
+      ],
+      "waitFor": "COR3_WS_ENDPOINT_RESULT",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_ICE_WALL_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_SIMPLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "post_message",
+      "type": "COR3_AUTOJOB_ENABLE_DECRYPT_SOLVER"
+    },
+    {
+      "do": "wait",
+      "ms": 1637
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobHackStart",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_HACK_START|COR3_AUTOJOB_MINIGAME_START|COR3_AUTOJOB_MINIGAME_LOCKED",
+      "waitMs": 35000
+    },
+    {
+      "do": "wait",
+      "ms": 8000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 6000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 6137
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "ui_click",
+      "text": "解密",
+      "optional": true
+    },
+    {
+      "do": "wait",
+      "ms": 9000
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetLoginStatus",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "waitMs": 12000
+    },
+    {
+      "do": "wait",
+      "ms": 2000
+    },
+    {
+      "do": "assert",
+      "field": "COR3_AUTOJOB_SAI_LOGIN_STATUS",
+      "path": "data.activeAccesses",
+      "notEmpty": true,
+      "why": "没有 activeAccesses 就说明没拿到访问权 —— 主线推进不了。若这里是空，先看截图里小游戏卡在哪个阶段：按钮写「连接中」说明还在建连，写「解密」说明要人点一下。"
+    },
+    {
+      "do": "wait",
+      "ms": 1774
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobGetFiles",
+      "args": [
+        "${serverId}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_FILES",
+      "waitMs": 15000
+    },
+    {
+      "do": "wait",
+      "ms": 800
+    },
+    {
+      "do": "lookup",
+      "field": "COR3_AUTOJOB_SAI_FILES",
+      "path": "data.files",
+      "where": "name",
+      "equals": "${fileA}",
+      "take": "fileId",
+      "saveAs": "idA"
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobFileDownload",
+      "args": [
+        "${serverId}",
+        "${idA}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_FILE_DOWNLOAD",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 1911
+    },
+    {
+      "do": "lookup",
+      "field": "COR3_AUTOJOB_SAI_FILES",
+      "path": "data.files",
+      "where": "name",
+      "equals": "${fileB}",
+      "take": "fileId",
+      "saveAs": "idB"
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobFileDownload",
+      "args": [
+        "${serverId}",
+        "${idB}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_FILE_DOWNLOAD",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 2048
+    },
+    {
+      "do": "lookup",
+      "field": "COR3_AUTOJOB_SAI_FILES",
+      "path": "data.files",
+      "where": "name",
+      "equals": "${fileC}",
+      "take": "fileId",
+      "saveAs": "idC"
+    },
+    {
+      "do": "helper_call",
+      "fn": "__cor3AutoJobFileDownload",
+      "args": [
+        "${serverId}",
+        "${idC}"
+      ],
+      "waitFor": "COR3_AUTOJOB_SAI_FILE_DOWNLOAD",
+      "waitMs": 20000
+    },
+    {
+      "do": "wait",
+      "ms": 2185
+    },
+    {
+      "do": "observe_shot",
+      "tag": "主线三文件"
+    }
+  ]
+}

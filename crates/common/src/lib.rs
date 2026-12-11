@@ -184,6 +184,35 @@ pub enum Action {
         /// `inside` 是「含这段文字的容器里的某个元素」。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inside: Option<String>,
+        /// **目标不存在时不算失败，直接跳过。**
+        ///
+        /// ## 为什么需要它（2026-12-11 实测）
+        ///
+        /// 扩展的 `simple-decrypt-solver.js` 有个死锁：
+        /// 它在游戏还处于「连接中」时就去点解密按钮（点不动），
+        /// 轮询 2 分钟超时后进入「等游戏从 DOM 消失」的循环 ——
+        /// **永久卡在那里，不再重试点击**。
+        ///
+        /// 日志证据：
+        /// ```text
+        /// Decrypt progress: 0%
+        /// Simple Decrypt timed out after 2 minutes
+        /// Waiting for Simple Decrypt game to close...
+        /// Keeping service worker alive!
+        /// ```
+        ///
+        /// 所以编排层要补一次点击。但这一步**不能无条件执行**：
+        /// 小游戏已经完成时按钮上写的是「完成」，找不到「解密」。
+        /// 那时报错会让整条流程白跑 —— 而状态完全正常。
+        ///
+        /// `optional: true` 的语义：**找不到目标就跳过，不算失败**。
+        /// 它只该给「有则更好、没有也无害」的步骤用。
+        ///
+        /// 注意：给了 `verify` 的话，验证仍然生效 ——
+        /// `optional` 只放宽「找不到目标」这一种失败，
+        /// 不放宽「点了但界面没动」。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
     },
     /// 把某个元素**滚进视口**，不做别的。
     ///
@@ -652,10 +681,20 @@ impl Action {
                 count,
                 verify,
                 inside,
+                // `optional` 刻意不进签名 —— 同一目标点一次和点两次
+                // （其中一次目标不在）在语义上是同一件事。
+                // 算进签名会让 G6 把「必需点击」和「可有可无点击」
+                // 当成两个不同的动作，重复计数就乱了。
+                optional: _,
             } => format!(
                 // 签名里也要带 `inside`：不然「同一选择器、不同容器」会被
                 // G6「同一动作重复」当成同一个动作 —— 而买 PSU 的按钮和
                 // 买 Porter-lite 的按钮在语义上完全不同。
+                //
+                // `optional` 不进签名：同一目标点一次和点两次（其中一次
+                // 目标不在）在语义上是同一件事。把它算进去会让
+                // 「必需点击」和「可有可无点击」变成两个动作，
+                // 而 G6 的重复计数本来就不该区分这个。
                 "ui_click:{}:{}:x{}:v{}:in{}",
                 selector.clone().unwrap_or_default(),
                 text.clone().unwrap_or_default(),
