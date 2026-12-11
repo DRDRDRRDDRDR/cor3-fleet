@@ -817,6 +817,69 @@ impl Store {
         self.with(|db| self.cancel_queued_locked(db, now, older_than_secs, reason))
     }
 
+    /// 把 `blocked` 账号名下的排队任务就地作废，返回条数。
+    ///
+    /// ## 这条修的是哪个堵点（2026-12-11 实测）
+    ///
+    /// `claim_for_node` 的候选条件里有 `a.state != "blocked"` ——
+    /// 账号一旦被 G9 推成 `blocked`，**它名下的排队任务永远领不到**。
+    ///
+    /// 而它们并不会立刻消失：`cancel_queued` 只在排队超过
+    /// `STALE_QUEUE_SECS`（1800 秒）后才回收。于是这些任务在队列里
+    /// 干躺半小时，期间：
+    ///
+    ///   - 面板上看着「队列里有活」，实际一条都跑不了
+    ///   - `claim_for_node` 每 5 秒扫一遍全表，白扫
+    ///   - 人工排查时以为是「节点不干活」，实际是任务注定领不到
+    ///
+    /// 2026-12-11 实测：`buy5` 在队列里躺了 1391 秒，seq1 一直 blocked。
+    ///
+    /// 这些任务是**确定性的死任务**（不是「可能领到」），
+    /// 所以不必等超时，发现即作废。
+    ///
+    /// ## 为什么不顺手把账号解封
+    ///
+    /// 解封是**人的决定**。账号被 block 意味着连续失败到 G9 门槛，
+    /// 自动解封会让它立刻再撞同一堵墙 —— 那正是 `no_progress` 想防的事。
+    /// 这里只清垃圾，不动账号状态。
+    pub fn cancel_queued_of_blocked(&self, now: i64) -> usize {
+        self.with(|db| {
+            let dead: Vec<(String, String)> = db
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.state == TaskState::Queued.as_str()
+                        && db
+                            .accounts
+                            .get(&t.task.account)
+                            .map(|a| a.state == "blocked")
+                            .unwrap_or(false)
+                })
+                .map(|t| (t.task.id.clone(), t.task.account.clone()))
+                .collect();
+
+            for (id, account) in &dead {
+                if let Some(t) = db.tasks.get_mut(id) {
+                    t.state = TaskState::Cancelled.as_str().to_string();
+                    t.finished_at = Some(now);
+                    t.result = json!({
+                        "error": "任务未执行即被撤销",
+                        "reason": "账号处于 blocked，这条任务永远不会被领取"
+                    });
+                }
+                self.push_event_locked(
+                    db,
+                    "scheduler",
+                    "task.cancelled",
+                    Some(id),
+                    Some(account),
+                    json!({ "reason": "账号 blocked，清掉注定领不到的排队任务" }),
+                );
+            }
+            dead.len()
+        })
+    }
+
     fn cancel_queued_locked(
         &self,
         db: &mut Db,
@@ -3481,6 +3544,107 @@ mod tests {
         // 先置 running，否则 finish_task 可能因为状态机拒绝
         s.set_task_state(id, "running");
         s.finish_task(id, state, result, vec![], now);
+    }
+
+    /// **`blocked` 账号名下的排队任务必须能立刻回收。**
+    ///
+    /// 2026-12-11 修的第二层死锁。这里驱动真实的状态机，
+    /// 不查源码字符串 —— 「任务到底能不能被领到」这个问题的答案
+    /// 只能由 `claim_for_node` 自己回答。
+    ///
+    /// 复现的现场：`buy5` 在队列里躺了 1391 秒，seq1 一直 blocked。
+    #[test]
+    fn blocked_account_queued_tasks_are_purged() {
+        let s = tmp_store("purge-blocked");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        let now = 1_700_000_000;
+
+        // seq1 入队一条任务
+        let task = Task {
+            id: "dead-1".into(),
+            request_key: "seq1/dead-1".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Mainline,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        s.enqueue(task, now);
+
+        // 把 seq1 打成 blocked（模拟 G9 连续无进展）
+        s.set_account_flags("seq1", None, None, Some("blocked".into()));
+
+        // 前提确认：这条任务确实领不到
+        assert!(
+            s.claim_for_node("node-a", now + 1, 60).is_none(),
+            "前提不成立：blocked 账号的任务居然被领到了。\n\
+             如果这个前提变了，cancel_queued_of_blocked 就该删掉。"
+        );
+
+        // 回收
+        let purged = s.cancel_queued_of_blocked(now + 2);
+        assert_eq!(purged, 1, "应该回收 1 条");
+
+        let t = s
+            .tasks()
+            .into_iter()
+            .find(|t| t.task.id == "dead-1")
+            .expect("任务还在表里");
+        assert_eq!(
+            t.state, "cancelled",
+            "回收后必须是 cancelled。\n\
+             记成 failed 会把这个号的 no_progress 推高，越修越死。"
+        );
+
+        // 回收之后账号仍然是 blocked —— 解封是人的决定
+        assert_eq!(
+            s.account("seq1").unwrap().state,
+            "blocked",
+            "回收不许顺手解封。\n\
+             自动解封会让账号立刻撞回同一堵墙，而 no_progress 已清零，\
+             等于把 G9 护栏关掉。"
+        );
+    }
+
+    /// 回收不许碰 `running` 的任务。
+    ///
+    /// 那条任务正在节点上执行。就地作废会让它执行完回执时找不到自己，
+    /// 状态彻底乱掉 —— 比「队列堵着」严重得多。
+    #[test]
+    fn purge_leaves_running_tasks_alone() {
+        let s = tmp_store("purge-running");
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        let now = 1_700_000_000;
+
+        let task = Task {
+            id: "live-1".into(),
+            request_key: "seq1/live-1".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Mainline,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        s.enqueue(task, now);
+        // 让它真的跑起来
+        let claimed = s.claim_for_node("node-a", now + 1, 60);
+        assert!(claimed.is_some(), "应该领得到");
+
+        // 此刻账号是 running 不是 blocked，但为了确认回收逻辑
+        // 只看任务状态、不看账号状态，这里再显式置 blocked
+        s.set_account_flags("seq1", None, None, Some("blocked".into()));
+
+        let purged = s.cancel_queued_of_blocked(now + 2);
+        assert_eq!(purged, 0, "running 的任务不该被回收");
+        let live = s
+            .tasks()
+            .into_iter()
+            .find(|t| t.task.id == "live-1")
+            .unwrap();
+        assert_eq!(
+            live.state, "running",
+            "running 必须原样保留 —— 作废它等于制造孤儿回执。"
+        );
     }
 
     /// **操作记忆：同一节点跨账号聚合，失败的能跨账号看见。**

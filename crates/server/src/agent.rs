@@ -305,6 +305,32 @@ pub fn tick(st: &Arc<AppState>, now: i64, window_secs: i64) -> TickReport {
     let mut rep = TickReport::default();
     let cutoff = now - window_secs;
 
+    // **先把 blocked 账号名下注定领不到的排队任务清掉，再判「它在不在工作」。**
+    //
+    // 这个先后顺序是 2026-12-11 修的第二层死锁。
+    //
+    // `has_pending_for` 把 `queued` 也算成「这个号还有活在跑」，
+    // 于是下面 `if st.store.has_pending_for(&alias) { continue; }`
+    // 会跳过这个号 —— 而它名下那些 `queued` 任务**永远不会被领取**，
+    // 因为 `claim_for_node` 要求账号 `state != "blocked"`。
+    //
+    // 于是形成互相等待：
+    //
+    //   账号想解封 → 需要有活干（has_pending_for 为假）
+    //   活想跑     → 需要账号先解封
+    //
+    // 两边都不动，永久卡死。实测：`buy5` 躺了 1391 秒，seq1 一直 blocked。
+    //
+    // 清掉之后 `has_pending_for` 才是真正的「它在干活」，
+    // 而不是「队列里堆着它的死任务」。
+    let purged = st.store.cancel_queued_of_blocked(now);
+    if purged > 0 {
+        tracing::warn!(
+            count = purged,
+            "清掉 blocked 账号名下注定领不到的排队任务，让它能被正常解封"
+        );
+    }
+
     // 来源 1：窗口内的失败任务（原有逻辑）
     let mut candidates = st.store.recent_failed_tasks(cutoff);
 

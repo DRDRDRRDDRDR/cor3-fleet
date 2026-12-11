@@ -156,8 +156,7 @@ pub enum Action {
         /// 但主线脚本一律应该给。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verify: Option<String>,
-        /// 只在含某段文字的容器**里面**找目标。
-        ///
+        /// 只在含某段文字的容器**里面**找目标。        ///
         /// ## 为什么需要它（2026-12-11 实测）
         ///
         /// 市场里所有商品卡片的按钮**同名同选择器**：
@@ -183,6 +182,33 @@ pub enum Action {
         ///
         /// 与 `text` 的区别：`text` 是「点这段文字本身」，
         /// `inside` 是「含这段文字的容器里的某个元素」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inside: Option<String>,
+    },
+    /// 把某个元素**滚进视口**，不做别的。
+    ///
+    /// ## 为什么需要它（2026-12-11 实测）
+    ///
+    /// 买软件时 `inside` 已经能正确定位到 Porter-lite 那张卡片了，
+    /// 但它在市场列表的第 6 张 —— 屏幕上只能看到前 5 张。
+    /// 于是 `ui_click` 报：
+    ///
+    /// > 元素中心点在视口之外，真实鼠标点不到
+    ///
+    /// 那个报错是**对的**：真实鼠标点不到就是点不到，
+    /// 不能假装成功。正确做法是把它滚进来再点。
+    ///
+    /// 为什么单独一个动作而不是塞进 `ui_click`：
+    /// 滚动是**有副作用的**（改变滚动位置），而且失败方式和点击不同
+    /// （元素可能不在任何可滚容器里）。塞进去会让「点不到」和
+    /// 「滚不动」两种故障混在一起，排查时分不清。
+    ///
+    /// 用 `inside` 同样的机制定位目标，然后 `scrollIntoView({block:'center'})`。
+    /// 滚完回读一次位置，确认它真的进了视口才报成功。
+    UiScrollTo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// 与 `ui_click` 的 `inside` 同义：先按文字收窄到某个容器。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inside: Option<String>,
     },
@@ -298,6 +324,7 @@ impl Action {
             Action::UiClick { .. } => "ui_click",
             Action::UiType { .. } => "ui_type",
             Action::UiPressKey { .. } => "ui_press_key",
+            Action::UiScrollTo { .. } => "ui_scroll_to",
             Action::HelperCall { .. } => "helper_call",
             Action::ExtTrigger { .. } => "ext_trigger",
             Action::Playbook { .. } => "playbook",
@@ -496,6 +523,11 @@ impl Action {
                 )
             }
             Action::UiPressKey { key } => format!("ui_press_key:{key}"),
+            Action::UiScrollTo { selector, inside } => format!(
+                "ui_scroll_to:{}:in{}",
+                selector.clone().unwrap_or_default(),
+                inside.clone().unwrap_or_default()
+            ),
             Action::HelperCall { func, .. } => format!("helper_call:{func}"),
             Action::ExtTrigger { kind } => format!("ext_trigger:{kind}"),
             Action::Playbook { name, .. } => format!("playbook:{name}"),

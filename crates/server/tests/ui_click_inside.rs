@@ -118,7 +118,52 @@ fn signature_includes_inside() {
     );
 }
 
-/// 反证：剧本库里真的至少要有一处用 `inside`。
+/// `ui_scroll_to` 必须回读确认，不许只报「调了 scrollIntoView」。
+///
+/// ## 这条守的是哪种假成功（2026-12-11）
+///
+/// 元素可能在**不在任何可滚容器里**，那时 `scrollIntoView` 无声无息地
+/// 什么都不做。只报「滚动已执行」的话，后面的点击照样失败，
+/// 而错误信息指向的是点击 —— 排查会往错方向走。
+#[test]
+fn scroll_must_recheck_the_position() {
+    let node = read("crates/node/src/executor.rs");
+    let Some(at) = node.find("Action::UiScrollTo {") else {
+        panic!("找不到 UiScrollTo 分支");
+    };
+    let tail = &node[at..];
+    let end = tail.find("\n            Action::").unwrap_or(tail.len());
+    let body = &tail[..end];
+
+    assert!(body.contains("scrollIntoView"), "必须真的调 scrollIntoView");
+    assert!(
+        body.contains("inView"),
+        "必须算「有没有进视口」。\n\
+         只调 scrollIntoView 不检查的话，元素不在可滚容器里时会静默无效 ——\
+         而错误会跑到后面的点击那一步，排查方向就错了。"
+    );
+    assert!(body.contains("仍在视口外"), "回读发现没进视口时必须报错。");
+    // 要给平滑滚动一点时间
+    assert!(
+        body.contains("sleep"),
+        "滚完要等一小会儿 —— 有些界面开了 scroll-behavior:smooth，\
+         滚动是异步完成的，立刻回读会拿到旧位置。"
+    );
+}
+
+/// 反证：`ui_scroll_to` 在动作表与签名里都登记了。
+#[test]
+fn scroll_is_registered() {
+    let lib = read("crates/common/src/lib.rs");
+    assert!(
+        lib.contains(r#"Action::UiScrollTo { .. } => "ui_scroll_to""#),
+        "name() 里必须有它"
+    );
+    assert!(
+        lib.contains("ui_scroll_to:"),
+        "signature() 里必须有它 —— 否则 G6 会把不同目标的滚动当成同一动作"
+    );
+}
 ///
 /// 定义了却没人用，等于这个能力没落地。
 #[test]

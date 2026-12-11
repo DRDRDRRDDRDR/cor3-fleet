@@ -792,25 +792,39 @@ impl Executor {
                         let js = format!(
                             r#"(() => {{
   const want = {marker};
-  // 找「含这段文字的最内层容器」：文本包含它、且**内部确实有目标元素**。
+  // **结构化定位：先在 `LotCard` 容器里按文字筛，再取按钮。**
   //
-  // 2026-12-11 实测两次踩同一个坑：
+  // 2026-12-11 三次踩坑的总结：
   //
-  //  1. 第一次只挑「子元素最少」的容器 —— 选到了标题那一小段 div，
-  //     它当然不含按钮，于是报「容器里没有目标元素」。
-  //  2. 第二次改成「子元素最多」—— 选到了整个市场容器，
-  //     里面第一个 `LotCardCartButton` 是 Access 区那张卡片的，
-  //     于是点了 RM7-E1SCP 的购物车（575 CR 的访问权）。
+  //  1. 只挑「子元素最少」的 div → 选到标题那一小段，里面没按钮
+  //  2. 只挑「子元素最多」→ 选到整个市场，第一个按钮是 Access 卡的
+  //  3. 「含文字 + 有按钮 + 子元素最少」→ 还是选到 Access 区的卡片
+  //     （因为 Access 卡的文字里也含 "RM7-E1SCP"，而"Porter-lite r4"
+  //      只出现在 Software 卡；但 Access 卡排在前面且子元素更少）
   //
-  // 两次都是「容器选错」而不是「按钮不存在」。
+  // 纯靠 innerText 猜容器不可靠。改成**先按组件名锁定卡片类型**：
+  // 市场里每张卡都是一个 `LotCard`，它内部才有 `LotCardCartButton`。
+  // 在 `LotCard` 里按 innerText 筛，粒度就对了 —— 不会有「整个市场」
+  // 或「标题那段」这种错位。
   //
-  // 现在的判据：**必须同时满足「含这段文字」和「内部有目标元素」**，
-  // 然后在这些候选里取**子元素最少**的 —— 那才是「包含这段文字的最小卡片」。
-  const all = [...document.querySelectorAll('div,section,article,li')];
-  const hits = all
+  // 找不到 `LotCard` 就退回旧的宽泛找法（别的界面可能没有这个组件）。
+  const cards = [...document.querySelectorAll('[data-component-name="LotCard"]')];
+  const pool = cards.length ? cards : [...document.querySelectorAll('div,section,article,li')];
+  const hits = pool
     .filter(n => (n.innerText || '').includes(want))
     .filter(n => n.querySelector({sel}));
-  if (!hits.length) return JSON.stringify({{ok:false, why:'找不到既含该文字又有目标元素的容器'}});
+  if (!hits.length) {{
+    // 诊断：把「含这段文字的卡片」列出来，看看到底选到了哪些
+    const near = pool.filter(n => (n.innerText || '').includes(want))
+      .map(n => (n.innerText || '').slice(0, 50));
+    return JSON.stringify({{
+      ok: false,
+      why: '找不到既含该文字又有目标元素的容器',
+      cards: cards.length,
+      near: near.slice(0, 3)
+    }});
+  }}
+  // 取子元素最少的 —— 那是「最贴近这张卡片」的那层
   hits.sort((a,b) => a.childElementCount - b.childElementCount);
   const box = hits[0];
   const target = box.querySelector({sel});
@@ -1090,6 +1104,134 @@ impl Executor {
                     "type {} chars into {selector}",
                     text.chars().count()
                 ))
+            }
+            Action::UiScrollTo { selector, inside } => {
+                // 把目标滚进视口。
+                //
+                // 2026-12-11 实测的需求：市场列表第 6 张卡片（Porter-lite）
+                // 在屏幕外，`ui_click` 正确报「元素中心点在视口之外」。
+                // 那个报错是对的 —— 不能假装点到了。正确做法是先滚进来。
+                //
+                // 和 `ui_click` 用同一套 `inside` 定位：先按文字收窄容器，
+                // 再在容器里找目标。找不到就报错，不猜。
+                let sel: String = match (inside.as_deref(), selector.clone()) {
+                    (None, Some(s)) => s,
+                    (Some(marker), Some(s)) => {
+                        let js = format!(
+                            r#"(() => {{
+  const want = {marker};
+  const cards = [...document.querySelectorAll('[data-component-name="LotCard"]')];
+  const pool = cards.length ? cards : [...document.querySelectorAll('div,section,article,li')];
+  // **注意：不能要求「容器里能找到目标」当它俩是同一个元素时。**
+  //
+  // 2026-12-11 实测：`ui_scroll_to` 想滚的是 `LotCard` 卡片本身，
+  // 而 `inside` 的文字筛选也作用在 `LotCard` 上 —— 于是
+  // `box.querySelector(sel)` 在找一个「在自己内部的自己」，永远失败。
+  //
+  // 判据改成：容器自己是目标 **或** 容器内部有目标。
+  const hits = pool.filter(n => (n.innerText || '').includes(want));
+  const withTarget = hits.filter(n => n.matches({sel}) || n.querySelector({sel}));
+  const pick = (withTarget.length ? withTarget : hits)
+    .sort((a,b) => a.childElementCount - b.childElementCount)[0];
+  if (!pick) return JSON.stringify({{ok:false, why:'找不到含该文字的容器'}});
+  // 要滚的是目标本身；如果容器就是目标就用它
+  const el = pick.matches({sel}) ? pick : pick.querySelector({sel});
+  if (!el) return JSON.stringify({{ok:false, why:'容器里没有目标元素'}});
+  // **先清掉上次留下的标记。**
+  //
+  // 2026-12-11：`data-cor3-scroll` 是打在 DOM 上的属性，而卡片不会每次重建。
+  // 如果不清，第二次滚动时 `document.querySelector('[data-cor3-scroll="1"]')`
+  // 命中的是**上一次那个元素** —— 于是滚了错的东西，而回读也验的是错的元素，
+  // 两边一致地错，看起来还「成功」了。
+  //
+  // 这类「标记残留」比直接报错难查得多，所以标记只在用时存在。
+  for (const old of document.querySelectorAll('[data-cor3-scroll]')) {{
+    old.removeAttribute('data-cor3-scroll');
+  }}
+  el.setAttribute('data-cor3-scroll', '1');
+  return JSON.stringify({{ok:true}});
+}})()"#,
+                            marker = serde_json::to_string(marker)?,
+                            sel = serde_json::to_string(&s)?
+                        );
+                        let r = cdp.eval(&js).await?;
+                        let r = match r.as_str() {
+                            Some(t) => serde_json::from_str::<Value>(t).unwrap_or(Value::Null),
+                            None => r.clone(),
+                        };
+                        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let why = r.get("why").and_then(Value::as_str).unwrap_or("未知");
+                            return Err(anyhow!(
+                                "滚动前定位失败：在含「{marker}」的容器里找不到 {s}：{why}"
+                            ));
+                        }
+                        "[data-cor3-scroll=\"1\"]".to_string()
+                    }
+                    (Some(marker), None) => {
+                        return Err(anyhow!(
+                            "`inside` 要与 `selector` 一起用（inside=\"{marker}\" 但没给 selector）"
+                        ));
+                    }
+                    (None, None) => String::new(),
+                };
+                if sel.is_empty() {
+                    return Err(anyhow!("ui_scroll_to 必须给 selector"));
+                }
+
+                // 滚到视口中央。
+                //
+                // `block:'center'` 而不是默认的 `'start'`：列表底部有页脚、
+                // 顶部有导航，贴边滚进来时目标可能仍被遮住。
+                let js = format!(
+                    r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return JSON.stringify({{ok:false, why:'元素不见了'}});
+  el.scrollIntoView({{block:'center', inline:'nearest'}});
+  const r = el.getBoundingClientRect();
+  const inView = r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+  return JSON.stringify({{ok:true, inView, rect:[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)]}});
+}})()"#,
+                    sel = serde_json::to_string(&sel)?
+                );
+                let v = cdp.eval(&js).await?;
+                let v = match v.as_str() {
+                    Some(t) => serde_json::from_str::<Value>(t).unwrap_or(Value::Null),
+                    None => v.clone(),
+                };
+                if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let why = v.get("why").and_then(Value::as_str).unwrap_or("未知");
+                    return Err(anyhow!("滚动失败：{why}"));
+                }
+                // **回读确认真的进了视口。**
+                //
+                // 只报「调了 scrollIntoView」不够 —— 元素可能不在任何
+                // 可滚容器里，滚动无声无息地没生效，而后面的点击照样失败。
+                //
+                // 给一点时间让平滑滚动跑完（有些界面开了 scroll-behavior）。
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let recheck = cdp.eval(&format!(
+                    r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return JSON.stringify({{ok:false, why:'元素不见了'}});
+  const r = el.getBoundingClientRect();
+  const inView = r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+  return JSON.stringify({{ok:true, inView, rect:[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)]}});
+}})()"#,
+                    sel = serde_json::to_string(&sel)?
+                ))
+                .await?;
+                let p = match recheck.as_str() {
+                    Some(t) => serde_json::from_str::<Value>(t).unwrap_or(Value::Null),
+                    None => recheck.clone(),
+                };
+                if p.get("inView").and_then(Value::as_bool) != Some(true) {
+                    let rect = p.get("rect").cloned().unwrap_or(Value::Null);
+                    return Err(anyhow!(
+                        "滚了 600ms 后目标仍在视口外（rect={rect}）。\n\
+                         它可能不在任何可滚容器里，或者被固定定位的元素挡住了。"
+                    ));
+                }
+                Ok(format!("scroll {sel} 进视口"))
             }
             Action::UiPressKey { key } => {
                 // 走 CDP 的真实按键事件，不用 DOM 合成——2026-12-07 实测：
@@ -1784,7 +1926,7 @@ fn extract_number_near_f(lower: &str, original: &str, keys: &[&str]) -> Option<f
 ///
 /// 抽成常量而不是散在各处：错误提示、测试、表达式表三处必须同步，
 /// 漏一处就会变成「文档说支持、实际报错」或者反过来。
-const OBSERVE_FIELDS: [&str; 15] = [
+const OBSERVE_FIELDS: [&str; 16] = [
     "url",
     "flowStage",
     "helper",
@@ -1839,6 +1981,9 @@ const OBSERVE_FIELDS: [&str; 15] = [
     // 写脚本时先用它把真实选择器抄下来，再回头写步骤，
     // 不靠猜组件名。
     "components",
+    // 市场卡片结构诊断：LotCard 与 LotCardCartButton 的嵌套关系。
+    // 只在买软件排错时用，正常跑不需要。
+    "lots",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -1904,6 +2049,40 @@ fn observe_expr(field: &str) -> Option<&'static str> {
   }
   items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return JSON.stringify({ total: items.length, items });
+})()"#
+        }
+        // **市场卡片的结构诊断**：回答「LotCard 和 LotCardCartButton 是不是父子」。
+        //
+        // 2026-12-11 加。起因是买软件一直点错卡片 —— 三次改判据都没修好：
+        // 先是选到标题那段 div、再是选到整个市场、最后选到 Access 区的卡片。
+        //
+        // 纯靠 innerText 猜容器不可靠。要改成按结构定位，就得先知道
+        // 真实嵌套关系是「LotCard > ... > LotCardCartButton」还是
+        // 「LotCard 和 LotCardActions 是兄弟」。这个字段一次说清。
+        //
+        // 输出每张卡片：序号、标题文字、子元素数、内部有没有购物车按钮、
+        // 以及它内部所有 LotCard* 组件的名字。
+        "lots" => {
+            r#"(() => {
+  const cards = [...document.querySelectorAll('[data-component-name="LotCard"]')];
+  const out = [];
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    const inside = [...c.querySelectorAll('[data-component-name]')]
+      .map(n => n.getAttribute('data-component-name'))
+      .filter(n => String(n).startsWith('LotCard'));
+    out.push({
+      i,
+      text: (c.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      kids: c.childElementCount,
+      hasBtn: !!c.querySelector('[data-component-name="LotCardCartButton"]'),
+      lotParts: [...new Set(inside)]
+    });
+  }
+  // 也报一下「页面上总共有几个购物车按钮」——
+  // 如果比 cards.length 多，说明按钮不在 LotCard 里
+  const btns = document.querySelectorAll('[data-component-name="LotCardCartButton"]').length;
+  return JSON.stringify({ cards: cards.length, cartButtons: btns, items: out });
 })()"#
         }
         // 浏览器地址栏的**精确内容**。

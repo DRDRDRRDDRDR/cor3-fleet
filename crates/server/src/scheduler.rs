@@ -300,6 +300,21 @@ pub fn tick_with(st: &Arc<AppState>, now: i64, jobs: &[Job]) -> usize {
         tracing::warn!(count = expired, "撤销了过期排队任务");
     }
 
+    // **blocked 账号名下的排队任务立即作废。**
+    //
+    // 那些任务是确定性死任务：`claim_for_node` 要求账号
+    // `state != "blocked"`，所以它们一条都领不到。
+    // 但 `cancel_queued` 要等 1800 秒才回收 —— 期间队列看着有活、
+    // 实际全在空转，排查时还以为「节点不干活」。
+    //
+    // 2026-12-11 实测：`buy5` 躺了 1391 秒，seq1 一直 blocked。
+    //
+    // 不动账号状态：解封是人的决定，自动解封会让它立刻撞回同一堵墙。
+    let dead = st.store.cancel_queued_of_blocked(now);
+    if dead > 0 {
+        tracing::warn!(count = dead, "清了 blocked 账号名下注定领不到的排队任务");
+    }
+
     let mut created = 0;
 
     // 账号快照：只挑真正该干活的那几个
