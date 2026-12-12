@@ -282,11 +282,28 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
         snapshot = snapshot
     );
 
-    // 输出预算。第一轮 8192；被截断就翻倍重试一次。
+    // 输出预算。起步 12288；被截断就翻倍，最多再试 2 次（12288 → 24576 → 49152）。
     //
     // 推理型模型的思考长度随输入增长，固定值永远只是「概率上够」。
     // 认出来再重试才是确定性的解法 —— 见下面 `is_truncated` 那段。
-    let mut token_budget: u32 = 8192;
+    //
+    // ## 2026-12-12 实测：8192 + 重试一次不够
+    //
+    // 连续 4 轮 `planner.failed`，全是同一条：
+    //
+    //   finish_reason=length，message.content 是 null=true
+    //
+    // 推理占满了 8192，正文一个字没写。翻倍到 16384 那次也被吃光。
+    //
+    // 提示词又长大了 —— 现在包含 SYSTEM_PROMPT、19 个 observe 字段的
+    // action_catalog、六号快照、13 条操作记忆。输入越大思考越长。
+    //
+    // 所以：起步提到 12288，并且重试次数从 1 提到 2。
+    // 上限 49152 是安全值（远小于模型上下文窗口）。
+    //
+    // 仍然不是无限重试：连续三次都被截断说明提示词本身有问题
+    // （比如某段无限增长），再试只会烧光额度。
+    let mut token_budget: u32 = 12288;
     let mut req = json!({
         "model": st.planner_model,
         "temperature": 0.2,
@@ -314,8 +331,6 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
         //   action_catalog 1349 字符
         //   六号快照 + 操作记忆
         // 输入总量 4000+ token，模型的思考会更长。
-        //
-        // 8192 留足余量：即使思考占掉 6000，正文还有 2000。
         "max_tokens": token_budget,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -328,26 +343,58 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     st.store.note_planner_call();
     let content = match st.llm.complete(&req).await {
         Ok(c) => c,
-        // **被截断就翻倍重试一次。**
+        // **被截断就翻倍重试，最多两次。**
         //
         // 推理型模型把预算花在 `reasoning_content` 上、正文空着 ——
         // 那是一种「必然会发生」的故障，不是偶发抖动。
         // 光靠把固定值调大只是降低概率；认出来再翻倍才是确定性的。
         //
-        // 只重试一次：再截断说明提示词本身有问题（比如某段无限增长），
-        // 无限重试会烧光额度还不解决。
+        // 为什么是两次而不是一次：2026-12-12 实测，
+        // 8192 被吃光、翻到 16384 又被吃光。差一点就够的时候，
+        // 只重试一次等于「差一点也没用」。
+        //
+        // 为什么不是无限：再截断说明提示词本身有问题
+        // （比如某段无限增长），无限重试会烧光额度还不解决。
         Err(e) if crate::llm::is_truncated(&e) => {
-            token_budget = token_budget.saturating_mul(2);
-            tracing::warn!(
-                first = 8192,
-                retry = token_budget,
-                "总管输出被 max_tokens 截断（推理占满了预算），翻倍重试一次"
-            );
-            if let Some(m) = req.as_object_mut() {
-                m.insert("max_tokens".into(), json!(token_budget));
+            let mut last_err = e;
+            let mut recovered: Option<String> = None;
+            for attempt in 0..2 {
+                let prev = token_budget;
+                token_budget = token_budget.saturating_mul(2);
+                tracing::warn!(
+                    prev,
+                    retry = token_budget,
+                    attempt = attempt + 1,
+                    "总管输出被 max_tokens 截断（推理占满了预算），翻倍重试"
+                );
+                if let Some(m) = req.as_object_mut() {
+                    m.insert("max_tokens".into(), json!(token_budget));
+                }
+                st.store.note_planner_call();
+                match st.llm.complete(&req).await {
+                    // `for` 循环不能 `break` 带值，所以用一个 Option 接住。
+                    Ok(c) => {
+                        recovered = Some(c);
+                        break;
+                    }
+                    Err(e2) if crate::llm::is_truncated(&e2) => {
+                        last_err = e2;
+                        continue;
+                    }
+                    Err(e2) => return Err(e2),
+                }
             }
-            st.store.note_planner_call();
-            st.llm.complete(&req).await?
+            match recovered {
+                Some(c) => c,
+                None => {
+                    return Err(last_err).context(format!(
+                        "连续 3 次被 max_tokens 截断（最后预算 {token_budget}）。\n\
+                         这不是偶发 —— 推理把预算吃光了，正文一个字没出来。\n\
+                         要么提示词太长（检查有没有某段在无限增长），\
+                         要么模型这一轮确实需要更长时间思考。"
+                    ));
+                }
+            }
         }
         Err(e) => return Err(e),
     };
@@ -1043,6 +1090,50 @@ mod tests {
         assert!(
             src.contains("结尾是："),
             "必须把输出的结尾打出来。截断时那几十个字符就是全部线索。"
+        );
+    }
+
+    /// **截断重试必须是两次，且起步预算够大。**
+    ///
+    /// ## 这条守的是哪次连续 4 轮失败（2026-12-12 实测）
+    ///
+    /// ```text
+    /// planner.failed × 4，全是同一条：
+    ///   finish_reason=length，message.content 是 null=true
+    /// ```
+    ///
+    /// 推理占满 8192、正文一个字没写；翻倍到 16384 又被吃光。
+    ///
+    /// 提示词又长大了 —— 现在含 SYSTEM_PROMPT、19 个 observe 字段的
+    /// action_catalog、六号快照、13 条操作记忆。输入越大思考越长。
+    ///
+    /// 修法两条都要：
+    ///   1. 起步 8192 → 12288
+    ///   2. 重试次数 1 → 2（12288 → 24576 → 49152）
+    ///
+    /// 只改起点不加重试：差一点的时候照样失败。
+    /// 只加重试不改起点：第一次白花掉的额度更多。
+    #[test]
+    fn truncation_retries_twice_with_a_bigger_start() {
+        let src = include_str!("planner.rs");
+
+        assert!(
+            src.contains("let mut token_budget: u32 = 12288;"),
+            "起步预算必须是 12288。\n\
+             8192 实测被推理吃光过（连续 4 轮 planner.failed）。\n\
+             提示词现在含 SYSTEM_PROMPT + 19 个 observe 字段 + 六号快照 + 操作记忆，\n\
+             比定 8192 那轮长得多。"
+        );
+        assert!(
+            src.contains("for attempt in 0..2 {"),
+            "截断后必须重试**两次**（12288 → 24576 → 49152）。\n\
+             只重试一次时，差一点够的情况等于白试 ——\n\
+             实测 8192 被吃光、16384 又被吃光。"
+        );
+        assert!(
+            src.contains("连续 3 次被 max_tokens 截断"),
+            "三次都失败要报一条能指向根因的错误，\n\
+             而不是把最后一次的原始错误直接抛出去。"
         );
     }
 

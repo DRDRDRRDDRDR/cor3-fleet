@@ -2542,24 +2542,35 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // `console-logger.js` 在 MAIN world 把日志存进
         // `window.__cor3ConsoleLogs`，读它就能分辨。
         //
-        // 只取最后 40 条里跟 solver 有关的 —— 全量会有几千条，
-        // 而回执要进 result 落盘。
+        // ## 2026-12-13 改：同时给出「开头」的日志
+        //
+        // 只给尾部会把**启动阶段的错误**过滤掉。实测 seq2 的
+        // WS 拦截层起不来，而尾部全是 `market fetch timeout`
+        // （那是 WS 断了的**结果**，不是原因），
+        // 真正的原因在页面刚加载的那几条里。
+        //
+        // 所以现在给三份：
+        //   lines  —— 尾部里跟 solver/minigame 相关的（原用途）
+        //   head   —— 最开头 30 条**不过滤**（启动阶段报错在这里）
+        //   errors —— 全部日志里含 error/fail/exception 的
         "solverLog" => {
             r#"(() => {
   const all = window.__cor3ConsoleLogs;
   if (!Array.isArray(all)) return JSON.stringify({ available: false });
-  // 日志条目形状不确定，兼容 {msg} / {text} / {message} / 纯字符串
   const text = (e) => {
     if (typeof e === 'string') return e;
     return String(e && (e.msg || e.text || e.message || e.args || ''));
   };
-  const tail = all.slice(-400).map(text);
-  const hit = tail.filter(s => /solver|Decrypt|minigame|COR3 Helper/i.test(s));
+  const flat = all.map(text);
+  const tail = flat.slice(-400);
   return JSON.stringify({
     available: true,
-    total: all.length,
-    // 只给最后 25 条，够看出卡在哪
-    lines: hit.slice(-25)
+    total: flat.length,
+    lines: tail.filter(s => /solver|Decrypt|minigame|COR3 Helper/i.test(s)).slice(-25),
+    // 启动阶段的日志：扩展有没有注入、WS 拦截器有没有挂上
+    head: flat.slice(0, 30),
+    // 任何看起来像错误的行
+    errors: flat.filter(s => /error|fail|exception|Cannot|undefined is not|not a function/i.test(s)).slice(-15)
   });
 })()"#
         }
