@@ -151,7 +151,7 @@ fn action_catalog() -> Value {
             "url","flowStage","helper","text","functions","storageKeys",
             "ui_components","addressbar","extension","versions","taskbar",
             "foreground","probe","components","lots","solvers","minigame",
-            "solverLog","inputs"
+            "solverLog","inputs","tokenFingerprint"
         ]},
         {"do":"app_open","app":"TERMINAL|GAME_CENTER|MESSENGER|LOADOUT|MARKET"},
         {"do":"app_close","app":"同上"},

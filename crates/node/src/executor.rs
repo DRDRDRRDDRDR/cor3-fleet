@@ -1376,7 +1376,31 @@ impl Executor {
   if (risky.autoRefresh && Object.values(risky.autoRefresh).some(Boolean)) warnings.push('autoRefresh=true');
   if (risky.autoIceWallEnabled) warnings.push('autoIceWallEnabled=true');
 
-  return JSON.stringify({ on, off, missing, alarms, names, warnings });
+  // **会话令牌指纹：只给形状，不给值。**
+  //
+  // 2026-12-13 加。seq2/seq4 的客户端半死（WS 连着但请求不被受理、
+  // 连界面点击都不响应），剩下的可能是「令牌过期但连接还在」。
+  //
+  // 诊断只需要知道「有没有 / 多长 / 前 8 位是否一致」，
+  // 不需要看全文 —— 那是能拿去冒充账号的凭据。
+  const shape = (t) => {
+    if (t === null || t === undefined) return { present: false };
+    const s = String(t);
+    return {
+      present: true,
+      len: s.length,
+      head: s.slice(0, 8),
+      jwtLike: /^[\w-]+\.[\w-]+\.[\w-]+$/.test(s)
+    };
+  };
+  const syncTok = await chrome.storage.sync.get(['bearerToken']);
+  const localTok = await chrome.storage.local.get(['bearerToken']);
+  const token = {
+    sync: shape(syncTok && syncTok.bearerToken),
+    local: shape(localTok && localTok.bearerToken)
+  };
+
+  return JSON.stringify({ on, off, missing, alarms, names, warnings, token });
 })()"#;
                         let v = sw.eval(js).await?;
                         // `eval` 返回的是 `Value`。JS 侧 `return JSON.stringify(...)`，
@@ -2422,7 +2446,7 @@ const IDEMPOTENT_ERRORS: [&str; 2] = [
     "module-not-found",
 ];
 
-const OBSERVE_FIELDS: [&str; 20] = [
+const OBSERVE_FIELDS: [&str; 21] = [
     "url",
     "flowStage",
     "helper",
@@ -2488,6 +2512,9 @@ const OBSERVE_FIELDS: [&str; 20] = [
     "solverLog",
     // 页面上所有可输入元素（Messenger 的输入框没有 data-component-name）。
     "inputs",
+    // 会话令牌指纹：只给「有没有/多长/前 8 位」，不给完整值。
+    // 用于排查「令牌过期但连接还在」这种静默失败。
+    "tokenFingerprint",
 ];
 
 /// `functions` 与 `storageKeys` 是诊断用：脚本库里的 `__cor3*` 函数名没在真实环境验证过，
@@ -2678,6 +2705,50 @@ fn observe_expr(field: &str) -> Option<&'static str> {
         // MV3 里 get 返回 Promise，必须 await；页面里没有 chrome 对象时返回空数组，不报错。
         "storageKeys" => {
             r#"(async () => { try { const all = await chrome.storage.sync.get(null); return JSON.stringify(Object.keys(all || {}).sort()); } catch (e) { return "[]"; } })()"#
+        }
+        // **会话令牌指纹。只给形状，不给值。**
+        //
+        // ## 为什么需要它（2026-12-13）
+        //
+        // seq2/seq4 的游戏客户端半死：WS 连着、`loadout` 事件能收到，
+        // 但 `network-map` / `market` 收不到，连界面点击都不响应。
+        //
+        // 剩下的可能之一是「令牌过期但连接还在」——
+        // 那种状态下请求会被服务端静默丢弃。
+        //
+        // ## 为什么不直接给令牌
+        //
+        // 这是能拿去冒充账号的凭据。诊断只需要知道
+        // 「有没有」「多长」「前几位是否一致」，不需要看全文。
+        //
+        // 判据：
+        //   正常号  tokenLen=32  tokenHead=eyJhbGci
+        //   坏号    tokenLen=0（缺失）或 tokenHead 不同（换过令牌）
+        "tokenFingerprint" => {
+            r#"(async () => {
+  const out = { sync: null, local: null };
+  const shape = (t) => {
+    if (t === null || t === undefined) return { present: false };
+    const s = String(t);
+    return {
+      present: true,
+      len: s.length,
+      // 前 8 位足够区分两个令牌，又不足以还原
+      head: s.slice(0, 8),
+      // 只看是不是 JWT 形状（三段点分），不解析内容
+      jwtLike: /^[\w-]+\.[\w-]+\.[\w-]+$/.test(s)
+    };
+  };
+  try {
+    const s = await chrome.storage.sync.get(['bearerToken']);
+    out.sync = shape(s && s.bearerToken);
+  } catch (e) { out.sync = { error: String(e).slice(0, 60) }; }
+  try {
+    const l = await chrome.storage.local.get(['bearerToken']);
+    out.local = shape(l && l.bearerToken);
+  } catch (e) { out.local = { error: String(e).slice(0, 60) }; }
+  return JSON.stringify(out);
+})()"#
         }
         // 页面上所有 `data-component-name` 的值，按出现顺序去重。
         //

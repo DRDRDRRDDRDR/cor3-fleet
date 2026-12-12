@@ -165,18 +165,41 @@ seq4  loadout ❌  get.map ❌  ServerTypeMap ❌  MarketCache ❌
 
 这是「渲染还在、逻辑已死」的状态。扩展和脚本都无能为力。
 
+### 令牌已排除（2026-12-13，最后一个客户端侧检查）
+
+从扩展的 service worker 读 `chrome.storage`（页面上下文里没有 `chrome` 对象，
+那是 isolated world，所以必须走 service worker）：
+
+```json
+{"do":"ext_trigger","kind":"ext_state"}   // 返回里带 token 字段
+```
+
+结果：
+
+```text
+seq1（正常）  sync: {present:false}
+              local: {present:true, len:328, head:"Bearer e", jwtLike:false}
+seq2（异常）  sync: {present:false}
+              local: {present:true, len:328, head:"Bearer e", jwtLike:false}
+```
+
+**完全一致。** 长度一样、前缀一样、都不是 JWT 形状（是 `Bearer xxx` 格式）。
+
+所以「令牌过期」这个假设被排除。
+
+顺带说明为什么只给指纹不给值：那是能拿去冒充账号的凭据。
+诊断只需要「有没有 / 多长 / 前 8 位」，不需要看全文。
+
 ### 剩下的可能（需要人决定）
 
 1. **彻底重建环境。**
    `/browser/delete` 再重建，会丢登录态，要重新登游戏。
    这是唯一还能在客户端侧试的。
 
-2. **可能是游戏服务端对这个会话的处理。**
-   但客户端连点击都不响应，服务端限制解释不通。
-
-3. **BitBrowser 内核与游戏不兼容。**
+2. **BitBrowser 内核与游戏不兼容。**
    两个坏号在 node-a 和 node-b 上都有，排除了单机问题。
    但它们的共同点是**都是最近才重启过环境的**。
+
 
 
 
