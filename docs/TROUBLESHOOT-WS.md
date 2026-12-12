@@ -144,24 +144,40 @@ seq4  loadout ❌  get.map ❌  ServerTypeMap ❌  MarketCache ❌
 | 检查 `autoFinishAllJobs` 等开关（与正常号逐项对比） | 完全一致 |
 | 清空队列、关掉调度器避免抢槽位 | 无效 |
 
+### 关键补充：连界面点击都失效（2026-12-13 再测）
+
+原以为只是 WS 请求的问题，实测发现更严重：
+
+```json
+{"do":"ui_click","selector":"[data-component-name=\"TabBarItem-NETWORK_MAP\"]",
+ "verify":"[data-component-name=\"Application-NETWORK_MAP\"]"}
+```
+
+报：
+
+> 点击 TabBarItem-NETWORK_MAP 之后没有生效：等 3 秒仍看得到
+> Application-NETWORK_MAP（元素不存在）。
+
+**所以不是「WS 请求超时」，是整个游戏客户端不响应交互。**
+
+`ui_click` 走的是真实鼠标事件（`Input.dispatchMouseEvent`），
+它失败了说明页面的事件处理已经挂住 —— 而截图能看到界面正常渲染。
+
+这是「渲染还在、逻辑已死」的状态。扩展和脚本都无能为力。
+
 ### 剩下的可能（需要人决定）
 
-1. **服务端对这个账号限制了 market / network-map 访问。**
-   seq2 余额 3,600、seq4 余额 7,525，都远低于其他号。
-   如果游戏对低进度账号限制了市场，那这不是 bug，是游戏机制。
-
-2. **这两个账号的会话令牌有问题。**
-   扩展发请求带的是 `bearerToken`，若令牌过期但连接还在，
-   可能表现为「连着但请求不被受理」。查 `chrome.storage.local` 里的
-   `bearerToken` 是否与其他号不同。
-
-3. **彻底重建环境。**
+1. **彻底重建环境。**
    `/browser/delete` 再重建，会丢登录态，要重新登游戏。
+   这是唯一还能在客户端侧试的。
 
-第 1 条可以用一个实验验证：给 seq2 刷钱到 13,000+ 再看 market 通不通。
-但那需要先能跑任务，而任务又依赖 market —— 循环依赖。
+2. **可能是游戏服务端对这个会话的处理。**
+   但客户端连点击都不响应，服务端限制解释不通。
 
-所以这一步需要人判断，或者授权我做更激进的操作（重建环境）。
+3. **BitBrowser 内核与游戏不兼容。**
+   两个坏号在 node-a 和 node-b 上都有，排除了单机问题。
+   但它们的共同点是**都是最近才重启过环境的**。
+
 
 
 ## 顺带确认的事
