@@ -102,21 +102,67 @@ seq2（坏的）  91 个函数，上面 5 个全缺，多一个 __cor3UsolMercFe
 
 ## 目前没解决的
 
-**seq2 和 seq4 的 WS 拦截层起不来，刷新无效。**
+**seq2 和 seq4 收不到 `network-map` 和 `market` 类回执，但能收到 `loadout`。**
 
-已经排除：扩展存在、service_worker 在跑、页面在游戏里、函数都注入了。
+### 实测证据（2026-12-13，两条独立验证）
 
-下一步该做的（还没做）：
+```
+页面状态：健康
+  FREEL_01A1BB70-E26A / 余额 3,600 / [0/200] / 成就 [2/2]
+  任务栏图标全亮，无弹窗
 
-1. 直接读页面里的 `window.__cor3ConsoleLogs` 开头几条，看扩展启动时报了什么错。
-   现在的 `solverLog` 字段只取「最后 25 条含 solver/minigame 关键字」的，
-   启动阶段的错误被过滤掉了。
+扩展状态：健康
+  helper = 92 个 __cor3* 函数
+  [COR3 Helper] Tracking WebSocket: wss://svc-corie.cor3.gg:443/socket.io/...
+  [COR3 Helper] WS connected — scheduling initial data fetch
 
-2. 检查该环境的 `chrome.storage` 里有没有 `bearerToken`。
-   扩展发 WS 消息可能需要它；缺失时可能静默失败。
+缓存键（关键判据）
+  __cor3LoadoutData      ✅ 有  ← 收到过 loadout 事件
+  __cor3ServerTypeMap    ❌ 缺  ← 从没收到 network-map 事件
+  __cor3HomeMarketCache  ❌ 缺  ← 从没收到 market 事件
+```
 
-3. 如果都不行，用 BitBrowser 的「重置环境」重建那个环境
-   （代价是登录态丢失，要重新登游戏）。
+### 对比正常账号
+
+```
+seq1  loadout ✅  get.map ✅  ServerTypeMap ✅  MarketCache ✅
+seq3  loadout ✅  get.map ✅
+seq2  loadout ❌  get.map ❌  ServerTypeMap ❌  MarketCache ❌
+seq4  loadout ❌  get.map ❌  ServerTypeMap ❌  MarketCache ❌
+```
+
+### 已经排除的
+
+| 试过的 | 结果 |
+| --- | --- |
+| 刷新页面（reload_page，回读 FREEL 确认进游戏） | 无效 |
+| 关掉 BitBrowser 环境再打开 | 无效 |
+| 关掉重复的 cor3.gg 页面（只留 os.cor3.gg） | 无效 |
+| 确认扩展版本一致（manifest 1.7.0） | 一致 |
+| 确认 msgpack codec 就绪（`[COR3 Codec] notepack.io loaded`） | 就绪 |
+| 检查扩展 `errors` 字段 | 空（扩展自己没报错） |
+| 检查 `autoFinishAllJobs` 等开关（与正常号逐项对比） | 完全一致 |
+| 清空队列、关掉调度器避免抢槽位 | 无效 |
+
+### 剩下的可能（需要人决定）
+
+1. **服务端对这个账号限制了 market / network-map 访问。**
+   seq2 余额 3,600、seq4 余额 7,525，都远低于其他号。
+   如果游戏对低进度账号限制了市场，那这不是 bug，是游戏机制。
+
+2. **这两个账号的会话令牌有问题。**
+   扩展发请求带的是 `bearerToken`，若令牌过期但连接还在，
+   可能表现为「连着但请求不被受理」。查 `chrome.storage.local` 里的
+   `bearerToken` 是否与其他号不同。
+
+3. **彻底重建环境。**
+   `/browser/delete` 再重建，会丢登录态，要重新登游戏。
+
+第 1 条可以用一个实验验证：给 seq2 刷钱到 13,000+ 再看 market 通不通。
+但那需要先能跑任务，而任务又依赖 market —— 循环依赖。
+
+所以这一步需要人判断，或者授权我做更激进的操作（重建环境）。
+
 
 ## 顺带确认的事
 
