@@ -135,7 +135,24 @@ fn action_catalog() -> Value {
     json!([
         {"do":"observe_status"},
         {"do":"observe_shot","tag":"可选"},
-        {"do":"observe_page","fields":["url|progress|helper|text|functions|storageKeys|ui_components|components|taskbar|foreground|probe|versions"]},
+        // **字段清单必须和 `OBSERVE_FIELDS` 一致。**
+        //
+        // 2026-12-12 实测：这里原来写着 `url|progress|helper|...`，
+        // 而 `progress` 早就改名成 `flowStage` 了 —— 于是总管照着
+        // 提示词派 `observe_page fields:["progress"]`，节点回
+        // 「observe_page 只允许 ... ，收到 progress」，任务记 unknown，
+        // seq1 被推进 blocked。
+        //
+        // 一处漏改的文档，变成持续制造 blocked 的机器。
+        //
+        // 现在这份清单是手改的但加了守卫（tests/observe_fields_match.rs）
+        // 会比对两边的字段集合。
+        {"do":"observe_page","fields":[
+            "url","flowStage","helper","text","functions","storageKeys",
+            "ui_components","addressbar","extension","versions","taskbar",
+            "foreground","probe","components","lots","solvers","minigame",
+            "solverLog","inputs"
+        ]},
         {"do":"app_open","app":"TERMINAL|GAME_CENTER|MESSENGER|LOADOUT|MARKET"},
         {"do":"app_close","app":"同上"},
         {"do":"app_close_all","说明":"关掉所有应用窗口。点任务栏图标被挡时用"},

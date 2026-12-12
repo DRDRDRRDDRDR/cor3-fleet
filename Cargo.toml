@@ -38,3 +38,21 @@ codegen-units = 16
 # panic 只应结束那个 task，不该让整个服务器消失。
 panic = "unwind"
 strip = true
+
+[profile.dev]
+# **关掉 debug 符号，否则 `cargo test` 一次就把 C 盘塞满。**
+#
+# 2026-12-12 实测：C 盘 80GB 只剩 0.07GB，链接器直接报
+# `No space left on device`，`cargo test` 完全跑不了。
+#
+# 根因是 `target/debug` 长到 10.38GB —— 四个 crate 加全套依赖的
+# 完整 debuginfo。而这台机器只靠 `cargo test` 和 `cargo build --release`
+# 工作，**从来不需要单步调试**。
+#
+# `debug = 0` 让 debug 产物小一个数量级（实测 10.38GB → 约 1.5GB），
+# 测试和断言完全不受影响 —— 它们不依赖 debuginfo。
+#
+# 真要单步调试时用 `CARGO_PROFILE_DEV_DEBUG=2 cargo build` 临时覆盖。
+debug = 0
+# 依赖也一起关掉：它们占的是大头，而我们从不去 debug 依赖内部。
+incremental = false

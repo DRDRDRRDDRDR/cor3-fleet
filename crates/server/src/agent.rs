@@ -263,6 +263,46 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "需要 3 个位置参数",
         "只给了 0 个",
         "只给了 1 个",
+        // **`observe_page` 的字段名写错（2026-12-12 补）**
+        //
+        // 实测原文：
+        //   「observe_page 只允许 url / flowStage / ... / inputs，收到 progress」
+        //
+        // 根因在提示词里：`action_catalog()` 还写着 `progress`，
+        // 而代码里早改名成 `flowStage` 了。总管照着提示词派，
+        // 节点拒掉，任务记 unknown，账号 blocked。
+        //
+        // 提示词已修（并加了守卫测试），但这条分类仍然要留：
+        // 以后加新字段时还可能写串，而写串的代价不该是「账号被 block」。
+        "observe_page 只允许",
+        "收到 progress",
+        // **点击后界面没变（2026-12-12 补）**
+        //
+        // 实测原文：
+        //   「点击 [data-component-name="TabBarItem-NETWORK_MAP"] 之后没有生效：
+        //     等 3 秒仍看得到 [...]（元素不存在）」
+        //
+        // 这是 `ui_click` 的 verify 判据在报「点了但界面没动」。
+        // 它做得对（那是假成功），但这条与账号无关：
+        // 可能是页面还在加载、可能那个按钮当前不可用。
+        "之后没有生效",
+        "事件是派发出去了，但界面没动",
+        // **终端里找不到输入框（2026-12-12 补）**
+        //
+        // 实测原文：「终端里找不到输入框」
+        //
+        // 这是终端应用还没渲染完就去打字。属于脚本时序问题，
+        // 账号是好的 —— 重试或加等待即可。
+        "终端里找不到输入框",
+        // **脚本文件缺失（2026-12-12 补）**
+        //
+        // 实测原文：「脚本目录里没有 mainline-buy-software.json」
+        //
+        // 这是部署不一致（B 机的 playbooks 比 A 机少几个文件）。
+        // 与账号完全无关 —— 补文件即可。
+        "脚本目录里没有",
+        // 环境空白页：浏览器开着但页面没加载出来
+        "所有候选页面都是空白",
     ] {
         if t.contains(ui) {
             return FailureKind::UiNotFound;
@@ -584,6 +624,67 @@ mod tests {
                 classify_failure(e),
                 FailureKind::UiNotFound,
                 "应当判为脚本问题（可自动解封，账号是好的）：{e}"
+            );
+        }
+    }
+
+    /// **这轮的六条实测错误都必须能自动解封。**
+    ///
+    /// ## 这组测试守的是 2026-12-12 的结果
+    ///
+    /// 那天的现场：六个号全 blocked、队列 0 条、主线 6 小时一格没动。
+    ///
+    /// 追下来五条失败原因，全部落进 `Unknown` —— 而 `Unknown`
+    /// 不解封是**故意**的（判不出类型时保守处理）。
+    ///
+    /// 问题是这五条其实都能从错误文本判定为「脚本/部署问题」：
+    ///
+    /// ```text
+    /// observe_page 只允许 ... 收到 progress      提示词字段名写错
+    /// 点击 ... 之后没有生效                       verify 判据在报界面没动
+    /// 终端里找不到输入框                          终端没渲染完
+    /// 脚本目录里没有 mainline-buy-software.json   部署不一致
+    /// 所有候选页面都是空白                        页面没加载出来
+    /// ```
+    ///
+    /// 保守判成 Unknown 的代价在这里是灾难性的：账号 blocked →
+    /// 调度器跳过后不派活 → 没有新失败 → agent 没有新样本 →
+    /// 永久卡住。而人不在跟前，6 小时就这么过去了。
+    ///
+    /// 所以这五条必须归到可自动解封的类别。
+    #[test]
+    fn this_rounds_blocked_causes_are_all_recoverable() {
+        let cases = [
+            // 提示词字段名写错
+            "observe_page 只允许 url / flowStage / helper / text / functions / storageKeys / ui_components / addressbar / extension / versions / taskbar / foreground / flowStage / probe / components / lots / solvers / minigame / solverLog / inputs，收到 progress",
+            // 点击后界面没动
+            "脚本 mainline-step3-connect 第 5 步失败：点击 [data-component-name=\"TabBarItem-NETWORK_MAP\"] 之后没有生效：等 3 秒仍看得到 [data-component-name=\"Application-NETWORK_MAP\"]（元素不存在）。",
+            // 终端没渲染完
+            "终端里找不到输入框",
+            // 部署不一致
+            "脚本目录里没有 mainline-buy-software.json",
+            // 页面空白
+            "所有候选页面都是空白，用第一个",
+            // 之前的四类（回归保护）
+            "脚本 mainline-buy-software 第 9 步失败：滚动前定位失败：在含「Cypher+ v1.4」的容器里找不到 [data-component-name=\"LotCard\"]：找不到含该文字的容器",
+            "点击失败 [data-cor3-inside=\"__cor3_inside_1\"]：元素中心点在视口之外，真实鼠标点不到",
+            "点击失败 [data-component-name=\"TabBarItem-NETWORK_MAP\"]：被「ItemSideoutOverlay」挡住。",
+            "__cor3AutoJobGetMarketOptions 需要 1 个位置参数，实际签名如下，但这里只给了 0 个。",
+        ];
+
+        for e in cases {
+            let k = classify_failure(e);
+            assert_ne!(
+                k,
+                FailureKind::Unknown,
+                "这条必须能自动解封，否则账号会永久卡住：\n{e}\n\n\
+                 实际判成 {k:?}。`Unknown` 不解封是故意的，\n\
+                 但这条明显是脚本/部署问题 —— 落进去就等于把账号焊死在 blocked。"
+            );
+            assert_ne!(
+                k,
+                FailureKind::AccountLevel,
+                "这条不该判成账号级（那会要求人处理）：\n{e}"
             );
         }
     }

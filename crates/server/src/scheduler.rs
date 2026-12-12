@@ -82,9 +82,26 @@ pub fn default_jobs() -> Vec<Job> {
         //
         // 不带 expect：它自己就是读数的那一步，判「余额有没有涨」等于拿这次读数和
         // 上次读数比，只能得出「这十分钟没人动账」——那不是预期，是同义反复。
+        //
+        // ## 2026-12-12 改：10 分钟 → 60 分钟
+        //
+        // 实测数据：`observe` 工作流跑了 **224 次**（成功 194），
+        // 而 `mainline` 只有 103 次。**观察占的流量是主线的两倍。**
+        //
+        // 而每一次观察都只是「读余额 + 截图」，不推进任何东西。
+        // 它挤占的是节点上唯一的执行槽位 —— 六个号共用两台节点、
+        // 每台节点串行跑任务，一条 monitor 占住槽位的每一秒，
+        // 主线任务就在队列里等着。
+        //
+        // 10 分钟一次的频率来自「想知道号还活着」，而那个需求
+        // `keep-alive` 已经覆盖了（它每 15 分钟一次，专门防挂机被踢）。
+        // 余额变化是给人看的，一小时一次完全够。
+        //
+        // 判据是**槽位时间该花在哪**：主线推进一次 = 一格进度，
+        // 观察一次 = 零格。前者优先。
         Job {
             name: "monitor",
-            every_secs: 600,
+            every_secs: 3600,
             kind: TaskKind::Observe,
             actions: vec![
                 Action::ObserveStatus,
@@ -92,7 +109,7 @@ pub fn default_jobs() -> Vec<Job> {
                     tag: Some("periodic".into()),
                 },
             ],
-            min_gap_secs: 240,
+            min_gap_secs: 600,
             expect: None,
         },
     ];
@@ -1231,6 +1248,58 @@ mod tests {
     }
 
     /// `monitor` 那种「按设计就不带预期」的工作流不许报——它每十分钟一条，
+    /// **观察类工作流不许比保活更频繁。**
+    ///
+    /// ## 这条守的是哪次「跑了 6 小时主线没动」（2026-12-12 实测）
+    ///
+    /// 面板的工作流统计：
+    ///
+    /// ```text
+    /// observe    224 次（成功 194，89%）
+    /// mainline   103 次（成功  49，49%）
+    /// ```
+    ///
+    /// **观察占的流量是主线的两倍。** 而每次观察只是
+    /// 「读余额 + 截图」，不推进任何东西。
+    ///
+    /// 代价：每台节点串行跑任务，一条 monitor 占住槽位的每一秒，
+    /// 主线任务就在队列里等。六个号共用两台节点，这个挤占被放大六倍。
+    ///
+    /// `monitor` 原来是 600 秒（10 分钟）。那个频率来自
+    /// 「想知道号还活着」—— 而那个需求 `keep-alive` 已经覆盖
+    /// （15 分钟一次，专门防挂机被踢）。
+    ///
+    /// 判据：**槽位时间该花在推进上，不是花在读数上。**
+    /// 观察一次 = 零格进度，主线一次 = 一格。
+    #[test]
+    fn observe_jobs_are_not_more_frequent_than_keepalive() {
+        let jobs = default_jobs();
+        let keep = jobs
+            .iter()
+            .find(|j| j.name == "keep-alive")
+            .expect("必须有 keep-alive");
+        let mon = jobs
+            .iter()
+            .find(|j| j.name == "monitor")
+            .expect("必须有 monitor");
+
+        assert!(
+            mon.every_secs >= keep.every_secs,
+            "monitor 的间隔（{}s）比 keep-alive（{}s）还短 —— 那会让观察\n\
+             挤占节点槽位，主线在队列里等。\n\
+             实测过一次：observe 224 次、mainline 103 次，观察是主线的两倍。",
+            mon.every_secs,
+            keep.every_secs
+        );
+        assert!(
+            mon.every_secs >= 3600,
+            "monitor 至少一小时一次。余额变化是给人看的，\n\
+             而「号还活着」由 keep-alive 负责（更频繁）。\n\
+             实际：{}s",
+            mon.every_secs
+        );
+    }
+
     /// 报一次就天天报，等于把这条告警做成噪音。
     #[test]
     fn monitor_never_reports_a_missing_expect() {
