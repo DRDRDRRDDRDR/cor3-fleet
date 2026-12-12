@@ -702,6 +702,39 @@ async fn control(
                 chrono::Utc::now().timestamp(),
             );
         }
+        // **人工作废排队任务。**
+        //
+        // ## 为什么需要它（2026-12-13 实测）
+        //
+        // 调度器派出的固定工作流（keep-alive / monitor / mainline-status）
+        // 一旦进了队列，只能等 `STALE_QUEUE_SECS`（1800 秒）自然过期。
+        //
+        // 而它们的 slot id 是按 `now / every_secs` 算的：
+        // 换个时间点就会再派一条新的。于是「关掉调度器」并不能立刻
+        // 让队列安静下来 —— 残留的几条会占住节点槽位半小时。
+        //
+        // 实测现场：关掉调度器后队列里还有 5 条，手动派的诊断任务
+        // 全部被 `cancel_queued` 之外的路径挤掉（`claim_for_node`
+        // 同一账号只能跑一个，前一条占着就不领新的）。
+        //
+        // 结果是我往队列里塞一条诊断、它就等前一条跑完、
+        // 前一条跑完又派了新的 —— 一直测不出来。
+        //
+        // 有了这个 op 就能把队列清干净再测。
+        //
+        // `alias` 可选：给就只清该账号的，不给就清全部 queued。
+        "cancel" => {
+            let n = st.store.cancel_queued_now(req.alias.as_deref());
+            st.store.push_event(
+                "admin",
+                "task.cancelled_by_hand",
+                None,
+                req.alias.as_deref(),
+                json!({"count": n, "reason": req.reason}),
+                chrono::Utc::now().timestamp(),
+            );
+            return Json(json!({"ok": true, "cancelled": n})).into_response();
+        }
         other => {
             return (
                 StatusCode::BAD_REQUEST,

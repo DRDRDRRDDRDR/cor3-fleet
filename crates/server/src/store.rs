@@ -823,6 +823,57 @@ impl Store {
         self.with(|db| self.cancel_queued_locked(db, now, older_than_secs, reason))
     }
 
+    /// 立刻作废排队中的任务，返回条数。`alias` 给 `None` 就清全部。
+    ///
+    /// 与 `cancel_queued` 的区别：那个按「排队多久了」筛，
+    /// 这个不看时长 —— 是人工主动叫停。
+    ///
+    /// ## 为什么需要「不看时长」这一版（2026-12-13 实测）
+    ///
+    /// 调度器派出的固定工作流进队后只能等 1800 秒自然过期，
+    /// 而它们的 slot id 按时间算，关掉调度器后残留的几条
+    /// 仍然会占住节点槽位半小时。
+    ///
+    /// 实测现场：关掉调度器后队列还剩 5 条，手动派的诊断任务
+    /// 因为「同一账号只能跑一个」而迟迟领不到 —— 测不出东西。
+    ///
+    /// 只碰 `queued`，不碰 `running`：后者正在节点上执行，
+    /// 作废它会让回执找不到自己。
+    pub fn cancel_queued_now(&self, alias: Option<&str>) -> usize {
+        self.with(|db| {
+            let dead: Vec<(String, String)> = db
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.state == TaskState::Queued.as_str()
+                        && alias.map(|a| t.task.account == a).unwrap_or(true)
+                })
+                .map(|t| (t.task.id.clone(), t.task.account.clone()))
+                .collect();
+
+            let now = chrono::Utc::now().timestamp();
+            for (id, account) in &dead {
+                if let Some(t) = db.tasks.get_mut(id) {
+                    t.state = TaskState::Cancelled.as_str().to_string();
+                    t.finished_at = Some(now);
+                    t.result = json!({
+                        "error": "任务未执行即被撤销",
+                        "reason": "人工从管理接口叫停"
+                    });
+                }
+                self.push_event_locked(
+                    db,
+                    "admin",
+                    "task.cancelled",
+                    Some(id),
+                    Some(account),
+                    json!({ "reason": "人工叫停" }),
+                );
+            }
+            dead.len()
+        })
+    }
+
     /// 把 `blocked` 账号名下的排队任务就地作废，返回条数。
     ///
     /// ## 这条修的是哪个堵点（2026-12-11 实测）
@@ -3830,6 +3881,92 @@ mod tests {
         );
     }
 
+    /// **人工叫停要能立刻清空队列。**
+    ///
+    /// ## 这条守的是哪次「测不出来」（2026-12-13 实测）
+    ///
+    /// 调度器派出的固定工作流进队后只能等 1800 秒自然过期，
+    /// 而它们的 slot id 按时间算 —— 关掉调度器不会让残留的几条消失。
+    ///
+    /// 实测现场：关掉调度器后队列里还有 5 条，
+    /// 手动派的诊断任务因为「同一账号只能跑一个」而迟迟领不到。
+    /// 我往队列里塞一条、它等前一条、前一条跑完又派新的 ——
+    /// 一直测不出东西。
+    ///
+    /// 关键是**不看排队时长**：`cancel_queued` 按秒数筛，
+    /// 而这里要的是「我说停就停」。
+    #[test]
+    fn cancel_now_empties_the_queue_immediately() {
+        let s = tmp_store("cancel-now");
+        let now = 1_700_000_000;
+        s.upsert_account(account("seq1", "node-a", "automation"));
+        s.upsert_account(account("seq2", "node-a", "automation"));
+
+        for (id, acc) in [("t1", "seq1"), ("t2", "seq1"), ("t3", "seq2")] {
+            let task = Task {
+                id: id.into(),
+                request_key: format!("{acc}/{id}"),
+                account: acc.into(),
+                kind: TaskKind::Observe,
+                actions: vec![Action::ObserveStatus],
+                expect: None,
+                max_actions: 60,
+            };
+            s.enqueue(task, now);
+        }
+
+        // 只清 seq1 的
+        let n = s.cancel_queued_now(Some("seq1"));
+        assert_eq!(n, 2, "应该只清 seq1 的两条");
+
+        let left: Vec<String> = s
+            .tasks()
+            .into_iter()
+            .filter(|t| t.state == "queued")
+            .map(|t| t.task.account)
+            .collect();
+        assert_eq!(left, vec!["seq2"], "seq2 那条不该被动");
+
+        // 清全部
+        let n2 = s.cancel_queued_now(None);
+        assert_eq!(n2, 1, "应该清掉剩下那条");
+        assert!(
+            s.tasks().into_iter().all(|t| t.state != "queued"),
+            "清完之后队列必须是空的"
+        );
+    }
+
+    /// **不许碰 running 的任务。**
+    ///
+    /// 那条正在节点上执行。就地作废会让它执行完回执时找不到自己，
+    /// 状态彻底乱掉 —— 比「队列堵着」严重得多。
+    #[test]
+    fn cancel_now_leaves_running_alone() {
+        let s = tmp_store("cancel-now-running");
+        let now = 1_700_000_000;
+        s.upsert_account(account("seq1", "node-a", "automation"));
+
+        let task = Task {
+            id: "live".into(),
+            request_key: "seq1/live".into(),
+            account: "seq1".into(),
+            kind: TaskKind::Observe,
+            actions: vec![Action::ObserveStatus],
+            expect: None,
+            max_actions: 60,
+        };
+        s.enqueue(task, now);
+        assert!(
+            s.claim_for_node("node-a", now + 1, 60).is_some(),
+            "应该领得到"
+        );
+
+        let n = s.cancel_queued_now(None);
+        assert_eq!(n, 0, "running 的不该被清");
+        let live = s.tasks().into_iter().find(|t| t.task.id == "live").unwrap();
+        assert_eq!(live.state, "running", "running 必须原样保留");
+    }
+
     /// **操作记忆：同一节点跨账号聚合，失败的能跨账号看见。**
     ///
     /// 这是用户 2026-12-11 明确要的那个能力：
@@ -3997,7 +4134,18 @@ mod tests {
                 1_700_000_000,
             );
             // 等后台线程把它写下去。落盘间隔 400ms，给到 3 秒余量。
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            //
+            // ## 2026-12-13：3 秒在高负载下不够
+            //
+            // 全量并行跑 400+ 测试时，这个断言红过一次，而单独跑永远绿。
+            // 差距不是逻辑问题 —— 是**这台机器在跑满 6 核时，
+            // 后台落盘线程被抢得排不上**，3 秒内没写出来。
+            //
+            // 判据：把 deadline 从 3 秒提到 10 秒。
+            // 正常情况仍然是毫秒级完成，只有机器被压满时才用得上余量。
+            //
+            // 不用「加 sleep」这种解法：那会让每次跑测试都白等 10 秒。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let written = std::fs::read_to_string(&p)
                     .map(|t| t.contains("mainline-hack"))
