@@ -71,6 +71,12 @@ async fn main() -> Result<()> {
     }
     let register_code = env_or("COR3_REGISTER_CODE", "");
     let planner_model = env_or("COR3_MODEL", "deepseek-v4-1-flash");
+    // 备用模型链。不设就用 `llm::DEFAULT_FALLBACK_MODELS`（三个实测可用的便宜模型）；
+    // 设成 `off` / `none` / 空串则关掉降级。
+    let planner_fallbacks = cor3_server::llm::parse_fallback_models(
+        std::env::var("COR3_MODEL_FALLBACKS").ok().as_deref(),
+        &planner_model,
+    );
     let playbook_dir = PathBuf::from(env_or("COR3_PLAYBOOKS", "./playbooks"));
     let evidence_dir = PathBuf::from(env_or("COR3_EVIDENCE_DIR", "./evidence"));
 
@@ -80,7 +86,12 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.is_empty());
     let llm = LlmClient::new(gateway_url.clone(), gateway_token);
-    tracing::info!(%gateway_url, "使用外部网关");
+    tracing::info!(
+        %gateway_url,
+        primary = %planner_model,
+        fallbacks = ?planner_fallbacks,
+        "使用外部网关"
+    );
 
     let store = Store::open(&state_path)?;
     if let Some(limit) = std::env::var("COR3_PLANNER_DAILY_LIMIT")
@@ -95,6 +106,7 @@ async fn main() -> Result<()> {
         admin_token,
         register_code,
         planner_model.clone(),
+        planner_fallbacks.clone(),
         playbook_dir,
         evidence_dir,
         log_dir,

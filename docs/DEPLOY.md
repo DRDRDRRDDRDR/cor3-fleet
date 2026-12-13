@@ -115,6 +115,10 @@ export COR3_LOG_DIR=./logs            # 日志落文件；`off` 则只写 stdout
 export COR3_GATEWAY_URL=http://127.0.0.1:4000/v1
 export COR3_GATEWAY_TOKEN=$COR3_GATEWAY_MASTER_KEY   # 与网关 master_key 相同
 export COR3_MODEL=deepseek-v4-1-flash
+# 备用链不设也有（默认链在代码里）。想换一批候选才需要写：
+# export COR3_MODEL_FALLBACKS=aggregate/minimax-m3-1-flash,aggregate/minimax-m4
+# 想彻底关掉降级（主模型挂了就让总管失败，不悄悄换模型）：
+# export COR3_MODEL_FALLBACKS=off
 export COR3_SCHEDULER=off             # 演练期间必关，见下
 export COR3_PLANNER=on
 export COR3_PLANNER_INTERVAL_SECS=600
@@ -138,6 +142,7 @@ export COR3_AGENT_WINDOW_SECS=900
 | `COR3_ADMIN_TOKEN` | 空 | 管理接口与面板的令牌。**短于 8 位只 warn 不拦启动**，所以别用能否启动判断它对不对 |
 | `COR3_REGISTER_CODE` | 空 | 节点注册码。为空时任何节点都注册不上 |
 | `COR3_MODEL` | `deepseek-v4-1-flash` | 总管用的模型名，必须是网关 `model_list` 里的名字 |
+| `COR3_MODEL_FALLBACKS` | 三个实测可用的便宜模型 | 主模型上游不可用（502/429/限流）时依次尝试的备用链，逗号分隔。**默认链写在代码里**：不设也有降级；设成 `off`/`none`/空串才关掉。详见 `docs/AI-UPSTREAM.md` |
 | `COR3_GATEWAY_URL` | `http://127.0.0.1:4000/v1` | 网关地址，以 `/v1` 结尾 |
 | `COR3_GATEWAY_TOKEN` | 空 | 网关 master_key。为空则不带鉴权头发请求，网关会 401 |
 | `COR3_PLAYBOOKS` | `./playbooks` | 脚本库。只用来把名字列给总管看，节点跑的是本机那份 |

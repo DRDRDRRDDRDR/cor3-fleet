@@ -23,6 +23,7 @@ async fn start_server() -> String {
         ADMIN,
         CODE,
         "deepseek-v4-1-flash",
+        Vec::new(),
         "./playbooks",
         dir.join("evidence"),
         Some(dir.join("logs")),

@@ -508,6 +508,7 @@ mod tests {
             "admin-token",
             "code",
             "test-model",
+            Vec::new(),
             dir.clone(),
             dir,
             None,

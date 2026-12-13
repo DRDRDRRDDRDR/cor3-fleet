@@ -177,26 +177,38 @@ async function load(){
   const pl = data.planner || {};
   const budget = pl.budget || {};
   const streak = pl.consecutiveFailures || 0;
+  // **当前是谁在管。** 主模型被限流时会换备用模型跑 —— 不说出来的话，
+  // 「总管 正常」四个字就成了假话：看的人以为还是主模型，
+  // 其实跑的是另一个便宜的模型。
+  const lastModel = pl.lastModel || '';
+  const fallbackUsed = !!pl.fallbackUsed;
+  const modelTip = lastModel
+    ? (fallbackUsed ? ' · 备用模型 ' + lastModel : ' · ' + lastModel)
+    : '';
   if (pl.alert) {
     $('p_planner').className = 'pill off';
     $('p_planner').textContent = '总管 ' + streak + ' 次失败';
     $('planner').innerHTML = '<b>总管连续 ' + streak + ' 次失败</b>（最近 ' + ago(pl.lastErrorAt) +
       '）：' + esc(pl.lastError || '没有留下错误信息') +
-      ' —— 网关可能挂了；固定工作流还在跑，但不会有新任务。自查：' +
-      '<code>curl -s -H "Authorization: Bearer $COR3_GATEWAY_TOKEN" http://127.0.0.1:4000/v1/models</code>' +
+      ' —— 主模型与备用链都不可用；固定工作流还在跑，但不会有新任务。自查：' +
+      '<code>curl -s -H "Authorization: Bearer $COR3_GATEWAY_TOKEN" $COR3_GATEWAY_URL/models</code>' +
       (budget.exhausted ? ' · 今日额度已用完（' + (budget.used||0) + '/' + (budget.limit||0) + '），明天才恢复' : '');
     $('planner').style.display = 'block';
   } else {
     $('planner').style.display = 'none';
     if (budget.exhausted) {
       $('p_planner').className = 'pill';
-      $('p_planner').textContent = '总管 额度用完 ' + (budget.used||0) + '/' + (budget.limit||0);
+      $('p_planner').textContent = '总管 额度用完 ' + (budget.used||0) + '/' + (budget.limit||0) + modelTip;
     } else if (streak > 0) {
       $('p_planner').className = 'pill';
-      $('p_planner').textContent = '总管 上次失败 ' + ago(pl.lastErrorAt);
+      $('p_planner').textContent = '总管 上次失败 ' + ago(pl.lastErrorAt) + modelTip;
+    } else if (fallbackUsed) {
+      // 用了备用模型但跑成了：不红，但必须能看出来不是主模型。
+      $('p_planner').className = 'pill';
+      $('p_planner').textContent = '总管 正常（备用 ' + lastModel + '）';
     } else {
       $('p_planner').className = 'pill on';
-      $('p_planner').textContent = '总管 正常';
+      $('p_planner').textContent = '总管 正常' + modelTip;
     }
   }
 
@@ -321,9 +333,12 @@ async function load(){
   const pd = (plast && plast.details) || {};
   const pacc = pd.accepted || [], prej = pd.rejected || [];
   const pnotes = pd.notes || '';
+  const pmodel = pd.model || '';
+  const pfall = !!pd.fallbackUsed;
   $('aib').textContent = plast
     ? '最近一次：' + ago(plast.at) + ' · 采纳 ' + pacc.length + ' 条 · 拒绝 ' + prej.length +
-      ' 条' + (pd.elapsedMs !== undefined ? ' · 耗时 ' + pd.elapsedMs + ' ms' : '')
+      ' 条' + (pd.elapsedMs !== undefined ? ' · 耗时 ' + pd.elapsedMs + ' ms' : '') +
+      (pmodel ? ' · 模型 ' + pmodel + (pfall ? '（主模型不可用，换的备用）' : '') : '')
     : '还没有过一次总管运行（COR3_PLANNER 可能是 off）';
   const prows2 = [];
   for (const a of pacc) {
@@ -871,11 +886,30 @@ mod tests {
             "data.planner",
             "consecutiveFailures",
             "总管连续",
-            "/v1/models",
+            // 自查命令要能复制去跑：两个变量都在服务器的环境里。
+            //
+            // **2026-12-13 改掉了这里的硬编码端口。** 原来写的是
+            // `http://127.0.0.1:4000/v1/models`，而 4000 是已经废掉的
+            // LiteLLM 空壳，真网关在 18736 —— 面板叫人去查一个死端口。
+            // 现在写 `$COR3_GATEWAY_URL/models`，端口跟着配置走。
+            "$COR3_GATEWAY_URL/models",
             "$COR3_GATEWAY_TOKEN",
+            // **降级链跑成功时必须能看出不是主模型。**
+            // 不显示的话「总管 正常」四个字就是假话 ——
+            // 看的人以为还是主模型，其实跑的是另一个便宜的模型。
+            "lastModel",
+            "fallbackUsed",
+            "备用",
         ] {
             assert!(PAGE.contains(needle), "面板缺少 {needle}");
         }
+
+        // 反证：那个过期端口不许回来。
+        assert!(
+            !PAGE.contains("127.0.0.1:4000"),
+            "自查命令又写死到 4000 了 —— 那是废掉的 LiteLLM 空壳，\
+             真网关在 18736。照着它查会得出「网关好好的」这种假结论。"
+        );
     }
 
     /// 日志块要能看、能换行数、能挑日期；地址里不许出现路径。

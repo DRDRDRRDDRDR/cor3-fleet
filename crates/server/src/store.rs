@@ -177,6 +177,10 @@ pub struct PlannerHealth {
     pub last_error: Option<String>,
     pub last_error_at: Option<i64>,
     pub last_ok_at: Option<i64>,
+    /// 最近一次成功用的是哪个模型；`None` 表示还没成功过。
+    pub last_model: Option<String>,
+    /// 最近一次成功是否用了备用模型。
+    pub fallback_used: bool,
     pub budget_day: String,
     pub budget_used: u32,
     pub budget_limit: u32,
@@ -197,6 +201,8 @@ impl PlannerHealth {
             "lastError": self.last_error,
             "lastErrorAt": self.last_error_at,
             "lastOkAt": self.last_ok_at,
+            "lastModel": self.last_model,
+            "fallbackUsed": self.fallback_used,
             "budget": {
                 "day": self.budget_day,
                 "used": self.budget_used,
@@ -266,6 +272,16 @@ pub struct Db {
     pub planner_last_error_at: Option<i64>,
     #[serde(default)]
     pub planner_last_ok_at: Option<i64>,
+    /// **最近一次总管运行实际用的是哪个模型。**
+    ///
+    /// 2026-12-13 加。主模型被限流时会换备用模型跑，但面板上原来只有
+    /// 「总管正常」四个字 —— 跑的是备用模型没人知道。
+    /// 这两个字段让面板能说出「现在是谁在管、是不是备用」。
+    #[serde(default)]
+    pub planner_last_model: Option<String>,
+    /// 最近一次是否用了备用模型（主模型不可用）。
+    #[serde(default)]
+    pub planner_fallback_used: bool,
     /// **操作记忆**：按「剧情节点」记下「谁试过、结果如何」。
     ///
     /// ## 为什么需要它
@@ -766,6 +782,18 @@ impl Store {
         });
     }
 
+    /// 记下这一轮总管实际用的是哪个模型、是不是备用。
+    ///
+    /// 和 `note_planner_success` 分开是有意的：成功那一瞬间还不知道
+    /// 最终用了谁（降级链可能还在试下一个），只有跑完才知道。
+    /// 分开记就不会出现「成功记了、模型名还是上一轮」这种错配。
+    pub fn note_planner_model(&self, model: &str, fallback_used: bool) {
+        self.with(|db| {
+            db.planner_last_model = Some(model.to_string());
+            db.planner_fallback_used = fallback_used;
+        });
+    }
+
     /// 总管的健康度：连败次数、最近一次错误、今天还剩多少额度。
     pub fn planner_health(&self) -> PlannerHealth {
         let (day, used, limit) = self.planner_budget();
@@ -774,6 +802,8 @@ impl Store {
             last_error: db.planner_last_error.clone(),
             last_error_at: db.planner_last_error_at,
             last_ok_at: db.planner_last_ok_at,
+            last_model: db.planner_last_model.clone(),
+            fallback_used: db.planner_fallback_used,
             budget_day: day,
             budget_used: used,
             budget_limit: limit,
@@ -2226,6 +2256,8 @@ impl Store {
                 "lastError": db.planner_last_error,
                 "lastErrorAt": db.planner_last_error_at,
                 "lastOkAt": db.planner_last_ok_at,
+                "lastModel": db.planner_last_model,
+                "fallbackUsed": db.planner_fallback_used,
                 "budget": {
                     "day": db.planner_day,
                     "used": db.planner_calls,

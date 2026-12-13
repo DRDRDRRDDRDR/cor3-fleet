@@ -304,7 +304,8 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     // 仍然不是无限重试：连续三次都被截断说明提示词本身有问题
     // （比如某段无限增长），再试只会烧光额度。
     let mut token_budget: u32 = 12288;
-    let mut req = json!({
+    // `model` 只是占位：真正用哪个模型由 `complete_with_fallback` 按链逐个填。
+    let base = json!({
         "model": st.planner_model,
         "temperature": 0.2,
         // **必须显式给 max_tokens，而且要给足。**
@@ -339,65 +340,14 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
     });
 
     let started = std::time::Instant::now();
-    // 先记账再调用：模型回了不合法的东西也算花掉了这次额度
-    st.store.note_planner_call();
-    let content = match st.llm.complete(&req).await {
-        Ok(c) => c,
-        // **被截断就翻倍重试，最多两次。**
-        //
-        // 推理型模型把预算花在 `reasoning_content` 上、正文空着 ——
-        // 那是一种「必然会发生」的故障，不是偶发抖动。
-        // 光靠把固定值调大只是降低概率；认出来再翻倍才是确定性的。
-        //
-        // 为什么是两次而不是一次：2026-12-12 实测，
-        // 8192 被吃光、翻到 16384 又被吃光。差一点就够的时候，
-        // 只重试一次等于「差一点也没用」。
-        //
-        // 为什么不是无限：再截断说明提示词本身有问题
-        // （比如某段无限增长），无限重试会烧光额度还不解决。
-        Err(e) if crate::llm::is_truncated(&e) => {
-            let mut last_err = e;
-            let mut recovered: Option<String> = None;
-            for attempt in 0..2 {
-                let prev = token_budget;
-                token_budget = token_budget.saturating_mul(2);
-                tracing::warn!(
-                    prev,
-                    retry = token_budget,
-                    attempt = attempt + 1,
-                    "总管输出被 max_tokens 截断（推理占满了预算），翻倍重试"
-                );
-                if let Some(m) = req.as_object_mut() {
-                    m.insert("max_tokens".into(), json!(token_budget));
-                }
-                st.store.note_planner_call();
-                match st.llm.complete(&req).await {
-                    // `for` 循环不能 `break` 带值，所以用一个 Option 接住。
-                    Ok(c) => {
-                        recovered = Some(c);
-                        break;
-                    }
-                    Err(e2) if crate::llm::is_truncated(&e2) => {
-                        last_err = e2;
-                        continue;
-                    }
-                    Err(e2) => return Err(e2),
-                }
-            }
-            match recovered {
-                Some(c) => c,
-                None => {
-                    return Err(last_err).context(format!(
-                        "连续 3 次被 max_tokens 截断（最后预算 {token_budget}）。\n\
-                         这不是偶发 —— 推理把预算吃光了，正文一个字没出来。\n\
-                         要么提示词太长（检查有没有某段在无限增长），\
-                         要么模型这一轮确实需要更长时间思考。"
-                    ));
-                }
-            }
-        }
-        Err(e) => return Err(e),
-    };
+    let (content, used_model, budget_after) =
+        complete_with_fallback(st, base, token_budget).await?;
+    token_budget = budget_after;
+    // 降级链跑完才知道最终用了谁 —— 所以成功记账在这里，不在 `run_once` 里。
+    // 放错地方的话：换成备用模型跑成功，面板还显示主模型，
+    // 「总管正常」四个字就成了假话。
+    st.store
+        .note_planner_model(&used_model, used_model != st.planner_model);
     let content = content.as_str();
 
     let cleaned = strip_fences(content);
@@ -463,6 +413,15 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
         "accepted": accepted,
         "rejected": rejected,
         "notes": parsed.notes,
+        // **这轮实际用的是哪个模型、为什么换的。**
+        //
+        // 不写这一条，面板上只会看到「总管正常」—— 但跑的是备用模型，
+        // 没人知道。备用模型和主模型不是一个，输出风格会变；
+        // 面板上必须能看出「现在是谁在管」。
+        "model": used_model,
+        "primaryModel": st.planner_model,
+        "fallbackUsed": used_model != st.planner_model,
+        "maxTokens": token_budget,
     });
     st.store.push_event(
         "planner",
@@ -473,6 +432,197 @@ async fn attempt(st: &Arc<AppState>) -> Result<Value> {
         chrono::Utc::now().timestamp(),
     );
     Ok(out)
+}
+
+/// 调一次模型，主模型的上游不可用时依次换备用模型。
+///
+/// ## 为什么需要它（2026-12-13）
+///
+/// `aggregate/deepseek-v4-1-flash` 的上游被限流，网关一路 502，
+/// 总管连败 96 次，**整个 6 小时观测窗口里一次都没成功**。
+/// 固定工作流照跑，但没有新任务 —— 面板上只有「总管」那格在报连败。
+///
+/// 等限流过去不是代码能做的事，换个便宜的模型继续跑是。
+///
+/// ## 两种失败，两种处置
+///
+/// | 失败 | 处置 | 为什么 |
+/// |---|---|---|
+/// | 截断（`finish_reason=length`） | 翻倍 `max_tokens` 重试，**不换模型** | 换模型解决不了「提示词太长」 |
+/// | 上游不可用（502/429/限流） | 换下一个模型 | 同一个模型再试还是同样的 502 |
+///
+/// 认错一个就是白试：把截断当成上游问题会换到一个同样截断的模型；
+/// 把 502 当成截断会翻倍三次再撞同一个墙。
+///
+/// ## 冷却
+///
+/// 一个模型失败后进 [`COOLDOWN_SECS`] 冷却期，期间直接跳过。
+/// 限流是几分钟到几十分钟的窗口，冷却期内再试只会白等一个
+/// `timeout(180)`。实测 deepseek 那一侧限流持续了整整 6 小时 ——
+/// 冷却表把「每轮都先撞一次墙」变成「直接跳过它」。
+///
+/// ## 记账
+///
+/// **每次真的发出去请求前都记一次额度**，包括换模型的重试。
+/// 不记的话备用链会变成绕过每日额度闸的后门。
+///
+/// ## 返回
+///
+/// `(正文, 实际用的模型, 最终的 max_tokens)`。
+/// 模型名要给面板看 —— 备用模型和主模型不是一个，
+/// 不说出来就等于「总管正常」四个字在骗人。
+///
+/// `pub` 是为了让集成测试能起一个假网关，直接验「主模型 502 → 换备用 → 拿到正文」
+/// 这条路真的走得通。判定逻辑在 `llm.rs` 里单测，但「换了没有、换完能不能跑」
+/// 只有跑一遍才知道。
+pub async fn complete_with_fallback(
+    st: &Arc<AppState>,
+    base: Value,
+    mut token_budget: u32,
+) -> Result<(String, String, u32)> {
+    let now = chrono::Utc::now().timestamp();
+    // 主模型排第一，后面跟着备用链。主模型自己在冷却期也照样排在第一位 ——
+    // 跳过它的逻辑在循环里，不在链的构造里：链要保持完整，冷却期一过就能立刻用回主模型。
+    let chain: Vec<String> = std::iter::once(st.planner_model.clone())
+        .chain(st.planner_fallbacks.iter().cloned())
+        .collect();
+
+    let mut tried: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for model in &chain {
+        if st.llm_cooldowns.is_cooling(model, now) {
+            skipped.push(model.clone());
+            continue;
+        }
+        tried.push(model.clone());
+
+        // **每次真发请求前记账。** 换模型也算一次调用 ——
+        // 不记的话备用链就成了绕过每日额度闸的后门。
+        st.store.note_planner_call();
+
+        let mut req = base.clone();
+        if let Some(m) = req.as_object_mut() {
+            m.insert("model".into(), json!(model));
+            m.insert("max_tokens".into(), json!(token_budget));
+        }
+
+        match st.llm.complete(&req).await {
+            Ok(c) => {
+                st.llm_cooldowns.mark_ok(model);
+                if !skipped.is_empty() || tried.len() > 1 {
+                    tracing::warn!(
+                        model = %model,
+                        tried = ?tried,
+                        skipped = ?skipped,
+                        "主模型不可用，已换用备用模型跑完这一轮"
+                    );
+                }
+                return Ok((c, model.clone(), token_budget));
+            }
+            // **被截断就翻倍重试，最多两次，不换模型。**
+            //
+            // 推理型模型把预算花在 `reasoning_content` 上、正文空着 ——
+            // 那是一种「必然会发生」的故障，不是偶发抖动。
+            // 光靠把固定值调大只是降低概率；认出来再翻倍才是确定性的。
+            //
+            // 为什么是两次而不是一次：2026-12-12 实测，
+            // 8192 被吃光、翻到 16384 又被吃光。差一点就够的时候，
+            // 只重试一次等于「差一点也没用」。
+            //
+            // 为什么不是无限：再截断说明提示词本身有问题
+            // （比如某段无限增长），无限重试会烧光额度还不解决。
+            Err(e) if crate::llm::is_truncated(&e) => {
+                let mut cur = e;
+                let mut recovered: Option<String> = None;
+                for attempt in 0..2 {
+                    let prev = token_budget;
+                    token_budget = token_budget.saturating_mul(2);
+                    tracing::warn!(
+                        prev,
+                        retry = token_budget,
+                        attempt = attempt + 1,
+                        model = %model,
+                        "总管输出被 max_tokens 截断（推理占满了预算），翻倍重试"
+                    );
+                    if let Some(m) = req.as_object_mut() {
+                        m.insert("max_tokens".into(), json!(token_budget));
+                    }
+                    st.store.note_planner_call();
+                    match st.llm.complete(&req).await {
+                        // `for` 循环不能 `break` 带值，所以用一个 Option 接住。
+                        Ok(c) => {
+                            recovered = Some(c);
+                            break;
+                        }
+                        Err(e2) if crate::llm::is_truncated(&e2) => {
+                            cur = e2;
+                            continue;
+                        }
+                        Err(e2) => return Err(e2),
+                    }
+                }
+                match recovered {
+                    Some(c) => {
+                        st.llm_cooldowns.mark_ok(model);
+                        return Ok((c, model.clone(), token_budget));
+                    }
+                    None => {
+                        return Err(cur).context(format!(
+                            "连续 3 次被 max_tokens 截断（最后预算 {token_budget}，模型 {model}）。\n\
+                             这不是偶发 —— 推理把预算吃光了，正文一个字没出来。\n\
+                             要么提示词太长（检查有没有某段在无限增长），\
+                             要么模型这一轮确实需要更长时间思考。"
+                        ));
+                    }
+                }
+            }
+            // 上游不可用：记冷却，换下一个模型。
+            Err(e) if crate::llm::is_upstream_unavailable(&e) => {
+                st.llm_cooldowns.mark_failed(model, now);
+                tracing::warn!(
+                    model = %model,
+                    error = %e,
+                    "模型上游不可用，冷却并换下一个"
+                );
+                last_err = Some(e);
+                continue;
+            }
+            // 认不出原因的失败：原样抛出，不换模型。
+            //
+            // 「网关返回的不是完整 JSON」可能是代理截断，换模型没用；
+            // 也可能是模型吐了脏东西，那换模型有用。**判不准就按原样失败**，
+            // 乱换模型会把「真正的 bug」伪装成「模型不可用」。
+            Err(e) => return Err(e),
+        }
+    }
+
+    // 整条链都试完了。
+    let e = last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "所有候选模型都在冷却期，没有一个可以试（跳过：{}）。\n\
+             冷却期是 {} 秒；等它过去，或给 COR3_MODEL_FALLBACKS 换一批候选。",
+            skipped.join("、"),
+            crate::llm::COOLDOWN_SECS
+        )
+    });
+    Err(e).context(format!(
+        "模型链全部不可用（试过：{}；冷却中跳过：{}）。\n\
+         备用链来自 COR3_MODEL_FALLBACKS，默认是三个实测可用的便宜模型。\n\
+         没有备用链时主模型一被限流，总管就会一直连败到人来看 —— \
+         2026-12-13 实测连败 96 次、整个 6 小时观测窗口一次没成功。",
+        if tried.is_empty() {
+            "（一个都没试）".to_string()
+        } else {
+            tried.join("、")
+        },
+        if skipped.is_empty() {
+            "（无）".to_string()
+        } else {
+            skipped.join("、")
+        },
+    ))
 }
 
 /// 一条决策该不该被拒，以及为什么。

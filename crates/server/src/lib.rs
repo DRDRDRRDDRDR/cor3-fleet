@@ -23,6 +23,13 @@ pub struct AppState {
     pub admin_token: String,
     pub register_code: String,
     pub planner_model: String,
+    /// 主模型的上游不可用时依次尝试的备用模型。
+    ///
+    /// 空表示关掉降级（`COR3_MODEL_FALLBACKS=off`）。
+    /// 2026-12-13 之前没有这个字段：主模型一被限流，总管就连败到人来看为止。
+    pub planner_fallbacks: Vec<String>,
+    /// 「某个模型刚失败过」的冷却表。进程内内存，不落盘。
+    pub llm_cooldowns: crate::llm::Cooldowns,
     pub playbook_dir: PathBuf,
     pub evidence_dir: PathBuf,
     /// 服务器日志目录；`COR3_LOG_DIR=off` 时是 `None`，`/api/admin/log` 直接说「已关闭」。
@@ -43,6 +50,7 @@ impl AppState {
         admin_token: impl Into<String>,
         register_code: impl Into<String>,
         planner_model: impl Into<String>,
+        planner_fallbacks: Vec<String>,
         playbook_dir: impl Into<PathBuf>,
         evidence_dir: impl Into<PathBuf>,
         log_dir: Option<PathBuf>,
@@ -53,6 +61,8 @@ impl AppState {
             admin_token: admin_token.into(),
             register_code: register_code.into(),
             planner_model: planner_model.into(),
+            planner_fallbacks,
+            llm_cooldowns: crate::llm::Cooldowns::default(),
             playbook_dir: playbook_dir.into(),
             evidence_dir: evidence_dir.into(),
             log_dir,
