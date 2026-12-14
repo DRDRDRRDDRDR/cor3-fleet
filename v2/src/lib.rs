@@ -1,5 +1,7 @@
 //! 本地决策。只有新观测推动状态，时间流逝和执行回执都不触发重试。
 mod disk;
+mod step;
+pub use step::{Delivery, Pending, Step};
 mod taskbar;
 pub mod ui;
 pub use disk::Ledger;
@@ -63,6 +65,10 @@ struct Track {
     acknowledged_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     captured_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live: bool,
 }
 
 impl Track {

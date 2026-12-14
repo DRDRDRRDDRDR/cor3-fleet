@@ -1,4 +1,4 @@
-use super::{Decision, Observation, Track};
+use super::{Decision, Observation, Step, Track};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -91,14 +91,24 @@ impl Ledger {
     }
 
     pub fn ingest(&mut self, obs: &Observation) -> io::Result<Decision> {
-        self.store(obs, None)
+        self.store(obs, None, false).map(|(decision, _)| decision)
+    }
+
+    pub fn next_sequence(&self, account: &str) -> io::Result<u64> {
+        self.accounts
+            .get(account)
+            .and_then(|t| t.latest.as_ref())
+            .map_or(0, |o| o.seq)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("sequence exhausted"))
     }
 
     pub(crate) fn store(
         &mut self,
         obs: &Observation,
         captured_ms: Option<u64>,
-    ) -> io::Result<Decision> {
+        execute: bool,
+    ) -> io::Result<(Decision, Step)> {
         if obs.seq == 0
             || obs.account.is_empty()
             || obs.account.len() > 64
@@ -115,25 +125,32 @@ impl Ledger {
         let mut next = self.accounts.clone();
         let track = next.entry(obs.account.clone()).or_default();
         if let Some(last) = &track.latest {
-            if track.captured_ms.is_some() != captured_ms.is_some() {
+            if track.captured_ms.is_some() != captured_ms.is_some() || track.live != execute {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "use separate ledgers for UI and normalized replay",
+                    "use separate ledgers for live, UI replay and normalized replay",
                 ));
             }
             if obs.seq > last.seq && captured_ms <= track.captured_ms && captured_ms.is_some() {
-                return Ok(Decision::StaleCapture);
+                return Ok((Decision::StaleCapture, Step::Observe));
             }
         }
         let verdict = track.advance(obs);
-        if !matches!(
+        if matches!(
             verdict,
             Decision::Duplicate | Decision::Stale | Decision::ConflictingSequence
         ) {
-            track.captured_ms = captured_ms;
-            self.save(&next)?;
-            self.accounts = next;
+            return Ok((verdict, Step::Observe));
         }
-        Ok(verdict)
+        track.captured_ms = captured_ms;
+        track.live = execute;
+        let step = if execute {
+            track.reconcile(obs, verdict)
+        } else {
+            Step::Observe
+        };
+        self.save(&next)?;
+        self.accounts = next;
+        Ok((verdict, step))
     }
 }

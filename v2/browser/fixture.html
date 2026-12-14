@@ -1,0 +1,119 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Local fleet capture smoke test</title>
+<style>
+  main { width: 600px; }
+  article { height: 260px; }
+  article > div { height: 30px; }
+  button { height: 30px; }
+  button span { display: block; }
+</style>
+<script src="capture.js"></script>
+<main>
+  <div class="id"> demo-ui </div>
+  <nav><button data-component-name="TabBarItem-NETWORK_MAP">Map<i class="LockIcon"></i></button></nav>
+  <article>
+    <div class="contact">Aurana</div>
+    <div class="incoming">Earlier prompt</div>
+    <div class="incoming">Did you check that link that was in the file?</div>
+    <section><button data-component-name="ChamferedButton"><span>Yes, it leads to some sort of a server but seems to be corrupt</span></button></section>
+    <button data-component-name="ChamferedButton">Outside reply area</button>
+  </article>
+  <div class="incoming">Outside conversation</div>
+  <section><button data-component-name="ChamferedButton">Outside conversation</button></section>
+</main>
+<pre id="results"></pre>
+<script>
+  'use strict';
+  const selectors = Object.freeze({ account: '.id', conversation: 'article', contact: '.contact',
+    incoming: '.incoming', replies: 'section' });
+  const root = document.querySelector('main');
+  const original = root.innerHTML;
+  const get = selector => root.querySelector(selector);
+  const report = document.getElementById('results');
+  let total = 0, failed = 0, clicks = 0;
+  document.addEventListener('click', () => clicks++, true);
+  function cover(node) {
+    const box = node.getBoundingClientRect();
+    const layer = document.createElement('div');
+    layer.style.cssText = `position:fixed;z-index:5;background:white;left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px`;
+    root.append(layer);
+  }
+  function test(name, setup, verify, expectTarget = false) {
+    total++;
+    root.innerHTML = original;
+    const id = get('.id'), map = get('nav button'), chat = get('article');
+    const area = get('article section'), button = get('section button');
+    const last = get('article .incoming + .incoming');
+    try {
+      setup({id, map, chat, area, button, last});
+      const before = root.innerHTML;
+      const start = Date.now();
+      const frame = fleetCapture(selectors, total);
+      const target = fleetReplyTarget(selectors);
+      if (frame.seq !== total || !Number.isSafeInteger(frame.captured_ms) ||
+          frame.captured_ms < start || frame.captured_ms > Date.now()) throw Error('sequence or timestamp');
+      if (before !== root.innerHTML || clicks) throw Error('side effect');
+      const chatFrame = frame.conversation;
+      if (!verify(frame, chatFrame, chatFrame?.replies[0], frame.taskbar.items[0])) throw Error(JSON.stringify(frame));
+      if (target !== (expectTarget ? button : null)) throw Error('unexpected target ' + target);
+      if (target) {
+        button.disabled = true;
+        if (fleetReplyTarget(selectors) !== null) throw Error('stale target');
+      }
+      report.textContent += `PASS ${name}\n`;
+    } catch (error) {
+      failed++;
+      report.textContent += `FAIL ${name} ${error}\n`;
+    }
+  }
+
+  test('same frame, scoped last message, child hit and fresh target', () => {}, (f,c,b,m) =>
+    f.account === 'demo-ui' && c.foreground && c.contact === 'Aurana' &&
+    c.last_incoming === 'Did you check that link that was in the file?' && c.replies.length === 1 &&
+    b.visible && b.enabled && b.component === 'ChamferedButton' &&
+    b.text === 'Yes, it leads to some sort of a server but seems to be corrupt' &&
+    f.taskbar.count === 1 && m.name === 'TabBarItem-NETWORK_MAP' && m.visible &&
+    m.lockInside && m.lockNearby && !m.ariaDisabled && !m.disabledClass, true);
+  test('changed prompt and reply', ({last,button}) => {
+    last.textContent = "I'm adding a NETWORK MAP to your system. RM7-E1L2CT";
+    button.textContent = "I'll take a look and see what I can find.";
+  }, (f,c,b) => c.last_incoming.endsWith('RM7-E1L2CT') && b.text === "I'll take a look and see what I can find.", true);
+  test('wrong account observed, expected demo-ui', ({id}) => id.textContent = 'other',
+    f => f.account === 'other' && f.account !== 'demo-ui', true);
+  test('covered identity', ({id}) => cover(id), f => f.account === '');
+  test('duplicate identity', ({id}) => id.after(id.cloneNode(true)), f => f.account === '');
+  test('duplicate chat', ({chat}) => chat.after(chat.cloneNode(true)), f => f.conversation === null);
+  test('covered conversation', ({chat}) => cover(chat), (f,c) => !c.foreground);
+  test('transparent ancestor', ({chat}) => chat.style.opacity = 0, (f,c,b) => !c.foreground && !b.visible);
+  test('hidden contact', () => get('.contact').hidden = true, (f,c) => c.contact === '');
+  test('hidden latest, no fallback', ({last}) => last.hidden = true, (f,c) => c.last_incoming === '');
+  test('covered latest', ({last}) => cover(last), (f,c) => c.last_incoming === '' && c.foreground);
+  test('covered button', ({button}) => cover(button), (f,c,b) => c.foreground && !b.visible);
+  test('offscreen button', ({button}) => button.style.transform = 'translateX(-200vw)', (f,c,b) => !b.visible);
+  test('native disabled', ({button}) => button.disabled = true, (f,c,b) => b.visible && !b.enabled);
+  test('aria-disabled parent', ({area}) => area.setAttribute('aria-disabled','true'), (f,c,b) => !b.enabled);
+  test('disabled class', ({button}) => button.className = 'is-disabled', (f,c,b) => !b.enabled);
+  test('pointer disabled', ({button}) => button.style.pointerEvents = 'none', (f,c,b) => !b.enabled);
+  test('two replies', ({button}) => button.after(button.cloneNode(true)), (f,c) => c.replies.length === 2);
+  test('hidden duplicate', ({button}) => {
+    button.after(button.cloneNode(true));
+    button.hidden = true;
+  }, (f,c,b) => c.replies.length === 2 && !b.visible && c.replies[1].visible);
+  test('wrong component', ({button}) => button.dataset.componentName = 'Other', (f,c) => !c.replies.length);
+  test('no lock', () => get('i').remove(), (f,c,b,m) => !m.lockInside && !m.lockNearby, true);
+  test('sibling lock only', ({map}) => map.after(get('i')), (f,c,b,m) => !m.lockInside && m.lockNearby, true);
+  test('component lock', () => {
+    get('i').className = '';
+    get('i').dataset.componentName = 'IconLock';
+  }, (f,c,b,m) => m.lockInside && m.lockNearby, true);
+  test('disabled map', ({map}) => {
+    map.className = 'inactive';
+    map.setAttribute('aria-disabled', 'true');
+  }, (f,c,b,m) => m.disabledClass && m.ariaDisabled, true);
+  test('covered map', ({map}) => cover(map), (f,c,b,m) => !m.visible, true);
+  test('duplicate map', ({map}) => map.after(map.cloneNode(true)), f =>
+    f.taskbar.count === 2 && f.taskbar.items.length === 2, true);
+  report.textContent += `TOTAL ${total} FAILED ${failed}`;
+</script>

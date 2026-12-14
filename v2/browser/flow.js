@@ -1,0 +1,44 @@
+// Synthetic page only, injected into a new blank tab by tests/browser.rs.
+(() => {
+  const selectors = { account: '.id', conversation: 'article', contact: '.contact',
+    incoming: '.incoming', replies: 'section' };
+  const get = s => document.querySelector(s);
+  let sample, clicks;
+  document.addEventListener('click', () => clicks++, true);
+  globalThis.resetScene = account => {
+    clicks = 0;
+    document.body.innerHTML = `
+      <div class="id"></div>
+      <nav><button data-component-name="TabBarItem-NETWORK_MAP">Map<i class="LockIcon"></i></button></nav>
+      <article>
+        <div class="contact">Aurana</div>
+        <div class="incoming">Did you check that link that was in the file?</div>
+        <section><button data-component-name="ChamferedButton">Yes, it leads to some sort of a server but seems to be corrupt</button></section>
+      </article>`;
+    get('.id').textContent = account;
+    get('section').addEventListener('click', () => {
+      if (clicks === 1) {
+        get('.incoming').textContent = "I'm adding a NETWORK MAP to your system. Find the server RM7-E1L2CT";
+        get('section button').textContent = "I'll take a look and see what I can find.";
+      } else if (clicks === 2) {
+        get('i').remove();
+        get('section').remove();
+      }
+    });
+  };
+  globalThis.observe = async seq => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    sample = fleetSample(selectors, seq);
+    return sample.frame;
+  };
+  globalThis.deliver = (response, fault) => {
+    const button = get('section button');
+    const account = get('.id').textContent;
+    if (fault === 'switch') get('.id').textContent = 'other';
+    if (fault === 'replace') button.replaceWith(button.cloneNode(true));
+    const clicked = sample.apply(response);
+    get('.id').textContent = account;
+    if (fault === 'replace') get('section button').replaceWith(button);
+    return { clicked, replay: sample.apply(response), clicks };
+  };
+})();

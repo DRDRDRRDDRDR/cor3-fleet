@@ -1,5 +1,5 @@
 //! 离线复核来自同一次界面采集的证据。只存归一化结果和采集时间。
-use crate::{read_map, Decision, Dialogue, Ledger, MapReading, Observation};
+use crate::{read_map, Decision, Dialogue, Ledger, MapReading, Observation, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -95,6 +95,7 @@ pub enum Review {
         map_reading: MapReading,
         dialogue_reading: DialogueReading,
         decision: Decision,
+        step: Step,
     },
 }
 
@@ -105,6 +106,25 @@ impl Ledger {
         expected: &str,
         received_ms: u64,
         frame: Capture,
+    ) -> io::Result<Review> {
+        self.check_capture(expected, received_ms, frame, false)
+    }
+
+    /// 本机采集入口使用系统时钟，回放文件没有领取点击的权限。
+    pub fn step(&mut self, expected: &str, frame: Capture) -> io::Result<Review> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis() as u64;
+        self.check_capture(expected, now, frame, true)
+    }
+
+    fn check_capture(
+        &mut self,
+        expected: &str,
+        received_ms: u64,
+        frame: Capture,
+        execute: bool,
     ) -> io::Result<Review> {
         if frame.account != expected {
             return Ok(Review::WrongAccount);
@@ -126,11 +146,12 @@ impl Ledger {
                 _ => None,
             },
         };
-        let decision = self.store(&obs, Some(frame.captured_ms))?;
+        let (decision, step) = self.store(&obs, Some(frame.captured_ms), execute)?;
         Ok(Review::Reviewed {
             map_reading,
             dialogue_reading,
             decision,
+            step,
         })
     }
 }

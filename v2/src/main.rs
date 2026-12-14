@@ -2,7 +2,7 @@ use fleet_core::{read_map, Dialogue, Ledger, MapReading, Observation};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +78,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(out, "{}", json!({"seq":seq, "review":review}))?;
             }
         }
-        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl".into()),
+        [cmd, dir, expected] if cmd == "step" => {
+            let expected = expected.to_str().ok_or("invalid account")?;
+            let mut ledger = Ledger::open(dir)?;
+            let mut input = io::stdin().lock();
+            let mut out = io::stdout().lock();
+            loop {
+                let mut line = String::new();
+                if input.by_ref().take(65537).read_line(&mut line)? == 0 {
+                    break;
+                }
+                if line.len() > 65536 || !line.ends_with('\n') {
+                    return Err("bad frame length".into());
+                }
+                let frame: fleet_core::ui::Capture =
+                    serde_json::from_str(&line).map_err(|_| "invalid capture")?;
+                let seq = frame.seq;
+                let review = ledger.step(expected, frame)?;
+                let result = json!({"account":expected, "seq":seq, "review":review});
+                writeln!(out, "{result}")?;
+                out.flush()?;
+            }
+        }
+        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl | step DIR ACCOUNT".into()),
     }
     Ok(())
 }

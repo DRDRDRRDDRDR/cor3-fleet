@@ -1,0 +1,44 @@
+# Chromium 本地 DOM 采集
+
+普通脚本加载 `capture.js`，选择器示例对应 `fixture.html`。
+
+```js
+const selectors = { account: '.id', conversation: 'article', contact: '.contact',
+  incoming: '.incoming', replies: 'section' };
+const frame = fleetCapture(selectors, 1);
+const element = fleetReplyTarget(selectors);
+```
+
+`seq` 用递增的正安全整数。`account` 指向只含匿名标识的单个可见节点，读取 `textContent` 并去掉首尾空白。缺失、遮挡或重复时返回空串。会话应唯一，后三个选择器相对会话查询。最新消息不可见时保留空串。可见性按 Chromium 的 `checkVisibility`、尺寸和中心点命中判断，透明且穿透鼠标的遮罩等情况需另行校准。任务栏锁沿用旧脚本的 DOM 结构信号。
+
+`fleetReplyTarget` 每次重新读取，要求身份、前台会话、联系人、最新消息齐全，回复区只有一个 `ChamferedButton` 且可见、启用、有文字。它只检查 DOM，错号时仍可能有可用元素。调用方需复核当前帧的账号、消息、回复文案及 Rust 决策。脚本不触发点击。
+
+在 `v2` 目录用 Windows PowerShell 重跑。每次使用独立临时目录，结束后清理该目录。`target/browser-smoke-*` 保存报告、DOM 和 Edge 错误流。
+
+```powershell
+powershell.exe -NoProfile -File .\browser\smoke.ps1
+```
+
+参考 [Chrome Headless](https://developer.chrome.com/docs/chromium/headless)、[Chromium 用户目录](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)、[CSSOM View](https://www.w3.org/TR/cssom-view-1/)。
+
+## 单步联调
+
+`capture.js` 后加载 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。它会重新核对页面，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。
+
+以下命令在 `v2` 目录运行，各自启动全新配置的无头 Edge。测试通过回环端口只连接刚启动的浏览器，在空白页加载 `flow.js`。`FLEET_BROWSER` 可指定已有 Chromium 可执行文件。`tungstenite` 仅是测试依赖。
+
+```console
+cargo test --locked --test browser local_flow -- --exact --ignored --nocapture
+cargo test --locked --test browser six_profiles -- --exact --ignored --nocapture
+cargo test --locked --test browser eight_profiles -- --exact --ignored --nocapture
+```
+
+Windows GNU 工具链若提示缺 `dlltool.exe`，且自带该工具，可在 PowerShell 中为本次构建指定位置。
+
+```powershell
+$bin = (rustc --print target-libdir) -replace '\\lib$','\bin\self-contained'
+$dll = (Get-Item "$bin\dlltool.exe").FullName.Replace('\','/')
+cargo --config "build.rustflags=['-Cdlltool=$dll']" test --locked --test browser local_flow -- --exact --ignored --nocapture
+```
+
+每实例运行四个场景，共 15 帧。每帧重启 CLI，核对正常两次点击、一次解锁，以及切号、替换同文案按钮、投错账号时零点击。保留 `target/flow-*` 内的合成账本并清理临时配置。`frame_p95_us` 含等待动画帧、CLI 启动、读写和页面响应。CPU 是流程结束时浏览器所报在运行进程的累计 CPU 秒数，Windows 私有内存为这些进程在结束前的一次采样。这些短测指标仅适用于本地合成页面。

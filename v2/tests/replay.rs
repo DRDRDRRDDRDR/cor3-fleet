@@ -408,3 +408,101 @@ fn invalid_clocks_do_not_consume_a_sequence() {
     assert_eq!(reviews[1]["status"], "expired");
     assert_eq!(reviews[2]["decision"], json!({"suggest":"report_link"}));
 }
+
+fn live_frame(index: usize, seq: u64) -> Value {
+    let mut frame = ui_rows()[index]["frame"].take();
+    frame["seq"] = json!(seq);
+    frame["captured_ms"] = json!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            - 1000
+            + u128::from(seq)
+    );
+    frame
+}
+
+#[test]
+fn killed_worker_resumes_preparation_but_never_reissues() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let dir = sandbox("kill");
+    drop(Ledger::create(&dir).unwrap());
+    let send_then_kill = |frame: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fleet-core"))
+            .arg("step")
+            .arg(&dir)
+            .arg("demo-ui")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        serde_json::from_str::<Value>(&line).unwrap()["review"].take()
+    };
+    assert_eq!(
+        send_then_kill(live_frame(0, 1))["step"],
+        json!({"prepared":"report_link"})
+    );
+    let mut hidden = live_frame(0, 2);
+    hidden["conversation"]["replies"][0]["visible"] = json!(false);
+    assert_eq!(send_then_kill(hidden)["step"], "await_evidence");
+    assert_eq!(
+        send_then_kill(live_frame(0, 3))["step"],
+        json!({"issue":"report_link"})
+    );
+    assert_eq!(send_then_kill(live_frame(0, 4))["step"], "await_evidence");
+    assert_eq!(
+        send_then_kill(live_frame(4, 5))["step"],
+        json!({"prepared":"acknowledge_map"})
+    );
+    assert_eq!(send_then_kill(live_frame(0, 6))["decision"], "regressed");
+    assert_eq!(
+        send_then_kill(live_frame(4, 7))["step"],
+        json!({"issue":"acknowledge_map"})
+    );
+    assert_eq!(send_then_kill(live_frame(4, 8))["step"], "await_evidence");
+    assert_eq!(
+        send_then_kill(live_frame(5, 9))["decision"],
+        json!({"verified_unlock":{"before":8,"after":9}})
+    );
+    assert_eq!(
+        send_then_kill(live_frame(5, 10))["decision"],
+        "already_unlocked"
+    );
+    let state = fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!state.contains("pending") && !state.contains("Aurana"));
+}
+
+#[test]
+fn live_and_replay_cannot_prepare_or_clear_each_others_actions() {
+    for live_first in [true, false] {
+        let dir = sandbox("mode");
+        let mut ledger = Ledger::create(&dir).unwrap();
+        let submit = |ledger: &mut Ledger, live, seq| {
+            let frame = live_frame(if seq == 1 { 0 } else { 5 }, seq);
+            let time = frame["captured_ms"].as_u64().unwrap();
+            let frame = serde_json::from_value(frame).unwrap();
+            if live {
+                ledger.step("demo-ui", frame)
+            } else {
+                ledger.review("demo-ui", time, frame)
+            }
+        };
+        submit(&mut ledger, live_first, 1).unwrap();
+        drop(ledger);
+        let mut ledger = Ledger::open(&dir).unwrap();
+        assert_eq!(
+            submit(&mut ledger, !live_first, 2).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(ledger.next_sequence("demo-ui").unwrap(), 2);
+    }
+}
