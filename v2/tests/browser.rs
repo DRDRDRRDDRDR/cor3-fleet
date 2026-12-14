@@ -1,7 +1,7 @@
 mod support;
 mod worker;
 
-use fleet_core::Ledger;
+use fleet_core::{read_map, Ledger, MapReading};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -127,6 +127,9 @@ fn observe_map_flow(page: &mut Page) {
         "baseline",
         "timeout",
         "transient",
+        "chat-switch",
+        "parent-lock",
+        "parent-transient",
         "switch-back",
         "replace",
         "visibility",
@@ -135,6 +138,10 @@ fn observe_map_flow(page: &mut Page) {
         "duplicate",
     ] {
         let result = page.eval(&format!("observeMapScene({})", json!(fault)));
+        if fault == "parent-lock" {
+            let bar = page.eval("fleetCapture({}, 1).taskbar");
+            assert_eq!(read_map(&bar), MapReading::Conflicting);
+        }
         let frames = result["frames"].as_array().unwrap();
         let expected = match fault {
             "normal" | "attribute" => json!(true),
@@ -146,7 +153,7 @@ fn observe_map_flow(page: &mut Page) {
         assert_eq!(result["unlockObserved"], expected, "{fault} {result}");
         let count = match fault {
             "normal" | "attribute" => 3,
-            "transient" => 2,
+            "transient" | "parent-transient" => 2,
             _ => 1,
         };
         assert_eq!(frames.len(), count, "{fault} {result}");

@@ -41,18 +41,29 @@
         id.firstChild.data = 'private-account';
       }
       if (fault === 'replace') contact.replaceWith(contact.cloneNode(true));
+      if (fault === 'chat-switch') {
+        const chat = get('article');
+        chat.setAttribute('data-component-name', 'DialogCard');
+        chat.removeAttribute('data-component-name');
+      }
+      if (fault === 'parent-lock') map.parentElement.className = 'LockIcon';
       if (fault === 'visibility') document.dispatchEvent(new Event('visibilitychange'));
       if (fault === 'pagehide') window.dispatchEvent(new Event('pagehide'));
       if (fault === 'disabled') map.disabled = true;
       if (fault === 'duplicate') map.after(map.cloneNode(true));
       if (fault === 'attribute') lock.className = 'clear';
       else lock.remove();
-      if (fault === 'transient') {
+      if (fault === 'transient' || fault === 'parent-transient') {
         // Let the observer queue its first clear reading before restoring the lock.
         await Promise.resolve();
         await tick();
-        map.append(lock);
-        lock.remove();
+        if (fault === 'parent-transient') {
+          map.parentElement.className = 'IconLock';
+          map.parentElement.removeAttribute('class');
+        } else {
+          map.append(lock);
+          lock.remove();
+        }
       }
     }
     const result = await pending;

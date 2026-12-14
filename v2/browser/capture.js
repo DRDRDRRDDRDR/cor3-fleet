@@ -48,7 +48,7 @@
       name: item.getAttribute('data-component-name'),
       visible: visible(item),
       lockInside: !!item.querySelector(lock),
-      lockNearby: !!item.parentElement?.querySelector(possibleLock),
+      lockNearby: !!(item.parentElement?.matches(possibleLock) || item.parentElement?.querySelector(possibleLock)),
       ariaDisabled: !!item.closest(disabled),
       disabledClass: disabledClass(item),
     }));
@@ -224,7 +224,7 @@
       return [unique(accounts), chat, unique(contacts), unique(find(document, mapSelector))];
     }
     const bound = anchors();
-    const [id, , contact, map] = bound;
+    const [id, chat, contact, map] = bound;
     const check = fleetMapCheck(scope);
     const frames = [];
     const lifetime = new AbortController();
@@ -255,11 +255,12 @@
         observer = new MutationObserver(records => {
           let changed = false;
           for (const record of records) {
-            if (id.contains(record.target) || contact.contains(record.target)) return invalidate();
+            if (id.contains(record.target) || contact.contains(record.target) ||
+                (record.type === 'attributes' && record.target === chat)) return invalidate();
             for (const removed of record.removedNodes) {
               if (bound.some(node => removed.contains(node))) return invalidate();
             }
-            if (map.contains(record.target)) changed = true;
+            if (map.contains(record.target) || record.target === map.parentElement) changed = true;
           }
           if (!changed) return;
           if (frames.length === 2) return invalidate();
@@ -272,6 +273,8 @@
         for (const node of [id, contact]) {
           observer.observe(node, { subtree: true, characterData: true, attributes: true });
         }
+        observer.observe(chat, { attributes: true });
+        observer.observe(map.parentElement, { attributes: true, attributeFilter: ['class', 'data-component-name'] });
         observer.observe(map, { subtree: true, attributes: true,
           attributeFilter: ['class', 'data-component-name', 'disabled', 'aria-disabled', 'inert'] });
         document.addEventListener('visibilitychange', invalidate, options);

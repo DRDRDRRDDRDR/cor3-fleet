@@ -105,6 +105,12 @@
   test('wrong component', ({button}) => button.dataset.componentName = 'Other', (f,c) => !c.replies.length);
   test('no lock', () => get('i').remove(), (f,c,b,m) => !m.lockInside && !m.lockNearby, true);
   test('sibling lock only', ({map}) => map.after(get('i')), (f,c,b,m) => !m.lockInside && m.lockNearby, true);
+  for (const attr of ['class', 'data-component-name']) {
+    test(`parent lock only via ${attr}`, ({map}) => {
+      get('i').remove();
+      map.parentElement.setAttribute(attr, 'LockIcon');
+    }, (f,c,b,m) => !m.lockInside && m.lockNearby && fleetCalibrate(selectors).mapLocked === null, true);
+  }
   test('component lock', () => {
     get('i').className = '';
     get('i').dataset.componentName = 'IconLock';
