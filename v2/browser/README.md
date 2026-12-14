@@ -25,7 +25,7 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 加载 `capture.js` 后调用 `fleetCalibrate(selectors)`。结果只含计数和可见性标记。检查 `conversations.count` 是否为 1，`sidebarIncoming` 是否暴露了混入的 `DialogCard` 摘要，以及 `latestVisible` 是否为真。会话不唯一时不统计会话内证据，回复区不唯一时不统计按钮。
 
-诊断会排除侧栏中的会话内容，`fleetCapture` 仍按传入选择器采集。若 `sidebarIncoming` 非零，应先缩小会话或消息选择范围。计数无法证明账号归属、消息方向或剧情进度。
+校准、采集和点击前复核共用定位规则。会话须唯一且位于 `DialogCard` 外，账号、联系人、消息、回复区和按钮均排除卡片自身及其后代。若 `sidebarIncoming` 非零，应缩小会话或消息选择范围。计数本身只描述页面结构，账号归属、消息方向和剧情进度仍需独立核实。
 
 ## 单步联调
 

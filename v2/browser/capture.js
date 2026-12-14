@@ -11,8 +11,7 @@
     }
   }
 
-  function unique(root, selector) {
-    const nodes = find(root, selector);
+  function unique(nodes) {
     return nodes.length === 1 ? nodes[0] : null;
   }
 
@@ -54,18 +53,31 @@
     return { count: items.length, items };
   }
 
+  function locate(selectors) {
+    const sidebar = '[data-component-name="DialogCard"]';
+    const outside = node => !node.closest(sidebar);
+    const accounts = Array.from(find(document, selectors.account)).filter(outside);
+    const chats = Array.from(find(document, selectors.conversation));
+    const chat = chats.length === 1 && outside(chats[0]) ? chats[0] : null;
+    const scoped = selector => Array.from(find(chat, selector)).filter(outside);
+    const contacts = scoped(selectors.contact);
+    const messages = Array.from(find(chat, selectors.incoming));
+    const incoming = messages.filter(outside);
+    const areas = scoped(selectors.replies);
+    const buttons = Array.from(find(unique(areas), '[data-component-name="ChamferedButton"]')).filter(outside);
+    return { accounts, chats, chat, contacts, incoming, areas, buttons,
+      sidebarIncoming: messages.length - incoming.length };
+  }
+
   function inspect(selectors) {
-    const id = unique(document, selectors.account);
+    const { accounts, chat, contacts, incoming, buttons } = locate(selectors);
+    const id = unique(accounts);
     const account = visible(id) ? id.textContent.trim() : '';
-    const chat = unique(document, selectors.conversation);
     if (!chat) return { account, conversation: null, target: null };
 
-    const contact = unique(chat, selectors.contact);
-    const messages = find(chat, selectors.incoming);
+    const contact = unique(contacts);
     // Never fall back to a previous prompt when the latest one is obscured.
-    const last = messages[messages.length - 1];
-    const area = unique(chat, selectors.replies);
-    const buttons = find(area, '[data-component-name="ChamferedButton"]');
+    const last = incoming.at(-1);
     const replies = Array.from(buttons, button => ({
       component: 'ChamferedButton',
       visible: visible(button),
@@ -87,21 +99,14 @@
 
   // Structural diagnostics only. Never return DOM nodes, page text or identifiers.
   globalThis.fleetCalibrate = selectors => {
-    const sidebar = '[data-component-name="DialogCard"]';
-    const chats = find(document, selectors.conversation);
-    const chat = chats.length === 1 && !chats[0].closest(sidebar) ? chats[0] : null;
+    const { accounts, chats, contacts, incoming, sidebarIncoming, areas, buttons } = locate(selectors);
     const summarize = nodes => ({ count: nodes.length, visible: nodes.filter(visible).length });
-    const scoped = selector => Array.from(find(chat, selector)).filter(n => !n.closest(sidebar));
-    const incoming = scoped(selectors.incoming);
-    const areas = scoped(selectors.replies);
-    const buttons = Array.from(find(areas.length === 1 ? areas[0] : null,
-      '[data-component-name="ChamferedButton"]')).filter(n => !n.closest(sidebar));
     return {
-      account: summarize(Array.from(find(document, selectors.account))),
-      conversations: summarize(Array.from(chats)),
-      contact: summarize(scoped(selectors.contact)),
+      account: summarize(accounts),
+      conversations: summarize(chats),
+      contact: summarize(contacts),
       incoming: summarize(incoming),
-      sidebarIncoming: Array.from(find(chat, selectors.incoming)).filter(n => n.closest(sidebar)).length,
+      sidebarIncoming,
       latestVisible: visible(incoming.at(-1)),
       areas: summarize(areas),
       buttons: summarize(buttons),

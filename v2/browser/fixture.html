@@ -10,6 +10,7 @@
   button span { display: block; }
 </style>
 <script src="capture.js"></script>
+<script src="guard.js"></script>
 <main>
   <div class="id"> demo-ui </div>
   <nav><button data-component-name="TabBarItem-NETWORK_MAP">Map<i class="LockIcon"></i></button></nav>
@@ -134,5 +135,29 @@
     d => d.incoming.visible === 1 && !d.latestVisible);
   diagnostic('duplicate reply areas yield no button evidence', ({area}) => area.after(area.cloneNode(true)),
     d => d.areas.count === 2 && d.buttons.count === 0);
+  const markCard = node => node.dataset.componentName = 'DialogCard';
+  test('sidebar alone has no prompt', ({last}) => {
+    last.previousElementSibling.remove();
+    markCard(last);
+  }, (f,c) => !c.last_incoming);
+  test('sidebar contact ignored', () => markCard(get('.contact')), (f,c) => !c.contact);
+  test('sidebar conversation ignored', ({chat}) => markCard(chat), (f,c) => c === null);
+  test('sidebar identity ignored', ({id}) => markCard(id), f => !f.account);
+  test('sidebar summary after real prompt', ({last}) => {
+    const summary = last.cloneNode(true);
+    markCard(summary);
+    summary.textContent = 'Sidebar';
+    last.after(summary);
+  }, (f,c) => c.last_incoming.startsWith('Did you check'), true);
+  test('original button moved into sidebar before delivery', ({area,button}) => {
+    const sample = fleetSample(selectors, 2);
+    const card = document.createElement('aside');
+    markCard(card);
+    area.append(card);
+    card.append(button);
+    const response = {account:'demo-ui', seq:2, review:{status:'reviewed', map_reading:'locked',
+      decision:'await_change', dialogue_reading:{matched:'link_option'}, step:{issue:'report_link'}}};
+    if (sample.apply(response) || clicks) throw Error(`sidebar clicks=${clicks}`);
+  }, (f,c) => !c.replies.length);
   report.textContent += `TOTAL ${total} FAILED ${failed}`;
 </script>
