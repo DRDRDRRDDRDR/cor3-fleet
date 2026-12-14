@@ -115,5 +115,24 @@
   test('covered map', ({map}) => cover(map), (f,c,b,m) => !m.visible, true);
   test('duplicate map', ({map}) => map.after(map.cloneNode(true)), f =>
     f.taskbar.count === 2 && f.taskbar.items.length === 2, true);
+  function diagnostic(name, setup, verify) {
+    test(name, setup, () => {
+      const before = root.innerHTML;
+      const result = fleetCalibrate(selectors);
+      return verify(result) && before === root.innerHTML && clicks === 0;
+    }, !!setup.target);
+  }
+  diagnostic('sidebar excluded and no text returned', ({chat,button}) => {
+    button.disabled = true;
+    chat.insertAdjacentHTML('beforeend', '<aside data-component-name="DialogCard"><div class="incoming">private</div><section></section></aside>');
+  }, d => d.sidebarIncoming === 1 && d.incoming.count === 2 && d.latestVisible &&
+    d.areas.count === 1 && d.buttons.visible === 1 &&
+    !/demo-ui|Aurana|private|corrupt|link/.test(JSON.stringify(d)));
+  diagnostic('ambiguous chat yields no scoped evidence', ({chat}) => chat.after(chat.cloneNode(true)),
+    d => d.conversations.count === 2 && !d.contact.count && !d.latestVisible && !d.buttons.count);
+  diagnostic('obscured last message remains obscured', ({last}) => cover(last),
+    d => d.incoming.visible === 1 && !d.latestVisible);
+  diagnostic('duplicate reply areas yield no button evidence', ({area}) => area.after(area.cloneNode(true)),
+    d => d.areas.count === 2 && d.buttons.count === 0);
   report.textContent += `TOTAL ${total} FAILED ${failed}`;
 </script>

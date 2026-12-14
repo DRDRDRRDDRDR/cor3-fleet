@@ -21,6 +21,12 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 参考 [Chrome Headless](https://developer.chrome.com/docs/chromium/headless)、[Chromium 用户目录](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)、[CSSOM View](https://www.w3.org/TR/cssom-view-1/)。
 
+## 只读校准
+
+加载 `capture.js` 后调用 `fleetCalibrate(selectors)`。结果只含计数和可见性标记。检查 `conversations.count` 是否为 1，`sidebarIncoming` 是否暴露了混入的 `DialogCard` 摘要，以及 `latestVisible` 是否为真。会话不唯一时不统计会话内证据，回复区不唯一时不统计按钮。
+
+诊断会排除侧栏中的会话内容，`fleetCapture` 仍按传入选择器采集。若 `sidebarIncoming` 非零，应先缩小会话或消息选择范围。计数无法证明账号归属、消息方向或剧情进度。
+
 ## 单步联调
 
 `capture.js` 后加载一次 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。只有可见页面的最新采样有效，新采样、`visibilitychange` 或 `pagehide` 都会使先前的采样失效。执行前再次核对页面和采样时效，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。

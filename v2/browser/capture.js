@@ -85,6 +85,29 @@
     return { account, conversation, target: usable ? buttons[0] : null };
   }
 
+  // Structural diagnostics only. Never return DOM nodes, page text or identifiers.
+  globalThis.fleetCalibrate = selectors => {
+    const sidebar = '[data-component-name="DialogCard"]';
+    const chats = find(document, selectors.conversation);
+    const chat = chats.length === 1 && !chats[0].closest(sidebar) ? chats[0] : null;
+    const summarize = nodes => ({ count: nodes.length, visible: nodes.filter(visible).length });
+    const scoped = selector => Array.from(find(chat, selector)).filter(n => !n.closest(sidebar));
+    const incoming = scoped(selectors.incoming);
+    const areas = scoped(selectors.replies);
+    const buttons = Array.from(find(areas.length === 1 ? areas[0] : null,
+      '[data-component-name="ChamferedButton"]')).filter(n => !n.closest(sidebar));
+    return {
+      account: summarize(Array.from(find(document, selectors.account))),
+      conversations: summarize(Array.from(chats)),
+      contact: summarize(scoped(selectors.contact)),
+      incoming: summarize(incoming),
+      sidebarIncoming: Array.from(find(chat, selectors.incoming)).filter(n => n.closest(sidebar)).length,
+      latestVisible: visible(incoming.at(-1)),
+      areas: summarize(areas),
+      buttons: summarize(buttons),
+    };
+  };
+
   globalThis.fleetCapture = (selectors, seq) => {
     if (!Number.isSafeInteger(seq) || seq <= 0) throw new RangeError('Expected a positive safe integer seq');
     const captured_ms = Date.now();
