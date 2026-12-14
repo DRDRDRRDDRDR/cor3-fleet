@@ -120,6 +120,51 @@ fn eight_profiles() {
     run_flow(8);
 }
 
+fn read_only_flow(page: &mut Page, root: &Path) {
+    let dir = root.join("observe-demo");
+    Ledger::create(&dir).unwrap();
+    let (mut worker, ready) = Worker::launch("observe", root, &["demo"]);
+    assert_eq!(ready, json!({"mode":"observe","account":"demo","next":1}));
+    page.eval(&format!("startPort({ready})"));
+    for (seq, map) in [(1, "locked"), (2, "unlocked")] {
+        let frame = page.eval("receiveFrame()");
+        let reply = worker.send(&frame.to_string());
+        assert_eq!(reply["seq"], seq);
+        assert_eq!(reply["map"], map);
+        assert!(reply.get("review").is_none() && reply.get("step").is_none());
+        page.eval(&format!("answerFrame({reply})"));
+        if seq == 1 {
+            page.eval("document.querySelector('i').remove()");
+        }
+    }
+    assert_eq!(
+        page.eval("finishPort(false)"),
+        json!({"sent":2,"errors":0,"clicks":0})
+    );
+    drop(worker);
+    let (_worker, ready) = Worker::launch("observe", root, &["demo"]);
+    assert_eq!(ready["next"], 3);
+    for fault in ["action", "disconnect", "timeout", "misroute"] {
+        let timeout = if fault == "timeout" { 100 } else { 5000 };
+        page.eval(&format!("startPort({ready},{timeout})"));
+        assert_eq!(page.eval("receiveFrame()")["seq"], 3);
+        match fault {
+            "action" => page.eval("answerFrame({account:'demo',seq:3,review:{step:{issue:'report_link'}}})"),
+            "disconnect" => page.eval("answerFrame({error:'disconnect'})"),
+            "misroute" => page.eval("answerFrame({mode:'observe',account:'other',seq:3,map:'locked',dialogue:'missing'})"),
+            _ => Value::Null,
+        };
+        assert_eq!(
+            page.eval("finishPort(true)"),
+            json!({"sent":1,"errors":1,"clicks":0})
+        );
+        println!("observe {fault} stopped=true clicks=0");
+    }
+    let text = fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!text.contains("Did you check") && !text.contains("corrupt"));
+    println!("observe committed=2 restart_next=3 action_rejected=true clicks=0");
+}
+
 fn observe_map_flow(page: &mut Page) {
     for fault in [
         "normal",
@@ -281,6 +326,7 @@ fn run_flow(count: usize) {
     let ids: Vec<_> = names.iter().map(String::as_str).collect();
     if count == 1 {
         observe_map_flow(&mut pages[0]);
+        read_only_flow(&mut pages[0], root);
     }
     watch_flow(&mut pages, root, &ids);
     for mode in ["restart", "fleet"] {
@@ -332,19 +378,20 @@ fn run_flow(count: usize) {
     );
     if cfg!(windows) {
         let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-        let cmd = format!("$ErrorActionPreference='Stop'\n(Get-Process -Id {list} | Measure-Object PrivateMemorySize64 -Sum).Sum");
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let bytes = String::from_utf8(output.stdout)
-            .unwrap()
-            .trim()
-            .parse::<u64>()
-            .unwrap();
-        assert!(bytes > 0);
-        println!("private_bytes={bytes}");
+        let (sampled, bytes) = private_memory(&list);
+        assert!(sampled >= count && sampled <= ids.len() && bytes > 0);
+        // Ensure every browser root is still alive after the sample.
+        for page in &mut pages {
+            page.processes();
+        }
+        if sampled == ids.len() {
+            println!("private_bytes={bytes} sampled={sampled}");
+        } else {
+            println!(
+                "partial_private_bytes={bytes} sampled={sampled} missing={}",
+                ids.len() - sampled
+            );
+        }
     }
     drop(pages);
     assert!(fs::read_dir(root).unwrap().all(|e| !e
@@ -352,4 +399,42 @@ fn run_flow(count: usize) {
         .file_name()
         .to_string_lossy()
         .starts_with("profile-")));
+}
+
+fn private_memory(list: &str) -> (usize, u64) {
+    let cmd = format!(
+        r#"
+$ErrorActionPreference='Stop'
+$sizes = @(foreach ($id in @({list})) {{
+    try {{
+        $p = Get-Process -Id $id
+        $size = $p.PrivateMemorySize64
+        if ($size -gt 0) {{ $size }}
+    }} catch {{
+        if ($_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId,*') {{ throw }}
+    }}
+}})
+@($sizes.Count, [long]($sizes | Measure-Object -Sum).Sum) | ConvertTo-Json -Compress
+"#
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn exited_process_is_missing_from_memory_sample() {
+    let mut child = Command::new("cmd.exe")
+        .args(["/d", "/c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let id = child.id();
+    assert!(child.wait().unwrap().success());
+    let (sampled, bytes) = private_memory(&format!("{},{id}", std::process::id()));
+    assert_eq!(sampled, 1);
+    assert!(bytes > 0);
 }

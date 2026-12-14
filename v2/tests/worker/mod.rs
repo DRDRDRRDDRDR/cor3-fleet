@@ -10,8 +10,12 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(root: &Path, accounts: &[&str]) -> (Self, Value) {
+        Self::launch("fleet", root, accounts)
+    }
+
+    pub fn launch(mode: &str, root: &Path, accounts: &[&str]) -> (Self, Value) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fleet-core"))
-            .arg("fleet")
+            .arg(mode)
             .arg(root)
             .args(accounts)
             .stdin(Stdio::piped())

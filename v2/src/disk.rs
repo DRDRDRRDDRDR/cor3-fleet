@@ -75,6 +75,21 @@ impl Ledger {
         Ok(ledger)
     }
 
+    pub fn open_observer(root: &Path, account: &str) -> io::Result<Self> {
+        if !valid_account(account) {
+            return Err(io::Error::other("invalid route"));
+        }
+        let ledger = Self::open(root.join(format!("observe-{account}")))?;
+        if ledger
+            .accounts
+            .iter()
+            .any(|(id, t)| id != account || t.live || t.captured_ms.is_none())
+        {
+            return Err(io::Error::other("wrong observation ledger"));
+        }
+        Ok(ledger)
+    }
+
     /// Fleet lanes only accept empty or single-owner live ledgers.
     pub fn open_lane(root: &Path, account: &str) -> io::Result<Self> {
         if !valid_account(account) {

@@ -55,6 +55,14 @@ Browse 的隔离调用可在同一次 `eval` 内加载 `capture.js` 并返回 `a
 
 核对只比较采样时的匿名标识，页面内存之外仅返回计数、时间、布尔值和 `null`。不轮询、不点击、不写账本。采样间发生又恢复的切换可能漏检。该诊断独立于 Rust 的 `verified_unlock`，真实验收还需要同账号路由和账本证据，见 [运行审计](acceptance.md)。
 
+## 单窗口只读常驻通道
+
+独立诊断目录下用 `fleet-core init ROOT/observe-demo` 建立空账本，再启动 `fleet-core observe ROOT demo`。启动行返回 `mode=observe`、`account` 和 `next`。每行输入一个 `fleetCapture` 帧，含换行最多 65536 字节，严格使用下一序号。成功回执只含模式、账号、序号、地图和对话判读。身份错误、超时、时间倒退、跳号或写盘失败时结束进程，重连从新的启动行恢复。诊断账本使用 `Ledger::review`，仅用于分析，不计入真实剧情验收。原始帧含页面文字，仅在可信本机通道传输，禁止记录原始输入。
+
+`fleetObservePort` 接收可信宿主交付的专用 `MessagePort`、启动行 `ready`、独立核实的 `account`、`selectors` 和 `onError`。在隔离环境加载 `capture.js` 和 `watch.js` 即可。宿主须在断线时发出 `{error:'disconnect'}`，默认在途回执超时为 5000 毫秒。页面离开、手动调用返回的停止函数或错误都会释放端口。只读模式仅采集，跳过按钮绑定和点击。
+
+Rust 另支持 Chromium Native Messaging。专用程序副本旁的 `observe.json` 仅含 `extension` 和 `account`，分别绑定自有采集扩展 ID 和独立核实的账号，账本位于同目录的 `observe-账号`。原生宿主清单的 `allowed_origins` 须限定到同一扩展。原生管道采用本机字节序的四字节长度前缀，消息体最多 65535 字节。`cargo test --locked --test native` 用独立程序副本测试该格式，`local_flow` 用合成页面和测试端转发验证 `MessagePort` 与逐行进程。两项测试均不注册原生宿主。正式扩展仍须在服务工作线程核实顶层来源、绑定目标标签，并桥接扩展端口和原生端口。参考 [Chromium 原生消息](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)。
+
 ## 单步联调
 
 `capture.js` 后加载一次 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。只有可见页面的最新采样有效，新采样、`visibilitychange` 或 `pagehide` 都会使先前的采样失效。执行前再次核对页面和采样时效，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。

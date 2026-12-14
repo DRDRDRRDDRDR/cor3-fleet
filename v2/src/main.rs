@@ -1,4 +1,5 @@
 mod fleet;
+mod observe;
 
 use fleet_core::{read_map, Dialogue, Ledger, MapReading, Observation};
 use serde::Deserialize;
@@ -53,6 +54,9 @@ impl Input {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [origin, rest @ ..] if origin.to_str().is_some_and(|s| s.starts_with("chrome-extension://")) && rest.len() <= 1 => {
+            observe::native(origin.to_str().unwrap())?;
+        }
         [cmd, dir] if cmd == "init" => {
             Ledger::create(dir)?;
         }
@@ -80,6 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(out, "{}", json!({"seq":seq, "review":review}))?;
             }
         }
+        [cmd, root, expected] if cmd == "observe" => {
+            observe::run(root.as_ref(), expected.to_str().ok_or("invalid account")?,false)?;
+        }
         [cmd, dir, expected] if cmd == "step" => {
             let expected = expected.to_str().ok_or("invalid account")?;
             let mut ledger = Ledger::open(dir)?;
@@ -105,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, root, accounts @ ..] if cmd == "fleet" && !accounts.is_empty() => {
             fleet::run(root.as_ref(), accounts)?;
         }
-        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl | step DIR ACCOUNT | fleet ROOT ACCOUNT...".into()),
+        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl | observe ROOT ACCOUNT | step DIR ACCOUNT | fleet ROOT ACCOUNT...".into()),
     }
     Ok(())
 }

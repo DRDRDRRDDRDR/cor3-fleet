@@ -74,6 +74,29 @@
   };
 
   // The test transport can receive frames and answer them, never request a sample.
+  globalThis.startPort = (ready, timeoutMs) => {
+    resetScene('demo');
+    const { port1, port2 } = new MessageChannel();
+    let publish, pending, sent = 0, errors = 0, interrupted;
+    const arm = () => { pending = new Promise(resolve => { publish = resolve; }); };
+    arm();
+    const failed = new Promise(resolve => { interrupted = resolve; });
+    port2.onmessage = ({ data }) => { sent++; publish(data); };
+    const stop = fleetObservePort({ port: port1, selectors, account: 'demo', ready, timeoutMs,
+      onError: () => { errors++; interrupted(); } });
+    globalThis.receiveFrame = () => pending;
+    globalThis.answerFrame = reply => { arm(); port2.postMessage(reply); };
+    globalThis.finishPort = async fault => {
+      if (fault) {
+        await failed;
+        get('.incoming').textContent = 'changed after disconnect';
+      }
+      for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      stop();
+      port2.close();
+      return { sent, clicks, errors };
+    };
+  };
   globalThis.startWatch = account => {
     resetScene(account);
     let respond, publish, pending, sent = 0, errors = 0;
