@@ -1,0 +1,7 @@
+{"account":"demo-a","seq":1,"aurana":"chris_option"}
+{"account":"demo-a","seq":2,"map_locked":true,"aurana":"chris_option"}
+{"account":"demo-a","seq":3,"map_locked":true,"aurana":"chris_option"}
+{"account":"demo-b","seq":1,"map_locked":false}
+{"account":"demo-a","seq":4,"map_locked":true,"aurana":"link_option"}
+{"account":"demo-a","seq":5,"map_locked":true,"aurana":"map_option"}
+{"account":"demo-a","seq":6,"map_locked":false}

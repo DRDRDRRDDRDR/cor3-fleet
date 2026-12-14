@@ -1,5 +1,9 @@
 # cor3-fleet
 
+**新版开发入口 → [v2 本地决策核心](v2/README.md)**
+
+当前开发集中在 `v2/`，使用独立的 Rust 工作区。进入该目录运行 `cargo test --locked --all-targets`。离线样例无需账号或模型服务。下文的启动脚本、部署说明与 CI 徽章对应旧版。
+
 [![CI](https://github.com/DRDRDRRDDRDR/cor3-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/DRDRDRRDDRDR/cor3-fleet/actions/workflows/ci.yml)
 
 六个 COR3 账号的自动化系统。**网关与总管跑在一台服务器上，指纹浏览器分散在其它机器上，由服务器统一调度。**

@@ -1,0 +1,3 @@
+{"account":"demo-c","seq":1,"aurana":"link_option","taskbar":"{\"count\":1,\"items\":[{\"name\":\"TabBarItem-NETWORK_MAP\",\"visible\":true,\"lockInside\":true,\"lockNearby\":true,\"ariaDisabled\":false,\"disabledClass\":false}]}"}
+{"account":"demo-c","seq":2,"taskbar":{"count":1,"items":[{"name":"TabBarItem-NETWORK_MAP","visible":true,"lockInside":false,"lockNearby":true,"ariaDisabled":false,"disabledClass":false}]}}
+{"account":"demo-c","seq":3,"taskbar":{"count":1,"items":[{"name":"TabBarItem-NETWORK_MAP","visible":true,"lockInside":false,"lockNearby":false,"ariaDisabled":false,"disabledClass":false}]}}
