@@ -369,6 +369,7 @@ docs/        部署、网关、复盘、游戏知识
 - [`docs/UI-GUIDE.md`](docs/UI-GUIDE.md) —— 游戏内界面操作手册：怎么定位组件、怎么点、怎么输入
 - [`docs/RELEASE.md`](docs/RELEASE.md) —— 发布流程：构建、打包、校验、替换资产
 - [`docs/VERIFY-DOWNLOAD.md`](docs/VERIFY-DOWNLOAD.md) —— 下载后怎么校验文件没被改动
+- [`docs/MAINLINE-ACT3.md`](docs/MAINLINE-ACT3.md) —— **主线 ACT 3 第一环实测全链**：桌面文件、CORIE 查人、cito16、2000 CR 与 NETWORK MAP 解锁
 - [`playbooks/README.md`](playbooks/README.md) —— 怎么加脚本、怎么核实待核实的函数
 - [`CHANGELOG.md`](CHANGELOG.md) —— 每一轮的改动与踩坑记录
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) —— 推送与网络运维时的故障记录

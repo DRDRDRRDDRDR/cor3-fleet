@@ -77,11 +77,12 @@ Quest 编号对照（MASTER-TASKS）：300 Onboarding、301 Broken server、302 
 |---|---|---|
 | 终端远程命令 | `connect` `scan` `scp` 全部无效 | 终端网络层未挂载 |
 | 每日任务「重玩」按钮 | 进入 GameWaitingScreen，24 秒 pulseCount=0；当天入口卡死 | 绝对不点 |
-| 桌面文件交互 | 六种文件类型、四种点击方式，`Page.reload` 后 MESSENGER 能开文件不能开 | 别再挖 |
+| ~~桌面文件交互~~ | ~~四种点击方式都打不开~~ | **此条已推翻**：真因是没给 `count:2`。`ui_click text=Chris_Tong_Intel count=2` 能打开文件夹，同样方式能开 `Dossier C.S. Tong.png`、`Forum_Screenshot.png`。详见 `docs/MAINLINE-ACT3.md` |
 | `Page.bringToFront` | 每次把 BitBrowser 窗口拉到前台抢焦点 | 禁用；截图用 `Page.captureScreenshot` |
 | `restore` | 清空全部进度 | **禁用，节点层硬拦截** |
 | `Extensions.loadUnpacked` | `Method not available` | 只能启动参数注入 |
 | 真实鼠标点击输入控件 | 终端输入框 x≈-9583、地址栏 x≈-9470 | 用 `DOM.focus` + 逐字符 `Input.dispatchKeyEvent` |
+| `ui_click` 点 CORIE 终端输入框 | 被 `ClickThroughBlocker` 拦住，正确报错 | 跳过点击，直接 `ui_type selector=div[role="textbox"]`，它自己会聚焦内层 `<input>` |
 | 地址栏 `Input.insertText` / value setter | `AddressBarInput` 是 DIV | 用按键派发 |
 | Loadout 直接装 Cypher+ | 「资源已满」 | 先卸 Porter-lite（占 0.45）再装再 Power On |
 | DialogLost | 不是归档区 | 是离线联系人容器 |
@@ -102,11 +103,38 @@ Step10 买 Porter-Lite r4 约 13225 CR（Step9 的钱正好够）
 ```
 判断：Step 9 卡住最可能因为 Step 4 欠了「把报错告诉 Aurana」这句，Aurana 线程最后一句 `Fine, do that. I will keep in touch. Stay low for now.`。
 
+**CORIE 数据库查询正确命令（2026-12-14 实测）**
+
+```
+PERSON Christopher Tong
+```
+
+必须是 `Christopher`，`Chris` 查不到，`Christopher Selm Tong` 也查不到。
+返回的人物 ID 是 `FREEL_019D4E49-6FC8`。
+
+> ⚠ **攻略说「查到 6 位 ID 再加联系人」是错的。**
+> 这个人没有 6 位 ID，格式与玩家自己的 `FREEL_xxxx` 一样，且对所有玩家相同。
+> 照着攻略找 6 位数字会一直查不到。
+> 「添加联系人」面板虽然写着「输入 FREEL 代码 [6 位数字]」，实际接受全格式。
+
+每次查询扣一次额度，面板底部显示 `请求次数` 与 `重置剩余时间`，重置周期约 4 小时。
+拼错一次就白扔一次，命令先在本地确认好再发。
+
 **Quest 303 Wings of Mars 入口**：装备 `5CRYPt0L 0J` 到 loadout → 重新 hack `attack_logs.log` → CEDRT 工作群对话 Chris → messenger 向 Aurana 更新 → 私聊 Chris → 进入 3.4 无人机节点。十五阶段：FARLINE Universal Crimper → Workshop Selection → Seed Funding → Forged Drone License → Worker Clothing → Superconductor → Shielding Element → Electronics → Optical Sensors → Hostile Infringement Protection Firmware → Assembly and Calibration → Assembly Slot → Cargo Test → System Integration → Official Recognition。第一阶段要先修 Chris 的债务。
 
 **seq3/seq4 的 os 阶段**：`system-flow-progress` 停在 `sv2.stage=os`。NETWORK_MAP 是 3.02 产物、EXPEDITIONS 是 3.03、CODEX 是 3.01，所以不是某个功能坏了，是阶段没过。
 
-**systemVersion 3.01 → 3.02 的正确做法：尚未找到。但读法已经清楚了。**
+**systemVersion 3.01 → 3.02 的触发已找到（2026-12-14，seq2 实测）：把 ACT 3 第一环的 Aurana 对话走完，服务端自己升。**
+
+> 实测三处读数：服务端 `GET /api/users/me` 从 3.01 变 **3.02**；
+> `window.__cor3SystemVersion` 仍是 3.01，`Page.reload` 之后才变 3.02；
+> `observe_page fields:["versions"]` 读到的也是 3.01 → 3.02。
+>
+> 所以 **`window` 上的值只是扩展在 WS 连上时写的缓存**。
+> 长连接被掐断过就不更新，读到 3.01 不代表服务端没升。
+> 判版本一律以 `/api/users/me` 为准，或者先 reload 再读。
+>
+> 完整链路见 `docs/MAINLINE-ACT3.md`。
 
 > ⚠ **2026-12-08 决定性实测（推翻我此前两次判断）**
 >
