@@ -160,6 +160,90 @@
     map.querySelector('i').remove();
     map.disabled = true;
   }, d => d.mapLocked === null);
+  for (const name of ['block', 'unlocked', 'Clock', 'custom-lock']) {
+    probe(`ambiguous lock marker ${name}`, () => get('i').className = name, d => d.mapLocked === null);
+  }
+  function comparison(name, verify) {
+    test(name, ({button}) => button.disabled = true, () => {
+      const check = fleetMapCheck(selectors);
+      const clock = Date.now;
+      let time = clock();
+      Date.now = () => time;
+      function read(delta = 20) {
+        time += delta;
+        const before = root.innerHTML;
+        const result = check.read();
+        if (clicks || root.innerHTML !== before || /demo-ui|other|Aurana|corrupt|link/.test(JSON.stringify(result))) {
+          throw Error('comparison side effect or text disclosure');
+        }
+        return result;
+      }
+      try {
+        return verify(read, get('.id'), get('i')) && read() === null;
+      } finally {
+        Date.now = clock;
+        check.stop();
+      }
+    });
+  }
+  comparison('same account confirmed exactly once', (read, id, lock) => {
+    const first = read();
+    lock.remove();
+    const second = read();
+    const third = read();
+    return first.seq === 1 && first.mapLocked && first.pending && first.sameAccount === null &&
+      second.seq === 2 && second.sameAccount && second.pending && second.unlockObserved === null &&
+      third.seq === 3 && third.sameAccount && !third.pending && third.unlockObserved === true &&
+      first.captured_ms < second.captured_ms && second.captured_ms < third.captured_ms;
+  });
+  comparison('already unlocked is baseline only', (read, id, lock) => {
+    lock.remove();
+    return read().unlockObserved === false;
+  });
+  comparison('transient clear is not an unlock', (read, id, lock) => {
+    read();
+    lock.remove();
+    read();
+    get('nav button').append(lock);
+    return read().unlockObserved === false;
+  });
+  for (const frame of [2, 3]) {
+    comparison(`switch on frame ${frame} invalidates baseline`, (read, id, lock) => {
+      read();
+      lock.remove();
+      if (frame === 3) read();
+      id.textContent = 'other';
+      const result = read();
+      return result.sameAccount === false && result.unlockObserved === null;
+    });
+  }
+  for (const [name, change] of [
+    ['covered identity', id => cover(id)],
+    ['ambiguous identity', id => id.after(id.cloneNode(true))],
+    ['wrong contact', () => get('.contact').textContent = 'Other'],
+    ['covered map', () => cover(get('nav button'))],
+    ['conflicting map', () => get('nav button').disabled = true],
+  ]) {
+    comparison(`${name} invalidates confirmation`, (read, id, lock) => {
+      read();
+      lock.remove();
+      read();
+      change(id);
+      return read().unlockObserved === null;
+    });
+  }
+  comparison('same millisecond invalidates comparison', (read, id, lock) => {
+    read();
+    lock.remove();
+    return read(0).unlockObserved === null;
+  });
+  for (const [target, event] of [[document, 'visibilitychange'], [window, 'pagehide']]) {
+    comparison(`${event} expires comparison`, read => {
+      read();
+      target.dispatchEvent(new Event(event));
+      return read() === null;
+    });
+  }
   function markCard(node) { node.dataset.componentName = 'DialogCard'; }
   test('sidebar alone has no prompt', ({last}) => {
     last.previousElementSibling.remove();

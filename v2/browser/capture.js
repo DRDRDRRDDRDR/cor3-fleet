@@ -40,13 +40,15 @@
   }
 
   function taskbar() {
-    // Nearby includes the item itself. A sibling-only lock must stay distinguishable.
-    const lock = '[class*="lock" i], [data-component-name*="Lock"]';
+    // Require a known marker inside. Ambiguous substrings (block, unlocked)
+    // are only nearby evidence, so they cannot establish either map state.
+    const lock = '.LockIcon, .IconLock, [data-component-name="IconLock"], [data-component-name="LockIcon"]';
+    const possibleLock = '[class*="lock" i], [data-component-name*="lock" i]';
     const items = Array.from(document.querySelectorAll('[data-component-name^="TabBarItem-"]'), item => ({
       name: item.getAttribute('data-component-name'),
       visible: visible(item),
       lockInside: !!item.querySelector(lock),
-      lockNearby: !!item.parentElement?.querySelector(lock),
+      lockNearby: !!item.parentElement?.querySelector(possibleLock),
       ariaDisabled: !!item.closest(disabled),
       disabledClass: disabledClass(item),
     }));
@@ -98,8 +100,7 @@
   }
 
   // Read-only diagnostics. Never return DOM nodes, page text or identifiers.
-  globalThis.fleetCalibrate = selectors => {
-    const { accounts, chats, chat, contacts, incoming, sidebarIncoming, areas, buttons } = locate(selectors);
+  function calibrate({ accounts, chats, chat, contacts, incoming, sidebarIncoming, areas, buttons }) {
     const contact = unique(contacts);
     const foreground = document.visibilityState === 'visible';
     const label = foreground && visible(chat) && visible(contact) ? contact.innerText?.trim() : '';
@@ -124,6 +125,43 @@
       areas: summarize(areas),
       buttons: summarize(buttons),
     };
+  }
+
+  globalThis.fleetCalibrate = selectors => calibrate(locate(selectors));
+
+  // One comparison per document context. Only the closure sees the identity.
+  globalThis.fleetMapCheck = selectors => {
+    const scope = { ...selectors };
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    let identity = '', lastTime = 0, seq = 0;
+    function stop() {
+      identity = '';
+      lifetime.abort();
+    }
+    document.addEventListener('visibilitychange', stop, { signal, capture: true });
+    window.addEventListener('pagehide', stop, { signal, capture: true });
+
+    function read() {
+      if (signal.aborted) return null;
+      const captured_ms = Date.now();
+      const nodes = locate(scope);
+      const id = unique(nodes.accounts);
+      const account = visible(id) ? id.innerText?.trim() : '';
+      const { targetContact, mapLocked } = calibrate(nodes);
+      const sameAccount = !account || !identity ? null : identity === account;
+      const valid = account && account === id.textContent.trim() && sameAccount !== false &&
+        targetContact === true && mapLocked !== null && captured_ms > lastTime;
+      // Require a locked baseline and two consecutive clear readings.
+      const pending = !!valid && ((seq === 0 && mapLocked) || (seq === 1 && !mapLocked));
+      const unlockObserved = !valid || pending ? null : seq === 2 && !mapLocked;
+      if (pending) identity = account;
+      else stop();
+      lastTime = captured_ms;
+      return { seq: ++seq, captured_ms, sameAccount, targetContact, mapLocked,
+        pending, unlockObserved };
+    }
+    return { read, stop };
   };
 
   globalThis.fleetCapture = (selectors, seq) => {

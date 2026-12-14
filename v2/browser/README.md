@@ -9,7 +9,7 @@ const frame = fleetCapture(selectors, 1);
 const element = fleetReplyTarget(selectors);
 ```
 
-`seq` 用递增的正安全整数。`account` 指向只含匿名标识的单个可见节点，读取 `textContent` 并去掉首尾空白。缺失、遮挡或重复时返回空串。会话应唯一，后三个选择器相对会话查询。最新消息不可见时保留空串。可见性按 Chromium 的 `checkVisibility`、尺寸和中心点命中判断，透明且穿透鼠标的遮罩等情况需另行校准。任务栏锁沿用旧脚本的 DOM 结构信号。
+`seq` 用递增的正安全整数。`account` 指向只含匿名标识的单个可见节点，读取 `textContent` 并去掉首尾空白。缺失、遮挡或重复时返回空串。会话应唯一，后三个选择器相对会话查询。最新消息不可见时保留空串。可见性按 Chromium 的 `checkVisibility`、尺寸和中心点命中判断，透明且穿透鼠标的遮罩等情况需另行校准。地图内部的锁标记要求类名或组件名精确匹配 `LockIcon` 或 `IconLock`。仅出现 `block`、`unlocked` 等含有 `lock` 的字符串时保留未知。标记来自合成样例，真实页面仍需校准。
 
 `fleetReplyTarget` 每次重新读取，要求身份、前台会话、联系人、最新消息齐全，回复区只有一个 `ChamferedButton` 且可见、启用、有文字。它只检查 DOM，错号时仍可能有可用元素。调用方需复核当前帧的账号、消息、回复文案及 Rust 决策。脚本不触发点击。
 
@@ -28,6 +28,16 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 `targetContact` 表示唯一可见会话内的唯一联系人是否精确匹配 Aurana。`mapCount` 统计地图项，`mapLocked` 为 `true` 表示带锁，为 `false` 表示内外均无锁且未禁用。页面在后台、对应目标缺失、重复、被遮挡或锁信号冲突时，相应判断为 `null`。请显式比较布尔值。单帧状态只用于校准，剧情验收需要独立核实账号及前后帧变化。
 
 校准、采集和点击前复核共用定位规则。会话须唯一且位于 `DialogCard` 外，账号、联系人、消息、回复区和按钮均排除卡片自身及其后代。若 `sidebarIncoming` 非零，应缩小会话或消息选择范围。计数本身只描述页面结构，账号归属、消息方向和剧情进度仍需独立核实。
+
+### 只读核对同一账号的地图变化
+
+先独立确认窗口、标签页和账号节点归属。只在同一文档的隔离环境中加载 `capture.js`，保留 `const check = fleetMapCheck(selectors)` 返回的对象。每次只返回 `check.read()` 的结果。核对结束或中途放弃时调用 `check.stop()`。跨调用丢失对象时重新建立基线。
+
+1. 在 Aurana 前台取第一帧。带锁时 `pending` 为真。首次已无锁时 `unlockObserved` 为假，核对结束。
+2. 观察到地图变化后取第二帧。若 `sameAccount === true`、`mapLocked === false` 且 `pending === true`，等页面绘制稳定后再取第三帧。只有第三帧仍为同账号无锁时才返回 `unlockObserved === true`。
+3. 每帧时间须严格递增，`seq` 仅在此次核对中有效。身份不唯一、可见文字与节点文本不符、切号、联系人变化、锁信号不明或时间倒退时终止。`unlockObserved === null` 表示缺证据或待复核。页面切到后台、离开页面或核对结束后，后续 `read()` 直接返回 `null`。
+
+核对只比较采样时的匿名标识，页面内存之外仅返回计数、时间、布尔值和 `null`。不轮询、不点击、不写账本。采样间发生又恢复的切换可能漏检。该诊断独立于 Rust 的 `verified_unlock`，真实验收还需要同账号路由和账本证据，见 [运行审计](acceptance.md)。
 
 ## 单步联调
 
