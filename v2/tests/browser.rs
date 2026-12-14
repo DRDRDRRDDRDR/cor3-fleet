@@ -108,6 +108,15 @@ fn eight_profiles() {
 }
 
 fn run_flow(count: usize) {
+    const FAULTS: [&str; 7] = [
+        "switch",
+        "replace",
+        "misroute",
+        "visibility",
+        "pagehide",
+        "superseded",
+        "expired",
+    ];
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -141,8 +150,8 @@ fn run_flow(count: usize) {
             .map(|(i, page)| {
                 scope.spawn(move || {
                     let account = format!("demo-{i}");
-                    ["normal", "switch", "replace", "misroute"]
-                        .into_iter()
+                    std::iter::once("normal")
+                        .chain(FAULTS)
                         .flat_map(|fault| scenario(page, root, &account, fault))
                         .collect::<Vec<_>>()
                 })
@@ -154,7 +163,7 @@ fn run_flow(count: usize) {
             .collect::<Vec<_>>()
     });
     times.sort_unstable();
-    assert_eq!(times.len(), count * 15);
+    assert_eq!(times.len(), count * (6 + 3 * FAULTS.len()));
     let elapsed = start.elapsed();
     let rows: Vec<_> = pages.iter_mut().flat_map(Page::processes).collect();
     let cpu: f64 = rows.iter().map(|p| p["cpuTime"].as_f64().unwrap()).sum();

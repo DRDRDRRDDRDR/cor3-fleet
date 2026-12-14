@@ -91,7 +91,7 @@ impl Ledger {
     }
 
     pub fn ingest(&mut self, obs: &Observation) -> io::Result<Decision> {
-        self.store(obs, None, false).map(|(decision, _)| decision)
+        self.store(obs, None, None).map(|(decision, _)| decision)
     }
 
     pub fn next_sequence(&self, account: &str) -> io::Result<u64> {
@@ -107,7 +107,7 @@ impl Ledger {
         &mut self,
         obs: &Observation,
         captured_ms: Option<u64>,
-        execute: bool,
+        live_received_ms: Option<u64>,
     ) -> io::Result<(Decision, Step)> {
         if obs.seq == 0
             || obs.account.is_empty()
@@ -125,7 +125,9 @@ impl Ledger {
         let mut next = self.accounts.clone();
         let track = next.entry(obs.account.clone()).or_default();
         if let Some(last) = &track.latest {
-            if track.captured_ms.is_some() != captured_ms.is_some() || track.live != execute {
+            if track.captured_ms.is_some() != captured_ms.is_some()
+                || track.live != live_received_ms.is_some()
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "use separate ledgers for live, UI replay and normalized replay",
@@ -142,13 +144,14 @@ impl Ledger {
         ) {
             return Ok((verdict, Step::Observe));
         }
-        track.captured_ms = captured_ms;
-        track.live = execute;
-        let step = if execute {
-            track.reconcile(obs, verdict)
+        // Keep the previous capture time until the live pair has been checked.
+        let step = if let Some(now) = live_received_ms {
+            track.reconcile(obs, verdict, now)
         } else {
             Step::Observe
         };
+        track.captured_ms = captured_ms;
+        track.live = live_received_ms.is_some();
         self.save(&next)?;
         self.accounts = next;
         Ok((verdict, step))

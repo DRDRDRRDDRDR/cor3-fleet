@@ -28,7 +28,7 @@ pub enum Step {
 
 impl Track {
     /// 同一次快照提交中完成登记、领取或核销。只有后续独立读数可以核销。
-    pub(crate) fn reconcile(&mut self, obs: &Observation, verdict: Decision) -> Step {
+    pub(crate) fn reconcile(&mut self, obs: &Observation, verdict: Decision, now: u64) -> Step {
         if matches!(
             verdict,
             Decision::VerifiedUnlock { .. } | Decision::AlreadyUnlocked
@@ -60,6 +60,15 @@ impl Track {
                 | (Advice::AcknowledgeMap, Some(Dialogue::MapOption))
         ) {
             return Step::AwaitEvidence;
+        }
+        // A consecutive sequence ties the previous capture time to this preparation.
+        let fresh = self
+            .captured_ms
+            .and_then(|previous| now.checked_sub(previous))
+            .is_some_and(|age| age <= crate::ui::MAX_AGE_MS);
+        if pending.prepared_at.checked_add(1) != Some(obs.seq) || !fresh {
+            pending.prepared_at = obs.seq;
+            return Step::Prepared(pending.action);
         }
         pending.delivery = Delivery::Issued { seq: obs.seq };
         Step::Issue(pending.action)

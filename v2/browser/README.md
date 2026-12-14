@@ -23,7 +23,7 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 ## 单步联调
 
-`capture.js` 后加载 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。它会重新核对页面，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。
+`capture.js` 后加载一次 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。只有可见页面的最新采样有效，新采样、`visibilitychange` 或 `pagehide` 都会使先前的采样失效。执行前再次核对页面和采样时效，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。
 
 以下命令在 `v2` 目录运行，各自启动全新配置的无头 Edge。测试通过回环端口只连接刚启动的浏览器，在空白页加载 `flow.js`。`FLEET_BROWSER` 可指定已有 Chromium 可执行文件。`tungstenite` 仅是测试依赖。
 
@@ -41,4 +41,4 @@ $dll = (Get-Item "$bin\dlltool.exe").FullName.Replace('\','/')
 cargo --config "build.rustflags=['-Cdlltool=$dll']" test --locked --test browser local_flow -- --exact --ignored --nocapture
 ```
 
-每实例运行四个场景，共 15 帧。每帧重启 CLI，核对正常两次点击、一次解锁，以及切号、替换同文案按钮、投错账号时零点击。保留 `target/flow-*` 内的合成账本并清理临时配置。`frame_p95_us` 含等待动画帧、CLI 启动、读写和页面响应。CPU 是流程结束时浏览器所报在运行进程的累计 CPU 秒数，Windows 私有内存为这些进程在结束前的一次采样。这些短测指标仅适用于本地合成页面。
+每实例运行八个场景，共 27 帧。每帧重启 CLI，核对正常两次点击、一次解锁。切号、替换同文案按钮、投错账号、可见性变化、页面离开、旧响应迟到和超时七种故障都要求零点击。页面事件和超时由合成脚本模拟。保留 `target/flow-*` 内的合成账本并清理临时配置。`frame_p95_us` 含等待动画帧、CLI 启动、读写和页面响应。CPU 是流程结束时浏览器所报在运行进程的累计 CPU 秒数，Windows 私有内存为这些进程在结束前的一次采样。这些短测指标仅适用于本地合成页面。

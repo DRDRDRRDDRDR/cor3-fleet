@@ -424,7 +424,7 @@ fn live_frame(index: usize, seq: u64) -> Value {
 }
 
 #[test]
-fn killed_worker_resumes_preparation_but_never_reissues() {
+fn killed_worker_requires_consecutive_evidence_and_never_reissues() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let dir = sandbox("kill");
@@ -456,29 +456,52 @@ fn killed_worker_resumes_preparation_but_never_reissues() {
     assert_eq!(send_then_kill(hidden)["step"], "await_evidence");
     assert_eq!(
         send_then_kill(live_frame(0, 3))["step"],
+        json!({"prepared":"report_link"})
+    );
+    assert_eq!(
+        send_then_kill(live_frame(0, 4))["step"],
         json!({"issue":"report_link"})
     );
-    assert_eq!(send_then_kill(live_frame(0, 4))["step"], "await_evidence");
+    assert_eq!(send_then_kill(live_frame(0, 5))["step"], "await_evidence");
     assert_eq!(
-        send_then_kill(live_frame(4, 5))["step"],
+        send_then_kill(live_frame(4, 6))["step"],
         json!({"prepared":"acknowledge_map"})
     );
-    assert_eq!(send_then_kill(live_frame(0, 6))["decision"], "regressed");
+    assert_eq!(send_then_kill(live_frame(0, 7))["decision"], "regressed");
     assert_eq!(
-        send_then_kill(live_frame(4, 7))["step"],
+        send_then_kill(live_frame(4, 8))["step"],
+        json!({"prepared":"acknowledge_map"})
+    );
+    assert_eq!(
+        send_then_kill(live_frame(4, 9))["step"],
         json!({"issue":"acknowledge_map"})
     );
-    assert_eq!(send_then_kill(live_frame(4, 8))["step"], "await_evidence");
+    assert_eq!(send_then_kill(live_frame(4, 10))["step"], "await_evidence");
     assert_eq!(
-        send_then_kill(live_frame(5, 9))["decision"],
-        json!({"verified_unlock":{"before":8,"after":9}})
+        send_then_kill(live_frame(5, 11))["decision"],
+        json!({"verified_unlock":{"before":10,"after":11}})
     );
     assert_eq!(
-        send_then_kill(live_frame(5, 10))["decision"],
+        send_then_kill(live_frame(5, 12))["decision"],
         "already_unlocked"
     );
     let state = fs::read_to_string(dir.join("state.json")).unwrap();
     assert!(!state.contains("pending") && !state.contains("Aurana"));
+}
+
+#[test]
+fn sequence_gap_restarts_only_unissued_work() {
+    let dir = sandbox("gap");
+    let mut ledger = Ledger::create(&dir).unwrap();
+    let mut submit = |seq| {
+        let frame = serde_json::from_value(live_frame(0, seq)).unwrap();
+        serde_json::to_value(ledger.step("demo-ui", frame).unwrap()).unwrap()["step"].take()
+    };
+    assert_eq!(submit(1), json!({"prepared":"report_link"}));
+    assert_eq!(submit(3), json!({"prepared":"report_link"}));
+    assert_eq!(submit(4), json!({"issue":"report_link"}));
+    assert_eq!(submit(6), "await_evidence");
+    assert_eq!(submit(7), "await_evidence");
 }
 
 #[test]

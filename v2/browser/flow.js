@@ -36,9 +36,19 @@
     const account = get('.id').textContent;
     if (fault === 'switch') get('.id').textContent = 'other';
     if (fault === 'replace') button.replaceWith(button.cloneNode(true));
-    const clicked = sample.apply(response);
-    get('.id').textContent = account;
-    if (fault === 'replace') get('section button').replaceWith(button);
+    if (fault === 'visibility') document.dispatchEvent(new Event('visibilitychange'));
+    if (fault === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+    if (fault === 'superseded') fleetSample(selectors, sample.frame.seq + 1);
+    const clock = Date.now;
+    let clicked;
+    try {
+      if (fault === 'expired') Date.now = () => sample.frame.captured_ms + 5001;
+      clicked = sample.apply(response);
+    } finally {
+      if (fault === 'expired') Date.now = clock;
+      get('.id').textContent = account;
+      if (fault === 'replace') get('section button').replaceWith(button);
+    }
     return { clicked, replay: sample.apply(response), clicks };
   };
 })();

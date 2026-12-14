@@ -3,19 +3,24 @@
   'use strict';
   const signature = ({ account, seq, taskbar, conversation }) =>
     JSON.stringify([account, seq, taskbar, conversation]);
+  let current;
+  const invalidate = () => { current = null; };
+  document.addEventListener('visibilitychange', invalidate, true);
+  window.addEventListener('pagehide', invalidate, true);
 
   globalThis.fleetSample = (selectors, seq) => {
+    const token = Symbol();
+    current = document.visibilityState === 'visible' ? token : null;
+    const started = performance.now();
     const scope = { ...selectors };
     const frame = fleetCapture(scope, seq);
     const original = fleetReplyTarget(scope);
     const expected = signature(frame);
     const captured = frame.captured_ms;
     const account = frame.account;
-    const started = performance.now();
-    let consumed = false;
     function apply(result) {
-      if (consumed) return false;
-      consumed = true;
+      if (current !== token) return false;
+      invalidate();
       const review = result?.review;
       const issue = review?.step?.issue;
       const option = review?.dialogue_reading?.matched;

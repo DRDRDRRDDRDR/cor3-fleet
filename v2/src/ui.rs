@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 
-const MAX_AGE_MS: u64 = 5_000;
+pub(crate) const MAX_AGE_MS: u64 = 5_000;
 const LINK_QUESTION: &str = "Did you check that link that was in the file?";
 const LINK_REPLY: &str = "Yes, it leads to some sort of a server but seems to be corrupt";
 const MAP_REPLY: &str = "I'll take a look and see what I can find.";
@@ -146,12 +146,62 @@ impl Ledger {
                 _ => None,
             },
         };
-        let (decision, step) = self.store(&obs, Some(frame.captured_ms), execute)?;
+        let (decision, step) = self.store(
+            &obs,
+            Some(frame.captured_ms),
+            execute.then_some(received_ms),
+        )?;
         Ok(Review::Reviewed {
             map_reading,
             dialogue_reading,
             decision,
             step,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Advice::ReportLink;
+
+    #[test]
+    fn both_captures_must_be_fresh_at_receipt_even_after_restart() {
+        let row = include_str!("../fixtures/ui.jsonl").lines().next().unwrap();
+        let mut frame: Value = serde_json::from_str::<Value>(row).unwrap()["frame"].take();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        for age in [5000, 5001, 60_000] {
+            let dir = root.join(format!("pair-{}-{stamp}-{age}", std::process::id()));
+            drop(Ledger::create(&dir).unwrap());
+            let mut submit = |seq: u64, captured: u64, now: u64| {
+                frame["seq"] = seq.into();
+                frame["captured_ms"] = captured.into();
+                let capture = serde_json::from_value(frame.clone()).unwrap();
+                let review = Ledger::open(&dir)
+                    .unwrap()
+                    .check_capture("demo-ui", now, capture, true)
+                    .unwrap();
+                match review {
+                    Review::Reviewed { step, .. } => step,
+                    other => panic!("unexpected review: {other:?}"),
+                }
+            };
+            assert_eq!(submit(1, 10_000, 10_000), Step::Prepared(ReportLink));
+            let now = 10_000 + age;
+            let next = submit(2, now - 100, now);
+            if age == 5000 {
+                assert_eq!(next, Step::Issue(ReportLink));
+            } else {
+                assert_eq!(next, Step::Prepared(ReportLink));
+                assert_eq!(submit(3, now, now), Step::Issue(ReportLink));
+            }
+            assert_eq!(submit(4, now + 60_000, now + 60_000), Step::AwaitEvidence);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
