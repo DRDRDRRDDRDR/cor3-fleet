@@ -23,6 +23,14 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 ## 只读校准
 
+首次接入先核实窗口及标签页归属，确认目标为 `https://os.cor3.gg/` 的顶层页面。在隔离环境加载 `capture.js`，调用 `fleetSurvey()`。该入口只检查组件名称、层级和可见性，无需传入选择器。返回值只含固定字段的计数、布尔值和 `null`。
+
+- `overview`、`messenger`、`map` 分别统计账号面板、Messenger 和地图项。`count` 包含隐藏节点，`visible` 只计中心点可见的节点。账号面板数量不能用来确定账号归属。
+- 只在前台、唯一且可见的 Messenger 位于侧栏之外时返回 `scope`。其他情况返回 `scope: null`。`cards` 和 `sidebarMessages` 统计侧栏卡片及其中的消息。`messages` 和 `contents` 排除侧栏，`inMessage` 统计位于 `Message` 内的 `MessageContent`，不区分收发方向。
+- `lists` 统计侧栏外的 `MessageTemplatesList`。只有一个列表时，`replies` 统计其内部的模板项和按钮，`inItem` 统计位于模板项内的按钮。空列表的按钮数为 `0`，列表缺失或重复时 `replies` 为 `null`。按钮归属和当前联系人仍需独立核实。
+
+### 复核选择器
+
 加载 `capture.js` 后调用 `fleetCalibrate(selectors)`。结果只含计数、布尔值和 `null`。检查 `conversations.count` 是否为 1，`sidebarIncoming` 是否暴露了混入的 `DialogCard` 摘要，以及 `latestVisible` 是否为真。会话不唯一时不统计会话内证据，回复区不唯一时不统计按钮。
 
 `targetContact` 表示唯一可见会话内的唯一联系人是否精确匹配 Aurana。`mapCount` 统计地图项，`mapLocked` 为 `true` 表示带锁，为 `false` 表示内外均无锁且未禁用。页面在后台、对应目标缺失、重复、被遮挡或锁信号冲突时，相应判断为 `null`。请显式比较布尔值。单帧状态只用于校准，剧情验收需要独立核实账号及前后帧变化。

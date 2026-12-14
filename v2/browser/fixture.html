@@ -244,6 +244,59 @@
       return read() === null;
     });
   }
+  function survey(name, change, verify) {
+    test('survey ' + name, nodes => {
+      const { id, chat, last, area, button } = nodes;
+      button.disabled = true;
+      id.dataset.componentName = 'AccountOverview';
+      chat.dataset.componentName = 'Application-MESSENGER';
+      last.dataset.componentName = 'Message';
+      last.innerHTML = '<span data-component-name="MessageContent">private prompt</span>';
+      area.dataset.componentName = 'MessageTemplatesList';
+      const item = document.createElement('div');
+      item.dataset.componentName = 'MessageTemplatesItem';
+      area.append(item);
+      item.append(button);
+      change(nodes);
+    }, () => {
+      const before = root.innerHTML;
+      const result = fleetSurvey();
+      const safe = value => value === null || typeof value === 'boolean' ||
+        (Number.isSafeInteger(value) && value >= 0) ||
+        (value && Object.getPrototypeOf(value) === Object.prototype && Object.values(value).every(safe));
+      return before === root.innerHTML && clicks === 0 && safe(result) &&
+        !/demo-ui|Aurana|private|corrupt|link/.test(JSON.stringify(result)) && verify(result);
+    });
+  }
+  survey('separates sidebar, unrelated buttons and mixed nesting', ({chat, area}) => {
+    chat.insertAdjacentHTML('beforeend', `
+      <aside data-component-name="DialogCard">
+        <div data-component-name="AccountOverview">private</div>
+        <div data-component-name="Message"><span data-component-name="MessageContent">private</span></div>
+        <div data-component-name="MessageTemplatesList"><button data-component-name="ChamferedButton">private</button></div>
+      </aside><div data-component-name="MessageContent">orphan</div>`);
+    area.insertAdjacentHTML('beforeend', '<button data-component-name="ChamferedButton">direct</button>');
+    get('main > section').dataset.componentName = 'MessageTemplatesList';
+  }, d => {
+    const s = d.scope;
+    return d.foreground && d.overview.count === 1 && d.map.visible === 1 && d.messenger.count === 1 &&
+      s.cards === 1 && s.sidebarMessages === 1 && s.messages.count === 1 && s.contents.count === 2 &&
+      s.inMessage === 1 && s.lists.count === 1 && s.replies.items.count === 1 &&
+      s.replies.buttons.count === 2 && s.replies.inItem === 1;
+  });
+  survey('empty list has zero buttons', ({area}) => area.replaceChildren(),
+    d => d.scope.replies.buttons.count === 0 && d.scope.replies.items.count === 0);
+  survey('missing list has unknown replies', ({area}) => area.remove(),
+    d => d.scope.lists.count === 0 && d.scope.replies === null);
+  survey('duplicate lists have unknown replies', ({area}) => area.after(area.cloneNode(true)),
+    d => d.scope.lists.count === 2 && d.scope.replies === null);
+  survey('missing messenger', ({chat}) => chat.remove(), d => d.messenger.count === 0 && d.scope === null);
+  survey('covered messenger', ({chat}) => cover(chat), d => d.messenger.visible === 0 && d.scope === null);
+  survey('hidden duplicate messenger', ({chat}) => {
+    const duplicate = chat.cloneNode(true);
+    duplicate.hidden = true;
+    chat.after(duplicate);
+  }, d => d.messenger.count === 2 && d.messenger.visible === 1 && d.scope === null);
   function markCard(node) { node.dataset.componentName = 'DialogCard'; }
   test('sidebar alone has no prompt', ({last}) => {
     last.previousElementSibling.remove();

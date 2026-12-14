@@ -55,9 +55,56 @@
     return { count: items.length, items };
   }
 
+  const sidebar = '[data-component-name="DialogCard"]';
+  const outside = node => !node.closest(sidebar);
+  const summarize = nodes => ({ count: nodes.length, visible: nodes.filter(visible).length });
+
+  // First pass before account, contact and incoming-message selectors are known.
+  // Count structural candidates only. Never inspect their text or infer direction.
+  globalThis.fleetSurvey = () => {
+    const component = name => `[data-component-name="${name}"]`;
+    const all = (root, name) => Array.from(find(root, component(name)));
+    function nestedCount(nodes, parents, name) {
+      const candidates = new Set(parents);
+      const selector = component(name);
+      return nodes.filter(node => candidates.has(node.closest(selector))).length;
+    }
+    const apps = all(document, 'Application-MESSENGER');
+    const app = unique(apps);
+    const result = {
+      foreground: document.visibilityState === 'visible',
+      overview: summarize(all(document, 'AccountOverview').filter(outside)),
+      messenger: summarize(apps),
+      map: summarize(all(document, 'TabBarItem-NETWORK_MAP')),
+      scope: null,
+    };
+    if (!result.foreground || !app || !outside(app) || !result.messenger.visible) return result;
+
+    const scoped = name => all(app, name).filter(outside);
+    const messages = all(app, 'Message');
+    const body = messages.filter(outside);
+    const contents = scoped('MessageContent');
+    const lists = scoped('MessageTemplatesList');
+    const list = unique(lists);
+    const items = all(list, 'MessageTemplatesItem').filter(outside);
+    const buttons = all(list, 'ChamferedButton').filter(outside);
+    result.scope = {
+      cards: all(app, 'DialogCard').length,
+      sidebarMessages: messages.length - body.length,
+      messages: summarize(body),
+      contents: summarize(contents),
+      inMessage: nestedCount(contents, body, 'Message'),
+      lists: summarize(lists),
+      replies: list ? {
+        items: summarize(items),
+        buttons: summarize(buttons),
+        inItem: nestedCount(buttons, items, 'MessageTemplatesItem'),
+      } : null,
+    };
+    return result;
+  };
+
   function locate(selectors) {
-    const sidebar = '[data-component-name="DialogCard"]';
-    const outside = node => !node.closest(sidebar);
     const accounts = Array.from(find(document, selectors.account)).filter(outside);
     const chats = Array.from(find(document, selectors.conversation));
     const chat = chats.length === 1 && outside(chats[0]) ? chats[0] : null;
@@ -111,7 +158,6 @@
         (map.lockInside || (!map.ariaDisabled && !map.disabledClass))) {
       mapLocked = map.lockInside;
     }
-    const summarize = nodes => ({ count: nodes.length, visible: nodes.filter(visible).length });
     return {
       targetContact: label ? label === 'Aurana' : null,
       mapCount: maps.length,
