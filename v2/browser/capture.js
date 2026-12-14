@@ -97,11 +97,24 @@
     return { account, conversation, target: usable ? buttons[0] : null };
   }
 
-  // Structural diagnostics only. Never return DOM nodes, page text or identifiers.
+  // Read-only diagnostics. Never return DOM nodes, page text or identifiers.
   globalThis.fleetCalibrate = selectors => {
-    const { accounts, chats, contacts, incoming, sidebarIncoming, areas, buttons } = locate(selectors);
+    const { accounts, chats, chat, contacts, incoming, sidebarIncoming, areas, buttons } = locate(selectors);
+    const contact = unique(contacts);
+    const foreground = document.visibilityState === 'visible';
+    const label = foreground && visible(chat) && visible(contact) ? contact.innerText?.trim() : '';
+    const maps = taskbar().items.filter(item => item.name === 'TabBarItem-NETWORK_MAP');
+    const map = unique(maps);
+    let mapLocked = null;
+    if (foreground && map?.visible && map.lockInside === map.lockNearby &&
+        (map.lockInside || (!map.ariaDisabled && !map.disabledClass))) {
+      mapLocked = map.lockInside;
+    }
     const summarize = nodes => ({ count: nodes.length, visible: nodes.filter(visible).length });
     return {
+      targetContact: label ? label === 'Aurana' : null,
+      mapCount: maps.length,
+      mapLocked,
       account: summarize(accounts),
       conversations: summarize(chats),
       contact: summarize(contacts),

@@ -135,7 +135,32 @@
     d => d.incoming.visible === 1 && !d.latestVisible);
   diagnostic('duplicate reply areas yield no button evidence', ({area}) => area.after(area.cloneNode(true)),
     d => d.areas.count === 2 && d.buttons.count === 0);
-  const markCard = node => node.dataset.componentName = 'DialogCard';
+  function probe(name, setup, verify) {
+    diagnostic(name, nodes => {
+      nodes.button.disabled = true;
+      setup(nodes);
+    }, verify);
+  }
+  probe('visible target and locked map', () => {}, d =>
+    d.targetContact === true && d.mapCount === 1 && d.mapLocked === true &&
+    !/demo-ui|Aurana|corrupt|link/.test(JSON.stringify(d)));
+  probe('different contact and clear map', ({map}) => {
+    get('.contact').textContent = 'Other';
+    map.querySelector('i').remove();
+  }, d => d.targetContact === false && d.mapLocked === false);
+  probe('covered contact unknown', () => cover(get('.contact')), d => d.targetContact === null);
+  probe('duplicate contact unknown', () => get('.contact').after(get('.contact').cloneNode(true)),
+    d => d.targetContact === null);
+  probe('sidebar contact unknown', () => markCard(get('.contact')), d => d.targetContact === null);
+  probe('hidden map unknown', ({map}) => cover(map), d => d.mapLocked === null);
+  probe('duplicate map unknown', ({map}) => map.after(map.cloneNode(true)),
+    d => d.mapCount === 2 && d.mapLocked === null);
+  probe('sibling lock unknown', ({map}) => map.after(map.querySelector('i')), d => d.mapLocked === null);
+  probe('disabled clear map unknown', ({map}) => {
+    map.querySelector('i').remove();
+    map.disabled = true;
+  }, d => d.mapLocked === null);
+  function markCard(node) { node.dataset.componentName = 'DialogCard'; }
   test('sidebar alone has no prompt', ({last}) => {
     last.previousElementSibling.remove();
     markCard(last);

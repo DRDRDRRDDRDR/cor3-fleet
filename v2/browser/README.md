@@ -23,7 +23,9 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 ## 只读校准
 
-加载 `capture.js` 后调用 `fleetCalibrate(selectors)`。结果只含计数和可见性标记。检查 `conversations.count` 是否为 1，`sidebarIncoming` 是否暴露了混入的 `DialogCard` 摘要，以及 `latestVisible` 是否为真。会话不唯一时不统计会话内证据，回复区不唯一时不统计按钮。
+加载 `capture.js` 后调用 `fleetCalibrate(selectors)`。结果只含计数、布尔值和 `null`。检查 `conversations.count` 是否为 1，`sidebarIncoming` 是否暴露了混入的 `DialogCard` 摘要，以及 `latestVisible` 是否为真。会话不唯一时不统计会话内证据，回复区不唯一时不统计按钮。
+
+`targetContact` 表示唯一可见会话内的唯一联系人是否精确匹配 Aurana。`mapCount` 统计地图项，`mapLocked` 为 `true` 表示带锁，为 `false` 表示内外均无锁且未禁用。页面在后台、对应目标缺失、重复、被遮挡或锁信号冲突时，相应判断为 `null`。请显式比较布尔值。单帧状态只用于校准，剧情验收需要独立核实账号及前后帧变化。
 
 校准、采集和点击前复核共用定位规则。会话须唯一且位于 `DialogCard` 外，账号、联系人、消息、回复区和按钮均排除卡片自身及其后代。若 `sidebarIncoming` 非零，应缩小会话或消息选择范围。计数本身只描述页面结构，账号归属、消息方向和剧情进度仍需独立核实。
 
