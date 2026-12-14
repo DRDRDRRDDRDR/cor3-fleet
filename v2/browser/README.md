@@ -39,6 +39,12 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 ### 只读核对同一账号的地图变化
 
+Browse 的隔离调用可在同一次 `eval` 内加载 `capture.js` 并返回 `await fleetObserveMap(selectors)`。先核实获准的顶层标签页、账号和选择器。工具的超时时间应长于观察时间。观察默认等待 15 秒，可通过第二个参数指定 1 至 15000 毫秒。仅当前台 Aurana 的首帧带锁时才监听变化。地图内部出现明确无锁信号后，在接下来的两次绘制前分别复核。整个过程只读，超时自动清理。
+
+判读返回对象的顶层 `unlockObserved`。只有 `true` 表示三帧观察成功，`false` 表示已无锁基线或复核时仍带锁，`null` 表示证据不足。`timedOut` 表示到达等待上限，`frames` 保留采样记录。账号或联系人内容变化、原节点被移除、两次无锁复核间地图结构再次变化都会终止观察。即使是同名重绘，也需重新取得带锁基线。工具中断或页面跳转导致结果丢失时，放弃本轮。该入口只观察页面自然变化，不会主动推进剧情。
+
+### 手动分帧核对
+
 先独立确认窗口、标签页和账号节点归属。只在同一文档的隔离环境中加载 `capture.js`，保留 `const check = fleetMapCheck(selectors)` 返回的对象。每次只返回 `check.read()` 的结果。核对结束或中途放弃时调用 `check.stop()`。跨调用丢失对象时重新建立基线。
 
 1. 在 Aurana 前台取第一帧。带锁时 `pending` 为真。首次已无锁时 `unlockObserved` 为假，核对结束。

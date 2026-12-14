@@ -210,6 +210,83 @@
     return { read, stop };
   };
 
+  // Keep one comparison inside one awaited call, including the paint between
+  // the two clear frames. DOM events wake it; the timer only bounds its lifetime.
+  globalThis.fleetObserveMap = async (selectors, timeoutMs = 15000) => {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) {
+      throw new RangeError('Expected a timeout of 1 to 15000 ms');
+    }
+    const deadline = performance.now() + timeoutMs;
+    const scope = { ...selectors };
+    const mapSelector = '[data-component-name="TabBarItem-NETWORK_MAP"]';
+    function anchors() {
+      const { accounts, chat, contacts } = locate(scope);
+      return [unique(accounts), chat, unique(contacts), unique(find(document, mapSelector))];
+    }
+    const bound = anchors();
+    const [id, , contact, map] = bound;
+    const check = fleetMapCheck(scope);
+    const frames = [];
+    const lifetime = new AbortController();
+    const options = { signal: lifetime.signal, capture: true };
+    let observer, timer, scheduled = null;
+    try {
+      const first = check.read();
+      if (first) frames.push(first);
+      if (!first?.pending) return { frames, timedOut: false, unlockObserved: first?.unlockObserved ?? null };
+
+      return await new Promise(resolve => {
+        const finish = (unlockObserved = null, timedOut = false) => resolve({ frames, timedOut, unlockObserved });
+        const expire = () => finish(null, true);
+        const invalidate = () => finish();
+        function sample() {
+          scheduled = null;
+          if (performance.now() >= deadline) return expire();
+          if (anchors().some((node, i) => node !== bound[i])) return invalidate();
+          const frame = check.read();
+          if (!frame) return invalidate();
+          if (performance.now() >= deadline) return expire();
+          frames.push(frame);
+          if (!frame.pending) return finish(frame.unlockObserved);
+          scheduled = requestAnimationFrame(sample);
+        }
+
+        // Reject even a switch and restoration within the same mutation batch.
+        observer = new MutationObserver(records => {
+          let changed = false;
+          for (const record of records) {
+            if (id.contains(record.target) || contact.contains(record.target)) return invalidate();
+            for (const removed of record.removedNodes) {
+              if (bound.some(node => removed.contains(node))) return invalidate();
+            }
+            if (map.contains(record.target)) changed = true;
+          }
+          if (!changed) return;
+          if (frames.length === 2) return invalidate();
+          if (scheduled !== null) return;
+          const state = calibrate(locate(scope)).mapLocked;
+          if (state === null) return invalidate();
+          if (state === false) scheduled = requestAnimationFrame(sample);
+        });
+        observer.observe(document, { subtree: true, childList: true });
+        for (const node of [id, contact]) {
+          observer.observe(node, { subtree: true, characterData: true, attributes: true });
+        }
+        observer.observe(map, { subtree: true, attributes: true,
+          attributeFilter: ['class', 'data-component-name', 'disabled', 'aria-disabled', 'inert'] });
+        document.addEventListener('visibilitychange', invalidate, options);
+        window.addEventListener('pagehide', invalidate, options);
+        timer = setTimeout(expire, Math.max(0, deadline - performance.now()));
+      });
+    } finally {
+      check.stop();
+      lifetime.abort();
+      observer?.disconnect();
+      clearTimeout(timer);
+      if (scheduled !== null) cancelAnimationFrame(scheduled);
+    }
+  };
+
   globalThis.fleetCapture = (selectors, seq) => {
     if (!Number.isSafeInteger(seq) || seq <= 0) throw new RangeError('Expected a positive safe integer seq');
     const captured_ms = Date.now();

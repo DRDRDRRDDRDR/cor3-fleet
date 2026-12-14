@@ -26,6 +26,42 @@
       }
     });
   };
+  globalThis.observeMapScene = async fault => {
+    resetScene('private-account');
+    const map = get('nav button'), lock = get('i'), id = get('.id'), contact = get('.contact');
+    if (fault === 'baseline') lock.remove();
+    const pending = fleetObserveMap(selectors, fault === 'timeout' ? 60 : 3000);
+    const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+    if (fault !== 'baseline' && fault !== 'timeout') {
+      map.className = 'highlight'; // still locked, must not consume frame two
+      await tick();
+      get('.incoming').textContent = 'private message';
+      if (fault === 'switch-back') {
+        id.firstChild.data = 'other';
+        id.firstChild.data = 'private-account';
+      }
+      if (fault === 'replace') contact.replaceWith(contact.cloneNode(true));
+      if (fault === 'visibility') document.dispatchEvent(new Event('visibilitychange'));
+      if (fault === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+      if (fault === 'disabled') map.disabled = true;
+      if (fault === 'duplicate') map.after(map.cloneNode(true));
+      if (fault === 'attribute') lock.className = 'clear';
+      else lock.remove();
+      if (fault === 'transient') {
+        // Let the observer queue its first clear reading before restoring the lock.
+        await Promise.resolve();
+        await tick();
+        map.append(lock);
+        lock.remove();
+      }
+    }
+    const result = await pending;
+    const safe = value => value === null || typeof value === 'boolean' ||
+      Number.isSafeInteger(value) || (typeof value === 'object' && Object.values(value).every(safe));
+    if (!safe(result) || /private|Aurana|corrupt/.test(JSON.stringify(result))) throw Error('unexpected data');
+    return { clicks, ...result };
+  };
+
   // The test transport can receive frames and answer them, never request a sample.
   globalThis.startWatch = account => {
     resetScene(account);

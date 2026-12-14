@@ -120,6 +120,47 @@ fn eight_profiles() {
     run_flow(8);
 }
 
+fn observe_map_flow(page: &mut Page) {
+    for fault in [
+        "normal",
+        "attribute",
+        "baseline",
+        "timeout",
+        "transient",
+        "switch-back",
+        "replace",
+        "visibility",
+        "pagehide",
+        "disabled",
+        "duplicate",
+    ] {
+        let result = page.eval(&format!("observeMapScene({})", json!(fault)));
+        let frames = result["frames"].as_array().unwrap();
+        let expected = match fault {
+            "normal" | "attribute" => json!(true),
+            "baseline" => json!(false),
+            _ => Value::Null,
+        };
+        assert_eq!(result["clicks"], 0);
+        assert_eq!(result["timedOut"], fault == "timeout", "{fault} {result}");
+        assert_eq!(result["unlockObserved"], expected, "{fault} {result}");
+        let count = match fault {
+            "normal" | "attribute" => 3,
+            "transient" => 2,
+            _ => 1,
+        };
+        assert_eq!(frames.len(), count, "{fault} {result}");
+        assert_eq!(frames[0]["mapLocked"], fault != "baseline");
+        for pair in frames.windows(2) {
+            let ms = |frame: &Value| frame["captured_ms"].as_u64().unwrap();
+            assert!(ms(&pair[1]) > ms(&pair[0]));
+            assert_eq!(pair[1]["sameAccount"], true);
+            assert_eq!(pair[1]["mapLocked"], false);
+        }
+        println!("observe_map {fault} frames={count} unlock={expected} clicks=0");
+    }
+}
+
 fn watch_flow(pages: &mut [Page], root: &Path, ids: &[&str]) {
     let cases = ["normal", "stop", "pagehide", "misroute", "repeat"];
     let rounds: &[&str] = if pages.len() == 1 {
@@ -231,6 +272,9 @@ fn run_flow(count: usize) {
     let root = root.as_path();
     let names: Vec<_> = (0..count).map(|i| format!("demo-{i}")).collect();
     let ids: Vec<_> = names.iter().map(String::as_str).collect();
+    if count == 1 {
+        observe_map_flow(&mut pages[0]);
+    }
     watch_flow(&mut pages, root, &ids);
     for mode in ["restart", "fleet"] {
         let mode_start = Instant::now();
