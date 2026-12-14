@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 
 type Accounts = BTreeMap<String, Track>;
 
+pub fn valid_account(account: &str) -> bool {
+    (1..=64).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -68,6 +75,25 @@ impl Ledger {
         Ok(ledger)
     }
 
+    /// Fleet lanes only accept empty or single-owner live ledgers.
+    pub fn open_lane(root: &Path, account: &str) -> io::Result<Self> {
+        if !valid_account(account) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid account",
+            ));
+        }
+        let ledger = Self::open(root.join(format!("account-{account}")))?;
+        if ledger
+            .accounts
+            .iter()
+            .any(|(id, t)| id != account || !t.live)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong ledger"));
+        }
+        Ok(ledger)
+    }
+
     fn save(&self, accounts: &Accounts) -> io::Result<()> {
         let snapshot = Snapshot {
             version: 1,
@@ -109,14 +135,7 @@ impl Ledger {
         captured_ms: Option<u64>,
         live_received_ms: Option<u64>,
     ) -> io::Result<(Decision, Step)> {
-        if obs.seq == 0
-            || obs.account.is_empty()
-            || obs.account.len() > 64
-            || !obs
-                .account
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        {
+        if obs.seq == 0 || !valid_account(&obs.account) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected stable account id and positive sequence",

@@ -4,7 +4,7 @@ mod step;
 pub use step::{Delivery, Pending, Step};
 mod taskbar;
 pub mod ui;
-pub use disk::Ledger;
+pub use disk::{valid_account, Ledger};
 pub use taskbar::{read_map, MapReading};
 
 use serde::{Deserialize, Serialize};

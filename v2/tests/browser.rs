@@ -1,4 +1,5 @@
 mod support;
+mod worker;
 
 use fleet_core::Ledger;
 use serde_json::{json, Value};
@@ -6,8 +7,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use support::Page;
+use worker::Worker;
 
 // Restart between frames, including immediately after each issue.
 fn step(dir: &Path, account: &str, frame: &Value) -> Value {
@@ -28,9 +31,14 @@ fn step(dir: &Path, account: &str, frame: &Value) -> Value {
     reply
 }
 
-fn scenario(page: &mut Page, root: &Path, account: &str, fault: &str) -> Vec<u128> {
-    let dir = root.join(format!("{account}-{fault}"));
-    drop(Ledger::create(&dir).unwrap());
+fn scenario(
+    page: &mut Page,
+    root: &Path,
+    account: &str,
+    fault: &str,
+    worker: Option<&Mutex<Worker>>,
+) -> Vec<(u128, u128)> {
+    let dir = root.join(format!("account-{account}"));
     page.eval(&format!("resetScene({})", json!(account)));
     let normal = fault == "normal";
     let mut durations = vec![];
@@ -38,7 +46,12 @@ fn scenario(page: &mut Page, root: &Path, account: &str, fault: &str) -> Vec<u12
         let start = Instant::now();
         let frame = page.eval(&format!("observe({seq})"));
         assert_eq!(frame["account"], account);
-        let mut result = step(&dir, account, &frame);
+        let dispatch = Instant::now();
+        let mut result = match worker {
+            Some(w) => w.lock().unwrap().step(account, &frame),
+            None => step(&dir, account, &frame),
+        };
+        let dispatch_us = dispatch.elapsed().as_micros();
         let review = &result["review"];
         let expected = match seq {
             1 => json!({"prepared":"report_link"}),
@@ -71,7 +84,7 @@ fn scenario(page: &mut Page, root: &Path, account: &str, fault: &str) -> Vec<u12
             json!({"clicked":normal && matches!(seq,2|4),"clicks":clicks,"replay":false}),
             "{account} {fault} seq={seq}"
         );
-        durations.push(start.elapsed().as_micros());
+        durations.push((start.elapsed().as_micros(), dispatch_us));
     }
     let bytes = fs::read(dir.join("state.json")).unwrap();
     let state: Value = serde_json::from_slice(&bytes).unwrap();
@@ -108,7 +121,8 @@ fn eight_profiles() {
 }
 
 fn run_flow(count: usize) {
-    const FAULTS: [&str; 7] = [
+    const SCENES: [&str; 8] = [
+        "normal",
         "switch",
         "replace",
         "misroute",
@@ -143,28 +157,46 @@ fn run_flow(count: usize) {
         root.display()
     );
     let root = root.as_path();
-    let mut times = std::thread::scope(|scope| {
-        let handles: Vec<_> = pages
-            .iter_mut()
-            .enumerate()
-            .map(|(i, page)| {
-                scope.spawn(move || {
-                    let account = format!("demo-{i}");
-                    std::iter::once("normal")
-                        .chain(FAULTS)
-                        .flat_map(|fault| scenario(page, root, &account, fault))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    times.sort_unstable();
-    assert_eq!(times.len(), count * (6 + 3 * FAULTS.len()));
-    let elapsed = start.elapsed();
+    let names: Vec<_> = (0..count).map(|i| format!("demo-{i}")).collect();
+    let ids: Vec<_> = names.iter().map(String::as_str).collect();
+    for mode in ["restart", "fleet"] {
+        let mode_start = Instant::now();
+        let mut times = Vec::new();
+        println!("mode={mode} instances={count}");
+        for fault in SCENES {
+            let dir = root.join(format!("{mode}-{fault}"));
+            fs::create_dir(&dir).unwrap();
+            for id in &ids {
+                Ledger::create(dir.join(format!("account-{id}"))).unwrap();
+            }
+            let worker = (mode == "fleet").then(|| {
+                let (worker, ready) = Worker::start(&dir, &ids);
+                for &id in &ids {
+                    assert_eq!(ready["next"][id], 1);
+                }
+                Mutex::new(worker)
+            });
+            let dir = dir.as_path();
+            let worker = worker.as_ref();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = pages
+                    .iter_mut()
+                    .zip(&ids)
+                    .map(|(page, &id)| scope.spawn(move || scenario(page, dir, id, fault, worker)))
+                    .collect();
+                for h in handles {
+                    times.extend(h.join().unwrap());
+                }
+            });
+        }
+        assert_eq!(times.len(), count * 27);
+        let p95 = (times.len() * 95).div_ceil(100) - 1;
+        times.sort_unstable();
+        let frame = times[p95].0;
+        times.sort_unstable_by_key(|t| t.1);
+        println!("mode={mode} instances={count} frames={} frame_p95_us={frame} dispatch_p95_us={} elapsed_ms={}",
+                 times.len(), times[p95].1, mode_start.elapsed().as_millis());
+    }
     let rows: Vec<_> = pages.iter_mut().flat_map(Page::processes).collect();
     let cpu: f64 = rows.iter().map(|p| p["cpuTime"].as_f64().unwrap()).sum();
     let ids: std::collections::BTreeSet<_> =
@@ -196,10 +228,4 @@ fn run_flow(count: usize) {
         .file_name()
         .to_string_lossy()
         .starts_with("profile-")));
-    println!(
-        "frames={} frame_p95_us={} elapsed_ms={}",
-        times.len(),
-        times[(times.len() * 95).div_ceil(100) - 1],
-        elapsed.as_millis()
-    );
 }

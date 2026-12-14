@@ -1,3 +1,5 @@
+mod fleet;
+
 use fleet_core::{read_map, Dialogue, Ledger, MapReading, Observation};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -100,7 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out.flush()?;
             }
         }
-        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl | step DIR ACCOUNT".into()),
+        [cmd, root, accounts @ ..] if cmd == "fleet" && !accounts.is_empty() => {
+            fleet::run(root.as_ref(), accounts)?;
+        }
+        _ => return Err("usage: fleet-core init DIR | replay DIR INPUT.jsonl | replay-ui DIR ACCOUNT INPUT.jsonl | step DIR ACCOUNT | fleet ROOT ACCOUNT...".into()),
     }
     Ok(())
 }
