@@ -31,6 +31,10 @@ powershell.exe -NoProfile -File .\browser\smoke.ps1
 
 `capture.js` 后加载一次 `guard.js`。每次用 `const sample = fleetSample(selectors, seq)` 取得一份观测，把 `sample.frame` 送入 `step`。收到同一账号、同一序号的完整响应时仅调用一次 `sample.apply(response)`。只有可见页面的最新采样有效，新采样、`visibilitychange` 或 `pagehide` 都会使先前的采样失效。执行前再次核对页面和采样时效，使用 DOM `click()`。返回 `true` 表示已调用点击，后续仍需新的证据。脚本对接的选择器仅用于合成页面。
 
+在 `guard.js` 后加载一次 `watch.js`，调用 `const stop = fleetWatch({ selectors, account, next, send, onError })`。每个文档只启动一个采集器。`send(frame)` 用预先绑定的账号路由向 `fleet` 提交观测并返回完整响应的 Promise。传输层负责超时和断线报错。重连从采集端和账本 `next` 中较大的序号开始。
+
+页面可见时先采一帧，后续由 DOM 变化、窗口尺寸、滚动或可见性变化唤醒。同一时刻只发送一帧。证据相同时跳过发送，首次 `prepared` 允许下一动画帧自动复核一次。连续返回 `prepared` 时等待证据变化，避免空转。`stop()` 和 `pagehide` 会停止采集并丢弃迟到的响应，传输异常或错投会停止并通知 `onError`。`local_flow` 用合成页面和常驻 Rust 进程验证这些行为。
+
 以下命令在 `v2` 目录运行，各自启动全新配置的无头 Edge。测试通过回环端口只连接刚启动的浏览器，在空白页加载 `flow.js`。`FLEET_BROWSER` 可指定已有 Chromium 可执行文件。`tungstenite` 仅是测试依赖。
 
 ```console

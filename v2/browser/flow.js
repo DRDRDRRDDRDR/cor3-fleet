@@ -26,6 +26,39 @@
       }
     });
   };
+  // The test transport can receive frames and answer them, never request a sample.
+  globalThis.startWatch = account => {
+    resetScene(account);
+    let respond, publish, pending, sent = 0, errors = 0;
+    const arm = () => { pending = new Promise(resolve => { publish = resolve; }); };
+    arm();
+    const stop = fleetWatch({ selectors, account, next: 1,
+      send: frame => new Promise(resolve => {
+        sent++;
+        respond = resolve;
+        publish(frame);
+      }),
+      onError: () => errors++
+    });
+    globalThis.receiveFrame = () => pending;
+    globalThis.answerFrame = (reply, fault) => {
+      arm();
+      if (fault === 'stop') stop();
+      if (fault === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+      if (fault === 'misroute') reply.account = 'other';
+      if (fault === 'repeat') reply.review.step = { prepared: 'report_link' };
+      respond(reply);
+    };
+    globalThis.finishWatch = async () => {
+      const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await tick();
+      for (let i = 0; i < 50; i++) document.body.dataset.noise = i;
+      await tick();
+      await tick();
+      stop();
+      return { sent, clicks, errors };
+    };
+  };
   globalThis.observe = async seq => {
     await new Promise(resolve => requestAnimationFrame(resolve));
     sample = fleetSample(selectors, seq);

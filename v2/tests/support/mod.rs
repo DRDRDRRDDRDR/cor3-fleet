@@ -109,6 +109,8 @@ impl Page {
             "\n",
             include_str!("../../browser/guard.js"),
             "\n",
+            include_str!("../../browser/watch.js"),
+            "\n",
             include_str!("../../browser/flow.js")
         ));
         page

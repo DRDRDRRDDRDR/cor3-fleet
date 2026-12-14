@@ -120,6 +120,42 @@ fn eight_profiles() {
     run_flow(8);
 }
 
+fn watch_flow(page: &mut Page, root: &Path) {
+    for fault in ["normal", "stop", "pagehide", "misroute", "repeat"] {
+        let dir = root.join(format!("watch-{fault}"));
+        fs::create_dir(&dir).unwrap();
+        Ledger::create(dir.join("account-demo")).unwrap();
+        let (mut worker, ready) = Worker::start(&dir, &["demo"]);
+        assert_eq!(ready["next"]["demo"], 1);
+        page.eval("startWatch('demo')");
+        let normal = fault == "normal";
+        let sent = if normal { 5 } else { 2 };
+        for seq in 1..=sent {
+            let frame = page.eval("receiveFrame()");
+            assert_eq!(frame["seq"], seq);
+            let reply = worker.step("demo", &frame);
+            let review = &reply["review"];
+            if seq == 2 {
+                assert_eq!(review["step"], json!({"issue":"report_link"}));
+            }
+            if seq == 5 {
+                assert_eq!(
+                    review["decision"],
+                    json!({"verified_unlock":{"before":4,"after":5}})
+                );
+            }
+            let inject = if seq == 2 { fault } else { "none" };
+            page.eval(&format!("answerFrame({reply},{})", json!(inject)));
+        }
+        let result = page.eval("finishWatch()");
+        println!("watch {fault} {result}");
+        assert_eq!(
+            result,
+            json!({"sent":sent,"clicks":if normal {2} else {0},"errors":u8::from(fault == "misroute")})
+        );
+    }
+}
+
 fn run_flow(count: usize) {
     const SCENES: [&str; 8] = [
         "normal",
@@ -157,6 +193,9 @@ fn run_flow(count: usize) {
         root.display()
     );
     let root = root.as_path();
+    if count == 1 {
+        watch_flow(&mut pages[0], root);
+    }
     let names: Vec<_> = (0..count).map(|i| format!("demo-{i}")).collect();
     let ids: Vec<_> = names.iter().map(String::as_str).collect();
     for mode in ["restart", "fleet"] {
