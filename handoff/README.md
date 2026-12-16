@@ -1,6 +1,6 @@
 # Todo 与白板离线交接 v4
 
-发布者只分发本目录的 `handoff.cjs`、`test.cjs`、`example.cjs`、`README.md`。无需 npm 安装，建议 Node.js 18 及以上。将这四个文件复制到任意工作目录运行。不要打包生成的样例、计划、日志或本机清单。输入必须预先脱敏，计划包含项目键、任务键、标题和必要的卡片标识。只使用可信本地普通文件。
+发布者只分发本目录的 `handoff.cjs`、`closure.cjs`、`test.cjs`、`example.cjs`、`README.md`。无需 npm 安装，建议 Node.js 18 及以上。将这些文件复制到任意工作目录运行。不要打包生成的样例、计划、日志或本机清单。输入必须预先脱敏，计划包含项目键、任务键、标题和必要的卡片标识。只使用可信本地普通文件。
 
 ```sh
 node test.cjs
@@ -38,3 +38,23 @@ node handoff.cjs audit "DEMO/tasks.json"
 - `hold` 表示暂停操作，查看 `reason`。人工差异、缺少基线、同版本分歧、更新版本、重复键、停止或范围冲突都不覆盖。重新核实归属、手工合并并导出新快照后再生成计划。
 
 无持久队列或锁。实际同步由唯一维护者另行核准并逐项读回。重复运行不会自行写入任何远端数据。
+
+## 全量交接与结束核对
+
+```sh
+node handoff.cjs reconcile handoff.json
+```
+
+此入口补足组件完成后无人续接的核对。它只读输入并输出建议，不执行任何派工或源记录修改。此次按用户要求仅实现和读回代码，未运行该新入口或代码测试，旧测试日志不代表新入口通过。
+
+输入沿用根对象的 schema、project、revision、asOf、expiresAt，`tasks` 是原目标的完整任务清单。每项新增稳定 `key`、当前 `attempt`、`originalOwner`、`originalSession`、`scopes`、`dependsOn` 任务键数组和 `acceptance` 数组。验收项含 `id`、`kind`、`accepted`、`evidence`，至少一项 `kind: business`，每项通过均需证据，组件验收不代替业务结果。人工停止设 `stopped: true`，取消设 `cancelled: true`，全项目停止可放根对象。
+
+根对象还需 `todos`、`cards`、`receipts` 三个完整快照，每个含 schema、project、revision、asOf、expiresAt、complete 和 items。每个来源都用同一 `key` 关联。不使用 title 匹配。Todo、白板各项可带 stopped、cancelled、status 或 state 停止标记。缺来源、重复同键目标或卡片、过期快照等均未核实。全量范围是四个来源的任务键并集，孤立卡片或遗漏 Todo 不被吞掉。
+
+回执项提供 key、attempt、eventId、递增非负整数 sequence、state、owner、sessionID、evidence、writeReleased。回执只取当前 attempt，旧轮次不代表在途。相同 eventId 同内容静默合并，内容冲突转未核实。sequence 表示同一轮次工具回执顺序，不使用沉默超时。回执 state 为 running、dispatched、idle、failed、blocked、delivered、accepted 或 unclaimed。unclaimed 是有证据的明确未承接，可省 owner；缺回执不等于无人承接。writeReleased 必须为 true 才建议续接空闲、失败或解除阻塞项。Todo 或卡片标完成而当前回执尚未验收时，转为未核实，先消除冲突。
+
+输出逐项给出 originalOwner、currentOwner、receipt、evidence、state、next 和 automaticDispatch:false。缺负责人建议维护者核实写权并单次指派，失败和空闲优先回原执行会话。blocked 只有显式依赖全部具备当前轮次业务验收证据、且没有 externalBlocker 时才提示恢复。历史 owner 不算运行。accepted 缺业务证据时仍为未验收。范围冲突改为建议串行核对。人工停止优先，迟到回执不恢复操作。
+
+closure 只在完整来源、无无键记录且逐项已验收或已停止时给出 ready-for-final-summary，其余为 unfinished-or-unverified。退出码 0 只表示结果生成，必须查看 closure 和逐项 next。总管需据原工具回执与授权执行下一步。用户禁止派工时只留建议。它没有常驻监听、定时器、模型调用或真实白板接口，也不保证自动唤醒。
+
+非4号环境、B机、市场、每日题和限时五项当前交接事实均为已补派，继续复用原键和轮次。此事实不含当前运行或业务验收证据，本工具不会据此重复派工。本轮仅只读核实项目白板和本子会话 Todo，未修改真实记录。

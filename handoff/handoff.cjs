@@ -106,9 +106,9 @@ if (require.main === module) {
   };
   try {
     const [mode, file, cards, ...extra] = process.argv.slice(2);
-    requireValid(file && !extra.length && (mode === 'plan' || (mode === 'audit' && !cards)), 'usage: node handoff.cjs audit tasks.json | plan tasks.json [cards.json]');
+    requireValid(file && !extra.length && (mode === 'plan' || (['audit','reconcile'].includes(mode) && !cards)), 'usage: node handoff.cjs audit tasks.json | plan tasks.json [cards.json] | reconcile handoff.json');
     const data = read(file);
-    const result = mode === 'audit' ? audit(data) : plan(data, cards && read(cards));
+    const result = mode === 'reconcile' ? require('./closure.cjs').reconcile(data) : mode === 'audit' ? audit(data) : plan(data, cards && read(cards));
     console.log(JSON.stringify(result,null,2));
     if (result.reason) process.exitCode = 2;
   } catch (e) {
